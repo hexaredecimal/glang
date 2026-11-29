@@ -1,5 +1,6 @@
 #include "compiler/Parser.hpp"
 
+#include <algorithm>
 #include <fstream>
 #include <iterator>
 #include <utility>
@@ -245,6 +246,11 @@ TypeASTPtr Parser::parseType() {
                         sizedAst->isAmbiguousArrayOrMap = true;
                         sizedAst->keyType =
                             std::make_shared<TypeASTNode>(id->loc, id->name);
+                    } else if (auto sc = std::dynamic_pointer_cast<
+                                   ScopedIdentifierExprAST>(sizeExpr)) {
+                        sizedAst->isAmbiguousArrayOrMap = true;
+                        sizedAst->keyType = std::make_shared<TypeASTNode>(
+                            sc->loc, sc->scopeName + "::" + sc->memberName);
                     }
                     typeAst = sizedAst;
                 } else {
@@ -346,9 +352,11 @@ std::vector<Attribute> Parser::parseAttributes() {
             if (match(TokenKind::LParen)) {
                 while (!isAtEnd() && !check(TokenKind::RParen)) {
                     AttributeArg arg;
-                    if (check(TokenKind::Identifier) && peekNext().kind == TokenKind::Assign) {
+                    if (check(TokenKind::Identifier) &&
+                        (peekNext().kind == TokenKind::Assign ||
+                         peekNext().kind == TokenKind::Colon)) {
                         Token keyTok = advance();
-                        consume(TokenKind::Assign, "Expected '=' after attribute argument name");
+                        advance();  // consume '=' or ':'
                         arg.name = keyTok.lexeme;
                         arg.value = parseExpression();
                     } else {
@@ -530,8 +538,10 @@ DeclPtr Parser::parseStructDecl() {
     std::string fieldDoc = peek().leadingDoc;
     TypeASTPtr fType = parseType();
     Token fName = consume(TokenKind::Identifier, "Expected struct field name");
-    consume(TokenKind::Semicolon,
-            "Expected ';' after struct field declaration");
+    if (!match(TokenKind::Semicolon) && !check(TokenKind::RBrace)) {
+      consume(TokenKind::Semicolon,
+              "Expected ';' after struct field declaration");
+    }
     fields.push_back({fName.lexeme, fType, fieldDoc});
   }
 
@@ -730,7 +740,9 @@ DeclPtr Parser::parseFunctionDecl(const std::vector<Attribute>& attributes) {
     bool validGen = true;
     while (!isAtEnd() && !check(TokenKind::Greater)) {
       if (check(TokenKind::Identifier)) {
-        tParams.push_back(advance().lexeme);
+        std::string paramName = advance().lexeme;
+        if (match(TokenKind::DotDotDot)) paramName += "...";
+        tParams.push_back(paramName);
       } else {
         validGen = false;
         break;
@@ -751,7 +763,9 @@ DeclPtr Parser::parseFunctionDecl(const std::vector<Attribute>& attributes) {
           while (!isAtEnd() && !check(TokenKind::Greater)) {
             Token tParam = consume(TokenKind::Identifier,
                                    "Expected template parameter name");
-            typeParams.push_back(tParam.lexeme);
+            std::string paramName = tParam.lexeme;
+            if (match(TokenKind::DotDotDot)) paramName += "...";
+            typeParams.push_back(paramName);
             if (!match(TokenKind::Comma)) break;
           }
           consume(TokenKind::Greater, "Expected '>' after template parameters");
@@ -769,6 +783,15 @@ DeclPtr Parser::parseFunctionDecl(const std::vector<Attribute>& attributes) {
   }
 
   // Parameters
+  std::vector<std::string> packTypeParamNames;
+  for (const auto& typeParam : typeParams) {
+    if (typeParam.size() > 3 &&
+        typeParam.compare(typeParam.size() - 3, 3, "...") == 0) {
+      packTypeParamNames.push_back(
+          typeParam.substr(0, typeParam.size() - 3));
+    }
+  }
+
   consume(TokenKind::LParen, "Expected '(' for function parameter list");
   std::vector<ParamDecl> params;
   while (!isAtEnd() && !check(TokenKind::RParen)) {
@@ -776,6 +799,17 @@ DeclPtr Parser::parseFunctionDecl(const std::vector<Attribute>& attributes) {
 
     TypeASTPtr pType = parseType();
     bool isVariadicParam = match(TokenKind::DotDotDot);
+    bool isPackParam = false;
+    if (isVariadicParam && pType && !pType->isPointer && !pType->isArray &&
+        !pType->isSlice && pType->templateArgs.empty() &&
+        std::find(packTypeParamNames.begin(), packTypeParamNames.end(),
+                  pType->name) != packTypeParamNames.end()) {
+      // `T... args` for a declared `T...` pack: the parameter's concrete type
+      // is a tuple of the trailing argument types.
+      isPackParam = true;
+      pType->name += "...";
+      isVariadicParam = false;
+    }
     if (isVariadicParam) {
       auto variadicType = std::make_shared<TypeASTNode>(
           pType ? pType->loc : peek().loc,
@@ -797,6 +831,7 @@ DeclPtr Parser::parseFunctionDecl(const std::vector<Attribute>& attributes) {
       pName = pNameTok.lexeme;
     }
     params.push_back({pName, pType, isVariadicParam});
+    params.back().isPack = isPackParam;
     if (!match(TokenKind::Comma)) break;
   }
   consume(TokenKind::RParen, "Expected ')' after function parameters");
@@ -829,6 +864,20 @@ DeclPtr Parser::parseFunctionDecl(const std::vector<Attribute>& attributes) {
 
 StmtPtr Parser::parseStatement() {
   Location loc = peek().loc;
+
+  if (isAttributeNext()) {
+    std::vector<Attribute> attrs = parseAttributes();
+    StmtPtr inner = parseStatement();
+    if (auto vDecl = std::dynamic_pointer_cast<VarDeclStmtAST>(inner)) {
+      vDecl->attributes.insert(vDecl->attributes.begin(), attrs.begin(),
+                               attrs.end());
+    } else if (auto sbDecl =
+                   std::dynamic_pointer_cast<StructuralBindingStmtAST>(inner)) {
+      sbDecl->attributes.insert(sbDecl->attributes.begin(), attrs.begin(),
+                                attrs.end());
+    }
+    return inner;
+  }
 
   if (check(TokenKind::KwConst)) {
     size_t savedPos = m_current;
@@ -1059,6 +1108,76 @@ StmtPtr Parser::parseDoWhileStmt() {
 StmtPtr Parser::parseForStmt() {
   Location loc = previous().loc;  // after 'for'
   consume(TokenKind::LParen, "Expected '(' after 'for'");
+
+  // Check if this is a range-for loop:
+  // e.g. `for (auto n : args)`, `for (int i : args)`, `for (n : args)`, or legacy `for (n in args)`.
+  // A range-for is characterized by a colon `:` (not part of a ternary `? :`) or keyword `in`
+  // appearing at paren/bracket/brace depth 0 before any semicolon `;`.
+  bool isRangeFor = false;
+  bool isColonSeparator = false;
+  int depth = 0;
+  bool sawQuestion = false;
+  for (size_t i = m_current; i < m_tokens.size(); ++i) {
+    TokenKind k = m_tokens[i].kind;
+    if (k == TokenKind::LParen || k == TokenKind::LBracket || k == TokenKind::LBrace) {
+      depth++;
+    } else if (k == TokenKind::RParen || k == TokenKind::RBracket || k == TokenKind::RBrace) {
+      if (depth == 0) break;
+      depth--;
+    } else if (depth == 0) {
+      if (k == TokenKind::Semicolon) {
+        break;  // Normal C-style for loop: for (init; cond; post)
+      }
+      if (k == TokenKind::Question) {
+        sawQuestion = true;
+      }
+      if (k == TokenKind::Colon && !sawQuestion) {
+        isRangeFor = true;
+        isColonSeparator = true;
+        break;
+      }
+      if (k == TokenKind::Identifier && m_tokens[i].lexeme == "in") {
+        isRangeFor = true;
+        isColonSeparator = false;
+        break;
+      }
+    }
+  }
+
+  if (isRangeFor) {
+    TypeASTPtr typeAst = nullptr;
+    std::string elementName;
+
+    if (check(TokenKind::KwAuto)) {
+      advance();
+      while (match(TokenKind::Ampersand) || match(TokenKind::Star)) {}
+      Token idTok = consume(TokenKind::Identifier,
+                            "Expected identifier after 'auto' in range-for loop");
+      elementName = idTok.lexeme;
+    } else if (check(TokenKind::Identifier) &&
+               ((isColonSeparator && peekNext().kind == TokenKind::Colon) ||
+                (!isColonSeparator && peekNext().kind == TokenKind::Identifier &&
+                 peekNext().lexeme == "in"))) {
+      elementName = advance().lexeme;
+    } else {
+      typeAst = parseType();
+      Token idTok = consume(TokenKind::Identifier,
+                            "Expected variable name after type in range-for loop");
+      elementName = idTok.lexeme;
+    }
+
+    if (isColonSeparator) {
+      consume(TokenKind::Colon, "Expected ':' in range-for loop");
+    } else {
+      consume(TokenKind::Identifier, "Expected 'in' in range-for loop");
+    }
+
+    ExprPtr iterable = parseExpression();
+    consume(TokenKind::RParen, "Expected ')' after range-for iterable");
+    StmtPtr body = parseStatement();
+    return std::make_shared<ForEachStmtAST>(loc, typeAst, elementName, iterable,
+                                            body);
+  }
 
   StmtPtr init = nullptr;
   if (!match(TokenKind::Semicolon)) {
@@ -1390,13 +1509,17 @@ ExprPtr Parser::parsePostfix() {
     } else if (match(TokenKind::LParen)) {
       // Function call or UFCS method call
       std::vector<ExprPtr> args;
+      std::vector<bool> spread;
       while (!isAtEnd() && !check(TokenKind::RParen)) {
         args.push_back(parseExpression());
+        spread.push_back(match(TokenKind::DotDotDot));
         if (!match(TokenKind::Comma)) break;
       }
       consume(TokenKind::RParen, "Expected ')' after call arguments");
-      expr = std::make_shared<CallExprAST>(loc, expr, std::vector<TypeASTPtr>{},
-                                           args);
+      auto callExpr = std::make_shared<CallExprAST>(
+          loc, expr, std::vector<TypeASTPtr>{}, args);
+      callExpr->argumentSpread = std::move(spread);
+      expr = callExpr;
     } else if (check(TokenKind::LBracket)) {
       if (isAttributeNext()) {
         break;
@@ -1429,6 +1552,7 @@ ExprPtr Parser::parsePostfix() {
       if (auto callExpr = std::dynamic_pointer_cast<CallExprAST>(expr)) {
         ExprPtr trailing = parseBlockExpression();
         callExpr->arguments.push_back(trailing);
+        callExpr->argumentSpread.push_back(false);
       } else if (isLambdaBlock()) {
         ExprPtr trailing = parseClosureExpression();
         std::vector<ExprPtr> args = {trailing};
@@ -1895,7 +2019,7 @@ ExprPtr Parser::parseBlockExpression() {
 
 ExprPtr Parser::parseClosureExpression() {
   Location loc = peek().loc;
-  consume(TokenKind::LBrace, "Expected '{' to start lambda expression");
+  const bool startsWithBrace = match(TokenKind::LBrace);
 
   std::vector<ClosureParam> params;
   bool hasParen = match(TokenKind::LParen);
@@ -1916,12 +2040,19 @@ ExprPtr Parser::parseClosureExpression() {
       if (check(TokenKind::Identifier)) {
         pName = advance().lexeme;
       } else {
-      error(peek().loc, "Expected parameter in lambda declaration");
-      advance();
+        error(peek().loc, "Expected parameter in lambda declaration");
+        advance();
       }
     }
 
-    params.push_back({pName, pType});
+    const bool inferParamType =
+        (!pType || (pType->name == "auto" && !pType->isPointer &&
+                    !pType->isArray && !pType->isSlice && !pType->isMap &&
+                    !pType->isTuple && !pType->isFunctionType));
+    if (inferParamType && pType && pType->name == "auto") {
+      pType = nullptr;
+    }
+    params.push_back({pName, pType, inferParamType});
     if (!match(TokenKind::Comma)) break;
   }
 
@@ -1931,6 +2062,17 @@ ExprPtr Parser::parseClosureExpression() {
 
   consume(TokenKind::Arrow, "Expected '->' in lambda expression");
 
+  if (!startsWithBrace) {
+    if (check(TokenKind::LBrace)) {
+      ExprPtr body = parseBlockExpression();
+      return std::make_shared<ClosureExprAST>(loc, params, nullptr, body);
+    }
+    ExprPtr exprBody = parseExpression();
+    auto blockBody = std::make_shared<BlockExprAST>(
+        loc, std::vector<StmtPtr>{}, exprBody);
+    return std::make_shared<ClosureExprAST>(loc, params, nullptr, blockBody);
+  }
+
   std::vector<StmtPtr> stmts;
   ExprPtr yieldValue = nullptr;
   ExprPtr lastExpr = nullptr;
@@ -1939,7 +2081,9 @@ ExprPtr Parser::parseClosureExpression() {
     StmtPtr stmt = parseStatement();
     stmts.push_back(stmt);
 
-    if (auto eStmt = std::dynamic_pointer_cast<ExprStmtAST>(stmt)) {
+    if (auto yStmt = std::dynamic_pointer_cast<YieldStmtAST>(stmt)) {
+      yieldValue = yStmt->value;
+    } else if (auto eStmt = std::dynamic_pointer_cast<ExprStmtAST>(stmt)) {
       lastExpr = eStmt->expr;
     }
   }
@@ -2117,7 +2261,13 @@ std::shared_ptr<ProgramAST> Parser::parseProgramImpl() {
           auto stmt = parseStatement();
           if (stmt && !attributes.empty()) {
             if (auto vDecl = std::dynamic_pointer_cast<VarDeclStmtAST>(stmt)) {
-              vDecl->attributes = attributes;
+              vDecl->attributes.insert(vDecl->attributes.begin(),
+                                       attributes.begin(), attributes.end());
+            } else if (auto sbDecl =
+                           std::dynamic_pointer_cast<StructuralBindingStmtAST>(
+                               stmt)) {
+              sbDecl->attributes.insert(sbDecl->attributes.begin(),
+                                        attributes.begin(), attributes.end());
             }
           }
           program->topStatements.push_back(stmt);

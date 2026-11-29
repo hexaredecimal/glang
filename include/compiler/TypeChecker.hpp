@@ -17,6 +17,7 @@ struct TypeCheckResult {
     std::vector<ASTNodePtr> astNodesToCodeGen;
     std::vector<std::shared_ptr<FunctionDeclAST>> instantiatedFunctions;
     std::vector<TypePtr> instantiatedTypes;
+    std::vector<UsedAttributeInfo> usedAttributes;
 
     bool hasErrors() const { return !errors.empty(); }
 };
@@ -51,6 +52,7 @@ private:
     void checkWhileStmt(std::shared_ptr<WhileStmtAST> stmt);
     void checkDoWhileStmt(std::shared_ptr<DoWhileStmtAST> stmt);
     void checkForStmt(std::shared_ptr<ForStmtAST> stmt);
+    void checkForEachStmt(std::shared_ptr<ForEachStmtAST> stmt);
 
     void instantiateType(TypePtr type, const Location& loc);
     std::string instantiateFunction(std::shared_ptr<FunctionDeclAST> fDecl, const std::map<std::string, TypePtr>& bindings, const Location& loc);
@@ -170,7 +172,8 @@ private:
                             TypePtr expectedType = nullptr);
     TypePtr checkBlockExpr(std::shared_ptr<BlockExprAST> expr,
                            TypePtr expectedType = nullptr);
-    TypePtr checkClosureExpr(std::shared_ptr<ClosureExprAST> expr);
+    TypePtr checkClosureExpr(std::shared_ptr<ClosureExprAST> expr,
+                             TypePtr expectedType = nullptr);
     TypePtr checkAssignExpr(std::shared_ptr<AssignExprAST> expr);
     bool inferGenericStructFromAssignment(ExprPtr target, TypePtr valueType,
                                           const Location& loc);
@@ -182,11 +185,28 @@ private:
     TypePtr checkNullLiteralExpr(std::shared_ptr<NullLiteralExprAST> expr);
     bool isCoreManagedType(TypePtr type) const;
     bool isCoreListType(TypePtr type) const;
+    bool isStdListType(TypePtr type) const;
     bool isCoreLazyType(TypePtr type) const;
     std::string qualifyImportedFunctionName(const FunctionDeclAST& function,
                                             const std::string& name) const;
 
     bool deduceTemplateArgs(TypePtr paramType, TypePtr argType, std::map<std::string, TypePtr>& bindings);
+
+    bool isBuiltInAttributeName(const std::string& name) const;
+    bool isAllowedAttributeFieldType(TypePtr type, std::set<std::string>& visiting) const;
+    std::shared_ptr<StructDeclAST> findAttributeStructDecl(const std::string& name) const;
+    void validateAttributeStructs();
+    UsedAttributeValue defaultAttributeValueForType(TypePtr type, std::set<std::string>& visiting);
+    UsedAttributeValue extractAttributeValue(ExprPtr expr, TypePtr expectedType, const Location& loc);
+    UsedAttributeValue evaluateAttributeStructInstance(std::shared_ptr<StructDeclAST> attrDecl,
+                                                       const std::vector<AttributeArg>& args,
+                                                       const Location& attrLoc);
+    void checkAndRecordAttributes(const ASTNode* site,
+                                  const std::vector<Attribute>& attributes,
+                                  const std::string& targetName,
+                                  bool isFunction = false,
+                                  const std::string& functionMangledName = "");
+    void resetExprInferredTypes(ExprPtr expr);
 
     SymbolTable m_symbolTable;
     TypeCheckResult m_result;
@@ -202,6 +222,10 @@ private:
     std::map<std::string, std::shared_ptr<StructDeclAST>> m_genericStructDecls;
     std::map<std::string, std::shared_ptr<UnionDeclAST>> m_genericUnionDecls;
     std::map<std::string, std::shared_ptr<FunctionDeclAST>> m_genericFuncDecls;
+    std::map<std::string, std::shared_ptr<StructDeclAST>> m_attributeStructDecls;
+    std::set<std::pair<const ASTNode*, size_t>> m_recordedAttributeSites;
+    std::set<std::string> m_validatedAttributeStructs;
+    std::map<std::string, std::shared_ptr<ClosureExprAST>> m_autoClosureVars;
 
     // Note:  Deduplication trackers for instantiated functions/types
     std::set<std::string> m_instantiatedTypeKeys;

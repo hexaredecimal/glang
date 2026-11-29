@@ -362,6 +362,13 @@ std::string DoWhileStmtAST::toTreeString(int indent) const {
     return res;
 }
 
+std::string ForEachStmtAST::toTreeString(int indent) const {
+    std::string res = makeIndent(indent) + "ForEachStmt(" + (typeAst ? "typed " : "") + elementName + ")\n";
+    res += makeIndent(indent + 1) + "Iterable:\n" + (iterable ? iterable->toTreeString(indent + 2) : makeIndent(indent + 2) + "<null>") + "\n";
+    res += makeIndent(indent + 1) + "Body:\n" + (body ? body->toTreeString(indent + 2) : makeIndent(indent + 2) + "<null>");
+    return res;
+}
+
 std::string ForStmtAST::toTreeString(int indent) const {
     std::string res = makeIndent(indent) + "ForStmt\n";
     res += makeIndent(indent + 1) + "Init:\n" + (init ? init->toTreeString(indent + 2) : makeIndent(indent + 2) + "<none>") + "\n";

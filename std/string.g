@@ -3,6 +3,7 @@ import std.string.prelude;
 import std.string.string;
 import std.string.buffer;
 import std.string.builder;
+import std.string.format;
 import std.string.compare;
 import std.string.conv;
 import std.string.count;

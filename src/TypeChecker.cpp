@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <iostream>
 #include <functional>
+#include <unordered_set>
 
 namespace Glang {
 
@@ -21,6 +22,11 @@ static TypeASTPtr makeTypeASTFromType(TypePtr type, const Location& loc) {
   if (type->isPointer()) {
     node->isPointer = true;
     node->pointerBase = makeTypeASTFromType(type->pointerBase, loc);
+    // `const char*` is represented by a const pointee in parsed type ASTs.
+    // Carry the pointer's constness over to the base so code generation
+    // round-trips the qualifier.
+    if (type->isConst && node->pointerBase) node->pointerBase->isConst = true;
+    node->isConst = false;
   } else if (type->isArray()) {
     node->isArray = true;
     node->arraySize = type->arraySize;
@@ -199,6 +205,8 @@ static ExprPtr cloneExpr(const ExprPtr& expr) {
     cloned->targetParamTypes = node->targetParamTypes;
     cloned->targetReturnType = node->targetReturnType;
     cloned->targetVariadic = node->targetVariadic;
+    cloned->targetPack = node->targetPack;
+    cloned->argumentSpread = node->argumentSpread;
     copy = std::move(cloned);
   } else if (auto node = std::dynamic_pointer_cast<StaticMethodCallExprAST>(expr)) {
     std::vector<TypeASTPtr> templateArgs;
@@ -296,6 +304,17 @@ static StmtPtr cloneStmt(const StmtPtr& stmt) {
     copy = std::make_shared<ForStmtAST>(
         node->loc, cloneStmt(node->init), cloneExpr(node->condition),
         cloneExpr(node->post), cloneStmt(node->body));
+  } else if (auto node = std::dynamic_pointer_cast<ForEachStmtAST>(stmt)) {
+    auto cloned = std::make_shared<ForEachStmtAST>(
+        node->loc, cloneTypeAST(node->typeAst), node->elementName,
+        cloneExpr(node->iterable), cloneStmt(node->body));
+    if (node->loweredLoop) {
+      cloned->loweredLoop = cloneStmt(node->loweredLoop);
+    }
+    for (const auto& expanded : node->expandedBodies) {
+      cloned->expandedBodies.push_back(cloneStmt(expanded));
+    }
+    copy = std::move(cloned);
   } else if (auto node = std::dynamic_pointer_cast<TypeAliasStmtAST>(stmt)) {
     std::shared_ptr<TypeAliasDeclAST> alias;
     if (node->decl) {
@@ -329,6 +348,20 @@ static TypePtr normalizeVariadicParameterType(TypePtr type) {
 static bool isExternFunction(const FunctionDeclAST* function) {
   return function &&
          (!function->body || hasAttribute(function->attributes, "extern"));
+}
+
+// A pack function is a generic function whose final parameter is a `T...`
+// variadic type pack. Its concrete parameter type is a tuple.
+static bool isPackFunction(const std::shared_ptr<FunctionDeclAST>& function) {
+  return function && !function->typeParams.empty() &&
+         !function->parameters.empty() &&
+         function->parameters.back().isPack;
+}
+
+static bool hasSpreadArgument(const std::shared_ptr<CallExprAST>& expr,
+                              size_t index) {
+  return expr && index < expr->argumentSpread.size() &&
+         expr->argumentSpread[index];
 }
 
 std::string TypeChecker::qualifyImportedFunctionName(
@@ -377,8 +410,29 @@ TypePtr TypeChecker::resolveTypeAST(TypeASTPtr ast) {
   if (!ast) return Type::makeUnknown();
 
   if (ast->isAmbiguousArrayOrMap && ast->keyType) {
-    Symbol* keySymbol = m_symbolTable.lookupType(ast->keyType->name);
-    if (keySymbol && keySymbol->isType) {
+    auto isKnownMapKeyType = [&](const std::string& typeName) -> bool {
+      if (m_symbolTable.lookupType(typeName)) return true;
+      size_t pos = typeName.rfind("::");
+      if (pos != std::string::npos) {
+        std::string prefix = typeName.substr(0, pos);
+        std::string member = typeName.substr(pos + 2);
+        Symbol* pSym = m_symbolTable.lookupType(prefix);
+        if (pSym && pSym->type) {
+          TypePtr pType = pSym->type->underlyingType();
+          if (pType) {
+            if (m_symbolTable.lookupType(pType->name + "::" + member)) return true;
+            auto ownerDecl = m_allStructDecls.find(pType->name);
+            if (ownerDecl != m_allStructDecls.end() && ownerDecl->second) {
+              for (const auto& alias : ownerDecl->second->typeAliases) {
+                if (alias && alias->aliasName == member) return true;
+              }
+            }
+          }
+        }
+      }
+      return false;
+    };
+    if (isKnownMapKeyType(ast->keyType->name)) {
       ast->isAmbiguousArrayOrMap = false;
       ast->isRuntimeSizedArray = false;
       ast->isArray = false;
@@ -428,6 +482,10 @@ TypePtr TypeChecker::resolveTypeAST(TypeASTPtr ast) {
     f->isConst = ast->isConst;
     f->isFunctionPointer = ast->isFunctionPointer;
     return f;
+  }
+
+  if (ast->name == "auto" && ast->templateArgs.empty()) {
+    return Type::makeUnknown();
   }
 
   Symbol* sym = m_symbolTable.lookupType(ast->name);
@@ -600,6 +658,35 @@ static bool containsGenericParam(TypePtr type) {
   if (type->returnType && containsGenericParam(type->returnType)) return true;
   for (const auto& elem : type->tupleElementTypes) {
     if (containsGenericParam(elem)) return true;
+  }
+  return false;
+}
+
+static bool containsUnknownType(TypePtr type) {
+  if (!type) return false;
+  if (type->isUnknown()) return true;
+  if (type->pointerBase && containsUnknownType(type->pointerBase)) return true;
+  if (type->elementType && containsUnknownType(type->elementType)) return true;
+  if (type->keyType && containsUnknownType(type->keyType)) return true;
+  if (type->aliasTarget && containsUnknownType(type->aliasTarget)) return true;
+  for (const auto& arg : type->typeArgs) {
+    if (containsUnknownType(arg)) return true;
+  }
+  for (const auto& param : type->paramTypes) {
+    if (containsUnknownType(param)) return true;
+  }
+  if (type->returnType && containsUnknownType(type->returnType)) return true;
+  for (const auto& elem : type->tupleElementTypes) {
+    if (containsUnknownType(elem)) return true;
+  }
+  return false;
+}
+
+static bool isClosureNeedingInference(const ExprPtr& expr) {
+  auto cls = std::dynamic_pointer_cast<ClosureExprAST>(expr);
+  if (!cls) return false;
+  for (const auto& p : cls->params) {
+    if (p.inferType || !p.typeAst || p.typeAst->name == "auto") return true;
   }
   return false;
 }
@@ -877,7 +964,7 @@ std::string TypeChecker::instantiateFunction(std::shared_ptr<FunctionDeclAST> fD
     TypePtr subPType = pType ? pType->substitute(bindings) : nullptr;
     pTypes.push_back(subPType);
     instParams.push_back(
-        {p.name, makeTypeASTFromType(subPType, loc), p.isVariadic});
+        {p.name, makeTypeASTFromType(subPType, loc), p.isVariadic, p.isPack});
   }
 
   const std::string scopedOwner = fDecl->ownerTypeName;
@@ -928,7 +1015,11 @@ std::string TypeChecker::instantiateFunction(std::shared_ptr<FunctionDeclAST> fD
       loc, fDecl->name, scopedOwner,
       std::vector<std::string>{},  // empty typeParams -> concrete
       instParams, instRetAst, instBody, fDecl->isShorthand);
-  instFunc->attributes = fDecl->attributes;
+  for (const auto& attr : fDecl->attributes) {
+    if (isBuiltInAttributeName(attr.name)) {
+      instFunc->attributes.push_back(attr);
+    }
+  }
 
   instFunc->inferredType = Type::makeFunction(pTypes, subRetType);
   instFunc->mangledName = instMangled;
@@ -994,6 +1085,13 @@ void TypeChecker::substituteGenericExpressionTypes(
       visitExpression(loop->condition);
       visitExpression(loop->post);
       visitStatement(loop->body);
+    } else if (auto loop = std::dynamic_pointer_cast<ForEachStmtAST>(stmt)) {
+      visitExpression(loop->iterable);
+      visitStatement(loop->body);
+      if (loop->loweredLoop) visitStatement(loop->loweredLoop);
+      for (const auto& expanded : loop->expandedBodies) {
+        visitStatement(expanded);
+      }
     }
   };
 
@@ -1109,6 +1207,9 @@ void TypeChecker::registerTypes(std::shared_ptr<ProgramAST> program) {
       }
       auto stType = Type::makeStruct(sDecl->name, typeParams);
       m_symbolTable.defineType(sDecl->name, stType);
+      if (hasAttribute(sDecl->attributes, "attribute")) {
+        m_attributeStructDecls[sDecl->name] = sDecl;
+      }
       if (!sDecl->typeParams.empty()) {
         m_genericStructDecls[sDecl->name] = sDecl;
       }
@@ -1188,6 +1289,59 @@ void TypeChecker::registerTypes(std::shared_ptr<ProgramAST> program) {
           }
         }
         m_symbolTable.exitScope();
+      }
+    }
+  }
+
+  // Pass 3: Refresh non-generic aggregate field types so forward-referenced
+  // structs/unions (and types wrapping them in pointers/tuples/maps/generics)
+  // see complete .fields without unbounded recursion.
+  auto syncShallowAggregates = [&](const auto& self, TypePtr type,
+                                   std::unordered_set<const Type*>& visited) -> void {
+    if (!type) return;
+    if (!visited.insert(type.get()).second) return;
+    if ((type->isStruct() || type->isUnion()) && type->typeArgs.empty()) {
+      Symbol* sym = m_symbolTable.lookupType(type->name);
+      if (sym && sym->type && !sym->type->fields.empty() &&
+          type->fields.empty()) {
+        type->fields = sym->type->fields;
+      }
+    }
+    self(self, type->pointerBase, visited);
+    self(self, type->elementType, visited);
+    self(self, type->keyType, visited);
+    self(self, type->returnType, visited);
+    self(self, type->aliasTarget, visited);
+    for (const auto& arg : type->typeArgs) self(self, arg, visited);
+    for (const auto& param : type->paramTypes) self(self, param, visited);
+    for (const auto& elem : type->tupleElementTypes) self(self, elem, visited);
+  };
+  {
+    std::unordered_set<const Type*> visited;
+    for (const auto& decl : program->declarations) {
+      if (auto sDecl = std::dynamic_pointer_cast<StructDeclAST>(decl)) {
+        Symbol* sym = m_symbolTable.lookupType(sDecl->name);
+        if (sym && sym->type) {
+          for (auto& f : sym->type->fields) {
+            syncShallowAggregates(syncShallowAggregates, f.type, visited);
+          }
+        }
+      } else if (auto uDecl = std::dynamic_pointer_cast<UnionDeclAST>(decl)) {
+        Symbol* sym = m_symbolTable.lookupType(uDecl->name);
+        if (sym && sym->type) {
+          for (auto& f : sym->type->fields) {
+            syncShallowAggregates(syncShallowAggregates, f.type, visited);
+          }
+        }
+      }
+    }
+    for (const auto& instType : m_result.instantiatedTypes) {
+      if (!instType) continue;
+      for (const auto& arg : instType->typeArgs) {
+        syncShallowAggregates(syncShallowAggregates, arg, visited);
+      }
+      for (auto& f : instType->fields) {
+        syncShallowAggregates(syncShallowAggregates, f.type, visited);
       }
     }
   }
@@ -1362,6 +1516,14 @@ void TypeChecker::registerTopLevelVariables(std::shared_ptr<ProgramAST> program)
       }
       if (!declType) declType = Type::makePrimitive("int");
       vStmt->inferredType = declType;
+      if (auto clsInit = std::dynamic_pointer_cast<ClosureExprAST>(
+              vStmt->initializer)) {
+        if (containsUnknownType(declType)) {
+          m_autoClosureVars[vStmt->name] = clsInit;
+        }
+      }
+      checkAndRecordAttributes(vStmt.get(), vStmt->attributes, vStmt->name,
+                               false, "");
       m_symbolTable.defineVar(vStmt->name, declType, vStmt->isConst,
                               vStmt->isStatic);
     }
@@ -1463,6 +1625,7 @@ void TypeChecker::processImports(std::shared_ptr<ProgramAST> program) {
         // Register types and functions from imported module into symbol table
         registerTypes(modProgram);
         registerFunctions(modProgram);
+        validateAttributeStructs();
         registerTopLevelVariables(modProgram);
         for (const auto& decl : modProgram->declarations) {
           bool emitImportedDecl = false;
@@ -1551,6 +1714,10 @@ TypeCheckResult TypeChecker::check(std::shared_ptr<ProgramAST> program) {
   m_instantiatingTypeKeys.clear();
   m_instantiatedTypesByKey.clear();
   m_instantiatedFuncKeys.clear();
+  m_attributeStructDecls.clear();
+  m_recordedAttributeSites.clear();
+  m_validatedAttributeStructs.clear();
+  m_autoClosureVars.clear();
   m_activeImports.clear();
   m_importStack.clear();
   m_importedModules.clear();
@@ -1561,6 +1728,7 @@ TypeCheckResult TypeChecker::check(std::shared_ptr<ProgramAST> program) {
 
   registerTypes(program);
   registerFunctions(program);
+  validateAttributeStructs();
   registerTopLevelVariables(program);
 
   for (const auto& stmt : program->topStatements) {
@@ -1823,7 +1991,12 @@ void TypeChecker::checkDeclaration(DeclPtr decl) {
       }
     }
 
+    std::string targetName = fDecl->ownerTypeName.empty()
+                                 ? fDecl->name
+                                 : (fDecl->ownerTypeName + "::" + fDecl->name);
     if (!fDecl->typeParams.empty()) {
+      checkAndRecordAttributes(fDecl.get(), fDecl->attributes, targetName,
+                               true, "");
       // Uninstantiated generic function template; body will be type checked
       // when instantiated
       return;
@@ -1832,13 +2005,12 @@ void TypeChecker::checkDeclaration(DeclPtr decl) {
     m_symbolTable.enterScope();
 
     // Check attributes on function declaration
-    for (const auto& attr : fDecl->attributes) {
-      for (const auto& arg : attr.args) {
-        if (arg.value) {
-          checkExpression(arg.value);
-        }
-      }
-    }
+    const bool hasAddressableBody =
+        fDecl->body && !isExternFunction(fDecl.get()) &&
+        !(fDecl->name == "main" && fDecl->ownerTypeName.empty());
+    checkAndRecordAttributes(
+        fDecl.get(), fDecl->attributes, targetName, true,
+        hasAddressableBody ? fDecl->mangledName : std::string(""));
 
     if (hasAttribute(fDecl->attributes, "user_literal")) {
       if (fDecl->parameters.size() != 1) {
@@ -1927,13 +2099,27 @@ void TypeChecker::checkDeclaration(DeclPtr decl) {
     m_disallowCustomOperators = oldDisallowCustomOperators;
     m_symbolTable.exitScope();
   } else if (decl) {
-    for (const auto& attr : decl->attributes) {
-      for (const auto& arg : attr.args) {
-        if (arg.value) {
-          checkExpression(arg.value);
-        }
+    std::string targetName;
+    if (auto sDecl = std::dynamic_pointer_cast<StructDeclAST>(decl)) {
+      targetName = sDecl->name;
+    } else if (auto uDecl = std::dynamic_pointer_cast<UnionDeclAST>(decl)) {
+      targetName = uDecl->name;
+      if (hasAttribute(uDecl->attributes, "attribute")) {
+        error(uDecl->loc, "[[attribute]] can only be applied to struct declarations");
+      }
+    } else if (auto eDecl = std::dynamic_pointer_cast<EnumDeclAST>(decl)) {
+      targetName = eDecl->name;
+      if (hasAttribute(eDecl->attributes, "attribute")) {
+        error(eDecl->loc, "[[attribute]] can only be applied to struct declarations");
+      }
+    } else if (auto taDecl = std::dynamic_pointer_cast<TypeAliasDeclAST>(decl)) {
+      targetName = taDecl->aliasName;
+      if (hasAttribute(taDecl->attributes, "attribute")) {
+        error(taDecl->loc, "[[attribute]] can only be applied to struct declarations");
       }
     }
+    checkAndRecordAttributes(decl.get(), decl->attributes, targetName, false,
+                             "");
   }
 }
 
@@ -1941,13 +2127,13 @@ void TypeChecker::checkStatement(StmtPtr stmt) {
   if (!stmt) return;
 
   if (auto sbStmt = std::dynamic_pointer_cast<StructuralBindingStmtAST>(stmt)) {
-    for (const auto& attr : sbStmt->attributes) {
-      for (const auto& arg : attr.args) {
-        if (arg.value) {
-          checkExpression(arg.value);
-        }
-      }
+    std::string joinedNames;
+    for (size_t i = 0; i < sbStmt->symbols.size(); ++i) {
+      if (i > 0) joinedNames += ", ";
+      joinedNames += sbStmt->symbols[i];
     }
+    checkAndRecordAttributes(sbStmt.get(), sbStmt->attributes, joinedNames,
+                             false, "");
 
     if (!sbStmt->initializer) {
         error(sbStmt->loc, "Structural binding used without a rvalue expression");
@@ -2038,13 +2224,8 @@ void TypeChecker::checkStatement(StmtPtr stmt) {
         }
     }
   } else if (auto vStmt = std::dynamic_pointer_cast<VarDeclStmtAST>(stmt)) {
-    for (const auto& attr : vStmt->attributes) {
-      for (const auto& arg : attr.args) {
-        if (arg.value) {
-          checkExpression(arg.value);
-        }
-      }
-    }
+    checkAndRecordAttributes(vStmt.get(), vStmt->attributes, vStmt->name, false,
+                             "");
     TypePtr declType =
         vStmt->typeAst ? resolveTypeAST(vStmt->typeAst) : nullptr;
     TypePtr expectedInitType =
@@ -2097,6 +2278,12 @@ void TypeChecker::checkStatement(StmtPtr stmt) {
     }
 
     vStmt->inferredType = declType;
+    if (auto clsInit = std::dynamic_pointer_cast<ClosureExprAST>(
+            vStmt->initializer)) {
+      if (containsUnknownType(declType)) {
+        m_autoClosureVars[vStmt->name] = clsInit;
+      }
+    }
     if (declType && declType->kind != TypeKind::Error &&
         !runtimeSizedArray) {
       vStmt->typeAst = makeTypeASTFromType(declType, vStmt->loc);
@@ -2152,6 +2339,9 @@ void TypeChecker::checkStatement(StmtPtr stmt) {
     checkDoWhileStmt(doWhileStmt);
   } else if (auto forStmt = std::dynamic_pointer_cast<ForStmtAST>(stmt)) {
     checkForStmt(forStmt);
+  } else if (auto forEachStmt =
+                 std::dynamic_pointer_cast<ForEachStmtAST>(stmt)) {
+    checkForEachStmt(forEachStmt);
   } else if (auto dStmt = std::dynamic_pointer_cast<DeferStmtAST>(stmt)) {
     if (dStmt->deferredStmt) {
       checkStatement(dStmt->deferredStmt);
@@ -2207,6 +2397,133 @@ void TypeChecker::checkForStmt(std::shared_ptr<ForStmtAST> stmt) {
   m_symbolTable.exitScope();
 }
 
+void TypeChecker::checkForEachStmt(std::shared_ptr<ForEachStmtAST> stmt) {
+  if (!stmt) return;
+  stmt->loweredLoop = nullptr;
+  stmt->expandedBodies.clear();
+
+  TypePtr iterableType = stmt->iterable ? checkExpression(stmt->iterable)
+                                        : nullptr;
+  TypePtr tupleType =
+      iterableType ? iterableType->underlyingType() : nullptr;
+
+  if (tupleType && tupleType->isTuple()) {
+    TypePtr expectedType =
+        stmt->typeAst ? resolveTypeAST(stmt->typeAst) : nullptr;
+    m_loopDepth++;
+    for (const auto& elementType : tupleType->tupleElementTypes) {
+      if (expectedType && !isAssignable(elementType, expectedType)) {
+        error(stmt->loc,
+              "Cannot assign pack element of type '" +
+                  (elementType ? elementType->toString() : std::string("void")) +
+                  "' to variable of type '" + expectedType->toString() + "'");
+      }
+      StmtPtr elementBody = stmt->body ? cloneStmt(stmt->body) : nullptr;
+      if (elementBody) {
+        auto wrapper = std::make_shared<BlockExprAST>(
+            stmt->loc, std::vector<StmtPtr>{elementBody});
+        resetExprInferredTypes(wrapper);
+      }
+      m_symbolTable.enterScope();
+      m_symbolTable.defineVar(stmt->elementName,
+                              expectedType ? expectedType : elementType, false);
+      if (elementBody) checkStatement(elementBody);
+      m_symbolTable.exitScope();
+      stmt->expandedBodies.push_back(elementBody);
+    }
+    m_loopDepth--;
+    return;
+  }
+
+  // Non-tuple iterable: Iterator-based range for loop!
+  static int s_nextIterId = 0;
+  int iterId = s_nextIterId++;
+  std::string collVarName = "_glang_coll_" + std::to_string(iterId);
+  std::string iterVarName = "_glang_iter_" + std::to_string(iterId);
+
+  // Check if iterableType is already an iterator (has has_next method/function)
+  bool isAlreadyIterator = false;
+  std::vector<Symbol*> hasNextFuncs = m_symbolTable.lookupFunctions("has_next");
+  for (Symbol* fnSym : hasNextFuncs) {
+    if (fnSym && fnSym->type && fnSym->type->isFunction() &&
+        !fnSym->type->paramTypes.empty()) {
+      TypePtr param0 = fnSym->type->paramTypes[0];
+      if (param0 && param0->isPointer()) param0 = param0->pointerBase;
+      if (param0 && iterableType) {
+        TypePtr normIter = iterableType->underlyingType();
+        TypePtr normParam = param0->underlyingType();
+        if ((normIter && normParam && normIter->equals(normParam)) ||
+            isAssignable(iterableType, param0)) {
+          isAlreadyIterator = true;
+          break;
+        }
+      }
+    }
+  }
+
+  // Hoist iterable to a local variable to extend its lifetime across the entire loop:
+  auto collVarDecl = std::make_shared<VarDeclStmtAST>(
+      stmt->loc, collVarName, nullptr, stmt->iterable);
+  auto collIdExpr = std::make_shared<IdentifierExprAST>(stmt->loc, collVarName);
+
+  ExprPtr iterExpr;
+  if (isAlreadyIterator) {
+    iterExpr = collIdExpr;
+  } else {
+    auto iterAccess = std::make_shared<MemberAccessExprAST>(
+        stmt->loc, collIdExpr, "iter");
+    iterExpr = std::make_shared<CallExprAST>(
+        stmt->loc, iterAccess, std::vector<ExprPtr>{});
+  }
+
+  auto iterVarDecl = std::make_shared<VarDeclStmtAST>(
+      stmt->loc, iterVarName, nullptr, iterExpr);
+
+  auto hasNextAccess = std::make_shared<MemberAccessExprAST>(
+      stmt->loc, std::make_shared<IdentifierExprAST>(stmt->loc, iterVarName),
+      "has_next");
+  auto hasNextCall = std::make_shared<CallExprAST>(
+      stmt->loc, hasNextAccess, std::vector<ExprPtr>{});
+
+  auto nextAccess = std::make_shared<MemberAccessExprAST>(
+      stmt->loc, std::make_shared<IdentifierExprAST>(stmt->loc, iterVarName),
+      "next");
+  auto nextCall = std::make_shared<CallExprAST>(
+      stmt->loc, nextAccess, std::vector<ExprPtr>{});
+
+  auto elemVarDecl = std::make_shared<VarDeclStmtAST>(
+      stmt->loc, stmt->elementName, stmt->typeAst, nextCall);
+
+  std::vector<StmtPtr> whileBodyStmts;
+  whileBodyStmts.push_back(elemVarDecl);
+  if (auto exprStmt = std::dynamic_pointer_cast<ExprStmtAST>(stmt->body)) {
+    if (auto blockExpr = std::dynamic_pointer_cast<BlockExprAST>(exprStmt->expr)) {
+      for (const auto& s : blockExpr->statements) {
+        whileBodyStmts.push_back(s);
+      }
+    } else {
+      whileBodyStmts.push_back(stmt->body);
+    }
+  } else {
+    whileBodyStmts.push_back(stmt->body);
+  }
+
+  auto whileBodyBlock = std::make_shared<BlockExprAST>(
+      stmt->loc, whileBodyStmts);
+  auto whileBodyStmt = std::make_shared<ExprStmtAST>(stmt->loc, whileBodyBlock);
+
+  auto whileStmt = std::make_shared<WhileStmtAST>(
+      stmt->loc, hasNextCall, whileBodyStmt);
+
+  std::vector<StmtPtr> outerStmts{collVarDecl, iterVarDecl, whileStmt};
+  auto outerBlock = std::make_shared<BlockExprAST>(stmt->loc, outerStmts);
+  stmt->loweredLoop = std::make_shared<ExprStmtAST>(stmt->loc, outerBlock);
+
+  m_loopDepth++;
+  checkStatement(stmt->loweredLoop);
+  m_loopDepth--;
+}
+
 TypePtr TypeChecker::checkExpression(ExprPtr expr, TypePtr expectedType) {
   if (!expr) return Type::makePrimitive("void");
 
@@ -2217,7 +2534,7 @@ TypePtr TypeChecker::checkExpression(ExprPtr expr, TypePtr expectedType) {
   // is re-checked once per candidate per level and grows exponentially.
   if (!expectedType && expr->inferredType &&
       expr->inferredType->kind != TypeKind::Error &&
-      !expr->inferredType->isUnknown()) {
+      !containsUnknownType(expr->inferredType)) {
     return expr->inferredType;
   }
 
@@ -2320,7 +2637,7 @@ TypePtr TypeChecker::checkExpression(ExprPtr expr, TypePtr expectedType) {
   } else if (auto blkExpr = std::dynamic_pointer_cast<BlockExprAST>(expr)) {
     type = checkBlockExpr(blkExpr, expectedType);
   } else if (auto clsExpr = std::dynamic_pointer_cast<ClosureExprAST>(expr)) {
-    type = checkClosureExpr(clsExpr);
+    type = checkClosureExpr(clsExpr, expectedType);
   } else if (auto assExpr = std::dynamic_pointer_cast<AssignExprAST>(expr)) {
     type = checkAssignExpr(assExpr);
   } else if (auto castExpr = std::dynamic_pointer_cast<CastExprAST>(expr)) {
@@ -2462,6 +2779,9 @@ TypePtr TypeChecker::checkBinaryOperation(const std::string& op, TypePtr lType,
     return Type::makeError();
 
   if (op == "==" || op == "!=") {
+    if (lType->isUnknown() || rType->isUnknown()) {
+      return Type::makePrimitive("bool");
+    }
     const bool comparesCorePointerWithNull =
         (leftIsNull && isCoreManagedType(rType)) ||
         (rightIsNull && isCoreManagedType(lType));
@@ -2477,6 +2797,9 @@ TypePtr TypeChecker::checkBinaryOperation(const std::string& op, TypePtr lType,
   }
 
   if (op == "<" || op == "<=" || op == ">" || op == ">=") {
+    if (lType->isUnknown() || rType->isUnknown()) {
+      return Type::makePrimitive("bool");
+    }
     if (isAggregateType(lType) || isAggregateType(rType)) {
       error(loc, "Cannot perform relational comparison '" + op +
                            "' on aggregate types '" + lType->toString() +
@@ -2487,6 +2810,9 @@ TypePtr TypeChecker::checkBinaryOperation(const std::string& op, TypePtr lType,
   }
 
   if (op == "&&" || op == "||") {
+    if (lType->isUnknown() || rType->isUnknown()) {
+      return Type::makePrimitive("bool");
+    }
     if (isAggregateType(lType) || isAggregateType(rType)) {
       error(loc,
             "Cannot perform logical operator '" + op + "' on aggregate types");
@@ -2496,6 +2822,11 @@ TypePtr TypeChecker::checkBinaryOperation(const std::string& op, TypePtr lType,
   }
 
   if (op == "+") {
+    if (lType->isUnknown() || rType->isUnknown()) {
+      if (rType->isPointer()) return rType;
+      if (lType->isPointer()) return lType;
+      return Type::makeUnknown();
+    }
     if (lType->isPointer() && isIntegerPrimitive(rType)) return lType;
     if (isIntegerPrimitive(lType) && rType->isPointer()) return rType;
     if (isNumericPrimitive(lType) && isNumericPrimitive(rType)) {
@@ -2515,6 +2846,10 @@ TypePtr TypeChecker::checkBinaryOperation(const std::string& op, TypePtr lType,
   }
 
   if (op == "-") {
+    if (lType->isUnknown() || rType->isUnknown()) {
+      if (lType->isPointer() && rType->isUnknown()) return lType;
+      return Type::makeUnknown();
+    }
     if (lType->isPointer() && isIntegerPrimitive(rType)) return lType;
     if (lType->isPointer() && rType->isPointer() &&
         lType->pointerBase->equals(rType->pointerBase))
@@ -2536,6 +2871,9 @@ TypePtr TypeChecker::checkBinaryOperation(const std::string& op, TypePtr lType,
   }
 
   if (op == "*" || op == "/" || op == "%") {
+    if (lType->isUnknown() || rType->isUnknown()) {
+      return Type::makeUnknown();
+    }
     if (isNumericPrimitive(lType) && isNumericPrimitive(rType)) {
       if (lType->name == "double" || rType->name == "double")
         return Type::makePrimitive("double");
@@ -2554,6 +2892,9 @@ TypePtr TypeChecker::checkBinaryOperation(const std::string& op, TypePtr lType,
   }
 
   if (op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>") {
+    if (lType->isUnknown() || rType->isUnknown()) {
+      return Type::makeUnknown();
+    }
     if (isIntegerPrimitive(lType) && isIntegerPrimitive(rType)) {
       return lType;
     }
@@ -2625,6 +2966,9 @@ TypePtr TypeChecker::checkPostfixUnaryExpr(std::shared_ptr<PostfixUnaryExprAST> 
         return overloadedType;
     }
 
+    if (subType->isUnknown()) {
+      return Type::makeUnknown();
+    }
     if ((expr->op == "++" || expr->op == "--") && (isNumericPrimitive(subType) || subType->isPointer())) {
         return subType;
     }
@@ -2689,6 +3033,7 @@ TypePtr TypeChecker::checkUnaryExpr(std::shared_ptr<UnaryExprAST> expr) {
   }
 
   if (expr->op == "*") {
+    if (subType->isUnknown()) return Type::makeUnknown();
     if (subType->isPointer() && subType->pointerBase) {
       return subType->pointerBase;
     }
@@ -2706,6 +3051,7 @@ TypePtr TypeChecker::checkUnaryExpr(std::shared_ptr<UnaryExprAST> expr) {
     return Type::makeError();
   }
   if (expr->op == "!") {
+    if (subType->isUnknown()) return Type::makePrimitive("bool");
     if (isAggregateType(subType)) {
       if (customOperatorDisabled) {
         error(expr->loc, "Custom prefix operator '" + expr->op +
@@ -2719,6 +3065,7 @@ TypePtr TypeChecker::checkUnaryExpr(std::shared_ptr<UnaryExprAST> expr) {
     return Type::makePrimitive("bool");
   }
   if (expr->op == "~") {
+    if (subType->isUnknown()) return Type::makeUnknown();
     if (!isIntegerPrimitive(subType)) {
       if (customOperatorDisabled) {
         error(expr->loc, "Custom prefix operator '" + expr->op +
@@ -2732,6 +3079,7 @@ TypePtr TypeChecker::checkUnaryExpr(std::shared_ptr<UnaryExprAST> expr) {
     return subType;
   }
   if (expr->op == "-" || expr->op == "+") {
+    if (subType->isUnknown()) return Type::makeUnknown();
     if (!isNumericPrimitive(subType)) {
       if (customOperatorDisabled) {
         error(expr->loc, "Custom prefix operator '" + expr->op +
@@ -2747,6 +3095,7 @@ TypePtr TypeChecker::checkUnaryExpr(std::shared_ptr<UnaryExprAST> expr) {
   }
   if (expr->op == "++" || expr->op == "--" || expr->op == "post++" ||
       expr->op == "post--") {
+    if (subType->isUnknown()) return Type::makeUnknown();
     if (!isNumericPrimitive(subType) && !subType->isPointer()) {
       if (customOperatorDisabled) {
         error(expr->loc, "Custom prefix operator '" + expr->op +
@@ -2972,15 +3321,17 @@ TypeChecker::FunctionOverloadMatch TypeChecker::findBestDirectFunctionOverload(
   for (Symbol* fnSym : funcs) {
     if (!fnSym->type || !fnSym->type->isFunction()) continue;
     auto fType = fnSym->type;
+    const bool isPack = isPackFunction(fnSym->funcAST);
     bool isVariadic = fnSym->funcAST && !fnSym->funcAST->parameters.empty() &&
                       fnSym->funcAST->parameters.back().isVariadic;
     bool isCVariadic = isVariadic && isExternFunction(fnSym->funcAST.get());
-    size_t fixedArgCount = isVariadic && !fType->paramTypes.empty()
+    size_t fixedArgCount = (isPack || isVariadic) && !fType->paramTypes.empty()
                                ? fType->paramTypes.size() - 1
                                : fType->paramTypes.size();
 
-    if ((isVariadic && expr->arguments.size() < fixedArgCount) ||
-        (!isVariadic && expr->arguments.size() != fType->paramTypes.size())) {
+    if (((isPack || isVariadic) && expr->arguments.size() < fixedArgCount) ||
+        (!isPack && !isVariadic &&
+         expr->arguments.size() != fType->paramTypes.size())) {
       continue;
     }
 
@@ -2989,8 +3340,49 @@ TypeChecker::FunctionOverloadMatch TypeChecker::findBestDirectFunctionOverload(
 
     std::vector<TypePtr> argTypes;
     bool variadicArgumentsValid = true;
+    std::vector<size_t> deferredClosures;
 
-    if (isVariadic && !fType->paramTypes.empty() &&
+    if (isPack) {
+      argTypes.resize(expr->arguments.size(), nullptr);
+      for (size_t i = 0; i < fixedArgCount; ++i) {
+        if (isClosureNeedingInference(expr->arguments[i])) {
+          argTypes[i] = nullptr;
+          deferredClosures.push_back(i);
+          continue;
+        }
+        TypePtr argT = checkExpression(expr->arguments[i]);
+        argTypes[i] = argT;
+        deduceTemplateArgs(fType->paramTypes[i], argT, bindings);
+      }
+
+      const std::string packName = fType->paramTypes.back()
+                                       ? fType->paramTypes.back()->name
+                                       : std::string();
+      const size_t trailingCount = expr->arguments.size() - fixedArgCount;
+      const bool forwardsTuple =
+          trailingCount == 1 && hasSpreadArgument(expr, fixedArgCount);
+      if (packName.empty()) {
+        variadicArgumentsValid = false;
+      } else if (forwardsTuple) {
+        TypePtr argT = checkExpression(expr->arguments[fixedArgCount]);
+        argTypes[fixedArgCount] = argT;
+        TypePtr tupleType = argT ? argT->underlyingType() : nullptr;
+        if (!tupleType || !tupleType->isTuple()) {
+          variadicArgumentsValid = false;
+        } else {
+          bindings[packName] = tupleType;
+        }
+      } else {
+        std::vector<TypePtr> packElements;
+        packElements.reserve(trailingCount);
+        for (size_t i = fixedArgCount; i < expr->arguments.size(); ++i) {
+          TypePtr argT = checkExpression(expr->arguments[i]);
+          argTypes[i] = argT;
+          packElements.push_back(argT);
+        }
+        bindings[packName] = Type::makeTuple(std::move(packElements));
+      }
+    } else if (isVariadic && !fType->paramTypes.empty() &&
         fType->paramTypes.back() &&
         (fType->paramTypes.back()->isArray() ||
          fType->paramTypes.back()->isSlice())) {
@@ -2998,6 +3390,11 @@ TypeChecker::FunctionOverloadMatch TypeChecker::findBestDirectFunctionOverload(
       size_t var_args_start = fType->paramTypes.size() - 1;
 
       for (size_t i = 0; i < var_args_start; ++i) {
+        if (isClosureNeedingInference(expr->arguments[i])) {
+          argTypes.push_back(nullptr);
+          deferredClosures.push_back(i);
+          continue;
+        }
         TypePtr argT = checkExpression(expr->arguments[i]);
         argTypes.push_back(argT);
         if (fnSym->funcAST && i < fType->paramTypes.size()) {
@@ -3062,9 +3459,14 @@ TypeChecker::FunctionOverloadMatch TypeChecker::findBestDirectFunctionOverload(
                              : expectedType);
       }
     } else {
+      argTypes.resize(expr->arguments.size());
       for (size_t i = 0; i < expr->arguments.size(); ++i) {
+        if (isClosureNeedingInference(expr->arguments[i])) {
+          deferredClosures.push_back(i);
+          continue;
+        }
         TypePtr argT = checkExpression(expr->arguments[i]);
-        argTypes.push_back(argT);
+        argTypes[i] = argT;
         if (fnSym->funcAST && i < fType->paramTypes.size()) {
           deduceTemplateArgs(fType->paramTypes[i], argT, bindings);
         }
@@ -3076,6 +3478,35 @@ TypeChecker::FunctionOverloadMatch TypeChecker::findBestDirectFunctionOverload(
       continue;
     }
 
+    bool closureProbeFailed = false;
+    if (!deferredClosures.empty()) {
+      const size_t errWatermark = m_result.errors.size();
+      for (size_t i : deferredClosures) {
+        TypePtr expectedP =
+            (i < fType->paramTypes.size() && fType->paramTypes[i])
+                ? fType->paramTypes[i]->substitute(bindings)
+                : nullptr;
+        resetExprInferredTypes(expr->arguments[i]);
+        TypePtr argT = checkExpression(expr->arguments[i], expectedP);
+        argTypes[i] = argT;
+        if (fnSym->funcAST && i < fType->paramTypes.size()) {
+          deduceTemplateArgs(fType->paramTypes[i], argT, bindings);
+        }
+        if (m_result.errors.size() > errWatermark) {
+          closureProbeFailed = true;
+          break;
+        }
+      }
+      m_result.errors.resize(errWatermark);
+      if (closureProbeFailed) {
+        continue;
+      }
+      if (!deduceTemplateArgsFromExpectedReturn(
+              fnSym->funcAST, fType->returnType, expectedReturnType, bindings)) {
+        continue;
+      }
+    }
+
     if (hasUnboundTemplateParams(fnSym->funcAST, bindings)) continue;
 
     bool match = variadicArgumentsValid;
@@ -3083,6 +3514,10 @@ TypeChecker::FunctionOverloadMatch TypeChecker::findBestDirectFunctionOverload(
     for (size_t i = 0; i < argTypes.size(); ++i) {
       TypePtr expectedP = nullptr;
       if (isCVariadic && i >= fixedArgCount) {
+        score += 1;
+        continue;
+      } else if (isPack && i >= fixedArgCount) {
+        // Each trailing argument is bound into the pack tuple verbatim.
         score += 1;
         continue;
       } else if (isVariadic && i >= fixedArgCount &&
@@ -3200,10 +3635,15 @@ TypeChecker::UfcsOverloadMatch TypeChecker::findBestUfcsFunctionOverload(
     // the first registered function would win arbitrarily.
     const bool directReceiver =
         !fullArgs.empty() && fullArgs.front().get() == memAccess->object.get();
-    std::vector<TypePtr> argTypes;
+    std::vector<TypePtr> argTypes(fullArgs.size(), nullptr);
+    std::vector<size_t> deferredClosures;
     for (size_t i = 0; i < fullArgs.size(); ++i) {
+      if (isClosureNeedingInference(fullArgs[i])) {
+        deferredClosures.push_back(i);
+        continue;
+      }
       TypePtr argT = checkExpression(fullArgs[i]);
-      argTypes.push_back(argT);
+      argTypes[i] = argT;
       if (fnSym->funcAST && i < fixedArgCount) {
         deduceTemplateArgs(fType->paramTypes[i], argT, bindings);
       } else if (isVariadic && !isCVariadic &&
@@ -3225,6 +3665,35 @@ TypeChecker::UfcsOverloadMatch TypeChecker::findBestUfcsFunctionOverload(
     if (!deduceTemplateArgsFromExpectedReturn(
             fnSym->funcAST, fType->returnType, expectedReturnType, bindings)) {
       continue;
+    }
+
+    bool closureProbeFailed = false;
+    if (!deferredClosures.empty()) {
+      const size_t errWatermark = m_result.errors.size();
+      for (size_t i : deferredClosures) {
+        TypePtr expectedP =
+            (i < fixedArgCount && fType->paramTypes[i])
+                ? fType->paramTypes[i]->substitute(bindings)
+                : nullptr;
+        resetExprInferredTypes(fullArgs[i]);
+        TypePtr argT = checkExpression(fullArgs[i], expectedP);
+        argTypes[i] = argT;
+        if (fnSym->funcAST && i < fixedArgCount) {
+          deduceTemplateArgs(fType->paramTypes[i], argT, bindings);
+        }
+        if (m_result.errors.size() > errWatermark) {
+          closureProbeFailed = true;
+          break;
+        }
+      }
+      m_result.errors.resize(errWatermark);
+      if (closureProbeFailed) {
+        continue;
+      }
+      if (!deduceTemplateArgsFromExpectedReturn(
+              fnSym->funcAST, fType->returnType, expectedReturnType, bindings)) {
+        continue;
+      }
     }
 
     if (hasUnboundTemplateParams(fnSym->funcAST, bindings)) continue;
@@ -3323,6 +3792,7 @@ void TypeChecker::packVariadicCallArguments(
   if (!matchedFn || !matchedFn->funcAST ||
       matchedFn->funcAST->parameters.empty() ||
       !matchedFn->funcAST->parameters.back().isVariadic ||
+      matchedFn->funcAST->parameters.back().isPack ||
       isExternFunction(matchedFn->funcAST.get())) {
     return;
   }
@@ -3375,6 +3845,7 @@ void TypeChecker::setCallTargetParamTypes(
       !matchedFn->funcAST->parameters.empty() &&
       matchedFn->funcAST->parameters.back().isVariadic &&
       !isExternFunction(matchedFn->funcAST.get());
+  expr->targetPack = isPackFunction(matchedFn ? matchedFn->funcAST : nullptr);
   expr->targetParamTypes =
       matchedFn && matchedFn->type && !matchedFn->type->paramTypes.empty()
           ? matchedFn->type->paramTypes
@@ -3501,18 +3972,32 @@ TypePtr TypeChecker::applyMatchedFunctionCall(
   if (!matchedFn) return Type::makeError();
 
   if (matchedFn->type && matchedFn->type->isFunction()) {
+    const bool packFunction = isPackFunction(matchedFn->funcAST);
+    const size_t visibleParamCount =
+        packFunction && !matchedFn->type->paramTypes.empty()
+            ? matchedFn->type->paramTypes.size() - 1
+            : matchedFn->type->paramTypes.size();
     for (size_t i = 0;
-         i < expr->arguments.size() &&
-         i < matchedFn->type->paramTypes.size();
+         i < expr->arguments.size() && i < visibleParamCount;
          ++i) {
-      inferGenericStructFromExpected(
-          expr->arguments[i],
-          matchedFn->type->paramTypes[i]->substitute(bindings), expr->loc);
+      TypePtr expectedParamType =
+          matchedFn->type->paramTypes[i]
+              ? matchedFn->type->paramTypes[i]->substitute(bindings)
+              : nullptr;
+      if (std::dynamic_pointer_cast<ClosureExprAST>(expr->arguments[i])) {
+        resetExprInferredTypes(expr->arguments[i]);
+        checkExpression(expr->arguments[i], expectedParamType);
+      }
+      inferGenericStructFromExpected(expr->arguments[i], expectedParamType,
+                                     expr->loc);
     }
-    resolveDeferredPointerArguments(expr->arguments,
-                                    matchedFn->type->paramTypes, bindings,
+    std::vector<TypePtr> visibleParams(
+        matchedFn->type->paramTypes.begin(),
+        matchedFn->type->paramTypes.begin() +
+            static_cast<std::ptrdiff_t>(visibleParamCount));
+    resolveDeferredPointerArguments(expr->arguments, visibleParams, bindings,
                                     expr->loc);
-    for (size_t i = 0; i < expr->arguments.size() && i < matchedFn->type->paramTypes.size(); ++i) {
+    for (size_t i = 0; i < expr->arguments.size() && i < visibleParamCount; ++i) {
       TypePtr expectedType =
           matchedFn->type->paramTypes[i]->substitute(bindings);
       resolveDeferredVariableParam(expr->arguments[i], expectedType);
@@ -3531,18 +4016,32 @@ TypePtr TypeChecker::finalizeUfcsMatchedCall(
     const std::vector<ExprPtr>& fullArguments) {
   expr->arguments = fullArguments;
   if (matchedFn && matchedFn->type && matchedFn->type->isFunction()) {
+    const bool packFunction = isPackFunction(matchedFn->funcAST);
+    const size_t visibleParamCount =
+        packFunction && !matchedFn->type->paramTypes.empty()
+            ? matchedFn->type->paramTypes.size() - 1
+            : matchedFn->type->paramTypes.size();
     for (size_t i = 0;
-         i < expr->arguments.size() &&
-         i < matchedFn->type->paramTypes.size();
+         i < expr->arguments.size() && i < visibleParamCount;
          ++i) {
-      inferGenericStructFromExpected(
-          expr->arguments[i],
-          matchedFn->type->paramTypes[i]->substitute(bindings), expr->loc);
+      TypePtr expectedParamType =
+          matchedFn->type->paramTypes[i]
+              ? matchedFn->type->paramTypes[i]->substitute(bindings)
+              : nullptr;
+      if (std::dynamic_pointer_cast<ClosureExprAST>(expr->arguments[i])) {
+        resetExprInferredTypes(expr->arguments[i]);
+        checkExpression(expr->arguments[i], expectedParamType);
+      }
+      inferGenericStructFromExpected(expr->arguments[i], expectedParamType,
+                                     expr->loc);
     }
-    resolveDeferredPointerArguments(expr->arguments,
-                                    matchedFn->type->paramTypes, bindings,
+    std::vector<TypePtr> visibleParams(
+        matchedFn->type->paramTypes.begin(),
+        matchedFn->type->paramTypes.begin() +
+            static_cast<std::ptrdiff_t>(visibleParamCount));
+    resolveDeferredPointerArguments(expr->arguments, visibleParams, bindings,
                                     expr->loc);
-    for (size_t i = 0; i < expr->arguments.size() && i < matchedFn->type->paramTypes.size(); ++i) {
+    for (size_t i = 0; i < expr->arguments.size() && i < visibleParamCount; ++i) {
       TypePtr expectedType =
           matchedFn->type->paramTypes[i]->substitute(bindings);
       resolveDeferredVariableParam(expr->arguments[i], expectedType);
@@ -3712,7 +4211,14 @@ TypePtr TypeChecker::checkMemberAccessCall(
   }
 
   if (rawObjType && (rawObjType->isStruct() || rawObjType->isUnion())) {
-    for (const auto& field : rawObjType->fields) {
+    const std::vector<Type::Field>* fieldsPtr = &rawObjType->fields;
+    if (fieldsPtr->empty() && rawObjType->typeArgs.empty()) {
+      Symbol* sym = m_symbolTable.lookupType(rawObjType->name);
+      if (sym && sym->type && !sym->type->fields.empty()) {
+        fieldsPtr = &sym->type->fields;
+      }
+    }
+    for (const auto& field : *fieldsPtr) {
       TypePtr fType = field.type ? field.type->underlyingType() : nullptr;
       if (field.name != memAccess->memberName || !fType ||
           (!fType->isFunction() && !fType->isClosure())) {
@@ -3829,9 +4335,12 @@ TypePtr TypeChecker::checkCallableExprCall(std::shared_ptr<CallExprAST> expr) {
                            std::to_string(expr->arguments.size()));
       return Type::makeError();
     }
+    std::vector<TypePtr> callArgTypes;
+    callArgTypes.reserve(expr->arguments.size());
     for (size_t i = 0; i < expr->arguments.size(); ++i) {
       TypePtr argT =
           checkExpression(expr->arguments[i], resolvedCallee->paramTypes[i]);
+      callArgTypes.push_back(argT);
       if (!isAssignable(argT, resolvedCallee->paramTypes[i])) {
         error(expr->loc, "Type mismatch for argument " + std::to_string(i + 1) +
                              " in call: cannot convert '" +
@@ -3840,8 +4349,41 @@ TypePtr TypeChecker::checkCallableExprCall(std::shared_ptr<CallExprAST> expr) {
       }
     }
     expr->targetParamTypes = resolvedCallee->paramTypes;
-    return resolvedCallee->returnType ? resolvedCallee->returnType
-                                      : Type::makePrimitive("void");
+    TypePtr callRet = resolvedCallee->returnType;
+    if ((!callRet || callRet->isUnknown())) {
+      if (auto calleeId =
+              std::dynamic_pointer_cast<IdentifierExprAST>(expr->callee)) {
+        auto clsIt = m_autoClosureVars.find(calleeId->name);
+        if (clsIt != m_autoClosureVars.end() && clsIt->second &&
+            clsIt->second->params.size() == callArgTypes.size()) {
+          m_symbolTable.enterClosureScope();
+          for (size_t i = 0; i < clsIt->second->params.size(); ++i) {
+            TypePtr boundArgType = callArgTypes[i] && !callArgTypes[i]->isUnknown()
+                                       ? callArgTypes[i]
+                                       : Type::makeUnknown();
+            m_symbolTable.defineVar(clsIt->second->params[i].name, boundArgType,
+                                    false);
+          }
+          TypePtr oldRet = m_currentReturnType;
+          bool oldHasReturn = m_hasReturnStmt;
+          m_currentReturnType = nullptr;
+          m_hasReturnStmt = false;
+          ExprPtr clonedBody = cloneExpr(clsIt->second->body);
+          resetExprInferredTypes(clonedBody);
+          TypePtr instBodyRet = checkExpression(clonedBody);
+          TypePtr resolvedCallRet =
+              m_currentReturnType ? m_currentReturnType : instBodyRet;
+          m_currentReturnType = oldRet;
+          m_hasReturnStmt = oldHasReturn;
+          m_symbolTable.exitScope();
+          if (resolvedCallRet && resolvedCallRet->kind != TypeKind::Error &&
+              !resolvedCallRet->isUnknown()) {
+            return resolvedCallRet;
+          }
+        }
+      }
+    }
+    return callRet ? callRet : Type::makePrimitive("void");
   }
 
   if (!calleeType || calleeType->kind == TypeKind::Error) {
@@ -3913,8 +4455,15 @@ TypePtr TypeChecker::checkStaticMethodCallExpr(
 
     bool valid = true;
     int score = 0;
+    std::vector<TypePtr> argTypes(expr->arguments.size(), nullptr);
+    std::vector<size_t> deferredClosures;
     for (size_t i = 0; i < expr->arguments.size(); ++i) {
+      if (isClosureNeedingInference(expr->arguments[i])) {
+        deferredClosures.push_back(i);
+        continue;
+      }
       TypePtr argT = checkExpression(expr->arguments[i]);
+      argTypes[i] = argT;
       if (smSym->funcAST && i < fType->paramTypes.size())
         deduceTemplateArgs(fType->paramTypes[i], argT, bindings);
     }
@@ -3924,8 +4473,34 @@ TypePtr TypeChecker::checkStaticMethodCallExpr(
       valid = false;
     }
 
+    if (valid && !deferredClosures.empty()) {
+      const size_t errWatermark = m_result.errors.size();
+      for (size_t i : deferredClosures) {
+        TypePtr expectedP =
+            (i < fType->paramTypes.size() && fType->paramTypes[i])
+                ? fType->paramTypes[i]->substitute(bindings)
+                : nullptr;
+        resetExprInferredTypes(expr->arguments[i]);
+        TypePtr argT = checkExpression(expr->arguments[i], expectedP);
+        argTypes[i] = argT;
+        if (smSym->funcAST && i < fType->paramTypes.size()) {
+          deduceTemplateArgs(fType->paramTypes[i], argT, bindings);
+        }
+        if (m_result.errors.size() > errWatermark) {
+          valid = false;
+          break;
+        }
+      }
+      m_result.errors.resize(errWatermark);
+      if (valid &&
+          !deduceTemplateArgsFromExpectedReturn(
+              smSym->funcAST, fType->returnType, expectedReturnType, bindings)) {
+        valid = false;
+      }
+    }
+
     for (size_t i = 0; i < expr->arguments.size(); ++i) {
-      TypePtr argT = expr->arguments[i]->inferredType;
+      TypePtr argT = argTypes[i];
       TypePtr expectedP = (i < fType->paramTypes.size() && fType->paramTypes[i])
                               ? fType->paramTypes[i]->substitute(bindings)
                               : nullptr;
@@ -3959,10 +4534,14 @@ TypePtr TypeChecker::checkStaticMethodCallExpr(
            i < expr->arguments.size() &&
            i < bestSm->type->paramTypes.size();
            ++i) {
+        TypePtr expectedParamType =
+            bestSm->type->paramTypes[i]->substitute(bestBindings);
+        if (std::dynamic_pointer_cast<ClosureExprAST>(expr->arguments[i])) {
+          resetExprInferredTypes(expr->arguments[i]);
+          checkExpression(expr->arguments[i], expectedParamType);
+        }
         inferGenericStructFromExpected(
-            expr->arguments[i],
-            bestSm->type->paramTypes[i]->substitute(bestBindings),
-            expr->loc);
+            expr->arguments[i], expectedParamType, expr->loc);
       }
     }
     if (!bestSm->mangledName.empty()) {
@@ -4088,7 +4667,14 @@ TypePtr TypeChecker::checkMemberAccessExpr(std::shared_ptr<MemberAccessExprAST> 
   }
 
   if (objType && (objType->isStruct() || objType->isUnion())) {
-    for (const auto& f : objType->fields) {
+    const std::vector<Type::Field>* fieldsPtr = &objType->fields;
+    if (fieldsPtr->empty() && objType->typeArgs.empty()) {
+      Symbol* sym = m_symbolTable.lookupType(objType->name);
+      if (sym && sym->type && !sym->type->fields.empty()) {
+        fieldsPtr = &sym->type->fields;
+      }
+    }
+    for (const auto& f : *fieldsPtr) {
       if (f.name == expr->memberName) {
         return f.type;
       }
@@ -4273,8 +4859,27 @@ TypePtr TypeChecker::checkStructInitExpr(
       }
     }
   } else {
+    if (stType) {
+      TypePtr norm = stType->underlyingType();
+      if (norm && (norm->isStruct() || norm->isUnion()) &&
+          norm->fields.empty() && norm->typeArgs.empty()) {
+        Symbol* sym = m_symbolTable.lookupType(norm->name);
+        if (sym && sym->type && !sym->type->fields.empty()) {
+          if (stType->kind != TypeKind::Alias) {
+            stType->fields = sym->type->fields;
+          }
+        }
+      }
+    }
     for (auto& fieldInit : expr->fieldInits) {
       TypePtr normalizedType = stType ? stType->underlyingType() : nullptr;
+      if (normalizedType && (normalizedType->isStruct() || normalizedType->isUnion()) &&
+          normalizedType->fields.empty() && normalizedType->typeArgs.empty()) {
+        Symbol* sym = m_symbolTable.lookupType(normalizedType->name);
+        if (sym && sym->type && !sym->type->fields.empty()) {
+          normalizedType->fields = sym->type->fields;
+        }
+      }
       size_t index = findFieldIndex(fieldInit.first, normalizedType);
       TypePtr targetFieldType =
           normalizedType && index < normalizedType->fields.size()
@@ -4286,7 +4891,7 @@ TypePtr TypeChecker::checkStructInitExpr(
                     fieldInit.second)) {
           checkArrayLiteralExpr(arrayLiteral, targetFieldType);
         } else {
-          checkExpression(fieldInit.second);
+          checkExpression(fieldInit.second, targetFieldType);
         }
       }
       if (!normalizedType || !normalizedType->isStruct() ||
@@ -4330,8 +4935,11 @@ TypePtr TypeChecker::checkStructInitExpr(
       TypePtr valueType =
           fieldInit.second ? fieldInit.second->inferredType : nullptr;
       TypePtr fieldType = normalizedType->fields[index].type;
+      const bool initializesCoreManagedNull =
+          std::dynamic_pointer_cast<NullLiteralExprAST>(fieldInit.second) &&
+          isCoreManagedType(fieldType);
       if (valueType && valueType->kind != TypeKind::Error && fieldType &&
-          !isAssignable(valueType, fieldType)) {
+          !isAssignable(valueType, fieldType) && !initializesCoreManagedNull) {
         error(fieldInit.second->loc,
               "Cannot initialize field '" + normalizedType->fields[index].name +
                   "' of type '" + fieldType->toString() + "' with '" +
@@ -4475,15 +5083,43 @@ TypePtr TypeChecker::checkBlockExpr(std::shared_ptr<BlockExprAST> expr,
   return blockType;
 }
 
-TypePtr TypeChecker::checkClosureExpr(std::shared_ptr<ClosureExprAST> expr) {
+TypePtr TypeChecker::checkClosureExpr(std::shared_ptr<ClosureExprAST> expr,
+                                      TypePtr expectedType) {
+  resetExprInferredTypes(expr->body);
   m_symbolTable.enterClosureScope();
 
+  TypePtr effExpected = expectedType ? expectedType->underlyingType() : nullptr;
+  if (effExpected && effExpected->isPointer() && effExpected->pointerBase &&
+      (effExpected->pointerBase->isFunction() ||
+       effExpected->pointerBase->isClosure())) {
+    effExpected = effExpected->pointerBase->underlyingType();
+  }
+  const bool hasExpectedCallable =
+      effExpected && (effExpected->isFunction() || effExpected->isClosure());
+
   std::vector<TypePtr> pTypes;
-  for (auto& p : expr->params) {
-    TypePtr pT =
-        p.typeAst ? resolveTypeAST(p.typeAst) : Type::makePrimitive("int");
-    if (p.typeAst && pT && pT->kind != TypeKind::Error) {
-      p.typeAst = makeTypeASTFromType(pT, p.typeAst->loc);
+  for (size_t i = 0; i < expr->params.size(); ++i) {
+    auto& p = expr->params[i];
+    if (!p.typeAst || p.typeAst->name == "auto") {
+      p.inferType = true;
+    }
+    TypePtr pT = nullptr;
+    if (p.inferType) {
+      if (hasExpectedCallable && i < effExpected->paramTypes.size() &&
+          effExpected->paramTypes[i] &&
+          !effExpected->paramTypes[i]->isUnknown() &&
+          !containsGenericParam(effExpected->paramTypes[i])) {
+        pT = effExpected->paramTypes[i];
+      } else {
+        pT = Type::makeUnknown();
+      }
+      p.typeAst =
+          makeTypeASTFromType(pT, p.typeAst ? p.typeAst->loc : expr->loc);
+    } else {
+      pT = resolveTypeAST(p.typeAst);
+      if (p.typeAst && pT && pT->kind != TypeKind::Error) {
+        p.typeAst = makeTypeASTFromType(pT, p.typeAst->loc);
+      }
     }
     pTypes.push_back(pT);
     m_symbolTable.defineVar(p.name, pT, false);
@@ -4492,10 +5128,18 @@ TypePtr TypeChecker::checkClosureExpr(std::shared_ptr<ClosureExprAST> expr) {
   TypePtr oldRet = m_currentReturnType;
   bool oldHasReturn = m_hasReturnStmt;
   m_hasReturnStmt = false;
-  m_currentReturnType =
-      expr->returnTypeAst ? resolveTypeAST(expr->returnTypeAst) : nullptr;
 
-  TypePtr bodyType = checkExpression(expr->body);
+  TypePtr explicitRet =
+      expr->returnTypeAst ? resolveTypeAST(expr->returnTypeAst) : nullptr;
+  TypePtr expectedRet = explicitRet;
+  if (!expectedRet && hasExpectedCallable && effExpected->returnType &&
+      !effExpected->returnType->isUnknown() &&
+      !containsGenericParam(effExpected->returnType)) {
+    expectedRet = effExpected->returnType;
+  }
+  m_currentReturnType = expectedRet;
+
+  TypePtr bodyType = checkExpression(expr->body, expectedRet);
   TypePtr retType = m_currentReturnType ? m_currentReturnType : bodyType;
   if (!retType) retType = Type::makePrimitive("void");
 
@@ -4513,6 +5157,15 @@ TypePtr TypeChecker::checkClosureExpr(std::shared_ptr<ClosureExprAST> expr) {
 
 TypePtr TypeChecker::checkAssignExpr(std::shared_ptr<AssignExprAST> expr) {
   TypePtr targetType = checkExpression(expr->target);
+  if (auto mapIndex = std::dynamic_pointer_cast<IndexExprAST>(expr->target)) {
+    TypePtr mapType =
+        mapIndex->target && mapIndex->target->inferredType
+            ? mapIndex->target->inferredType->underlyingType()
+            : nullptr;
+    if (mapType && mapType->isHashMap()) {
+      targetType = mapType->elementType;
+    }
+  }
   TypePtr valType = checkExpression(expr->value, targetType);
 
   if (targetType && valType) {
@@ -4800,12 +5453,14 @@ TypePtr TypeChecker::checkCastExpr(std::shared_ptr<CastExprAST> expr) {
 
 TypePtr TypeChecker::checkTupleLiteralExpr(
     std::shared_ptr<TupleLiteralExprAST> expr, TypePtr expectedType) {
+  TypePtr effExpected =
+      expectedType ? expectedType->underlyingType() : nullptr;
   std::vector<TypePtr> elemTypes;
   for (size_t i = 0; i < expr->elements.size(); ++i) {
     TypePtr expectedElement =
-        expectedType && expectedType->isTuple() &&
-                i < expectedType->tupleElementTypes.size()
-            ? expectedType->tupleElementTypes[i]
+        effExpected && effExpected->isTuple() &&
+                i < effExpected->tupleElementTypes.size()
+            ? effExpected->tupleElementTypes[i]
             : nullptr;
     elemTypes.push_back(checkExpression(expr->elements[i], expectedElement));
   }
@@ -4819,10 +5474,12 @@ TypePtr TypeChecker::checkNullLiteralExpr(std::shared_ptr<NullLiteralExprAST> ex
 }
 
 TypePtr TypeChecker::checkArrayLiteralExpr(std::shared_ptr<ArrayLiteralExprAST> expr, TypePtr expectedType) {
+  TypePtr effExpected =
+      expectedType ? expectedType->underlyingType() : nullptr;
   const bool hasExpectedContainer =
-      expectedType && (expectedType->isArray() || expectedType->isSlice());
+      effExpected && (effExpected->isArray() || effExpected->isSlice());
   TypePtr expectedElemType =
-      hasExpectedContainer ? expectedType->elementType : nullptr;
+      hasExpectedContainer ? effExpected->elementType : nullptr;
   if (expectedElemType && expectedElemType->isUnknown()) {
     expectedElemType.reset();
   }
@@ -4880,7 +5537,7 @@ TypePtr TypeChecker::checkArrayLiteralExpr(std::shared_ptr<ArrayLiteralExprAST> 
   TypePtr res;
   if (hasExpectedContainer && expectedElemType) {
     res = expectedType;
-  } else if (hasExpectedContainer && expectedType->isSlice()) {
+  } else if (hasExpectedContainer && effExpected->isSlice()) {
     res = Type::makeSlice(inferredElemType);
   } else {
     res = Type::makeArray(inferredElemType,
@@ -4891,8 +5548,16 @@ TypePtr TypeChecker::checkArrayLiteralExpr(std::shared_ptr<ArrayLiteralExprAST> 
 }
 
 TypePtr TypeChecker::checkMapLiteralExpr(std::shared_ptr<MapLiteralExprAST> expr, TypePtr expectedType) {
+  TypePtr effExpected =
+      expectedType ? expectedType->underlyingType() : nullptr;
+  const bool hasExpectedMap = effExpected && effExpected->isHashMap();
+  TypePtr expectedKeyType = hasExpectedMap ? effExpected->keyType : nullptr;
+  TypePtr expectedValType = hasExpectedMap ? effExpected->elementType : nullptr;
+  if (expectedKeyType && expectedKeyType->isUnknown()) expectedKeyType.reset();
+  if (expectedValType && expectedValType->isUnknown()) expectedValType.reset();
+
   if (expr->entries.empty()) {
-    if (expectedType && expectedType->isHashMap()) {
+    if (hasExpectedMap) {
       expr->inferredType = expectedType;
       return expectedType;
     }
@@ -4902,21 +5567,46 @@ TypePtr TypeChecker::checkMapLiteralExpr(std::shared_ptr<MapLiteralExprAST> expr
     return unknownMap;
   }
 
-  TypePtr firstKeyType = checkExpression(expr->entries[0].first);
-  TypePtr firstValType = checkExpression(expr->entries[0].second);
+  TypePtr firstKeyType =
+      checkExpression(expr->entries[0].first, expectedKeyType);
+  TypePtr firstValType =
+      checkExpression(expr->entries[0].second, expectedValType);
+
+  if (expectedKeyType && !isAssignable(firstKeyType, expectedKeyType)) {
+    error(expr->entries[0].first->loc,
+          "Map literal key type '" +
+              (firstKeyType ? firstKeyType->toString() : "unknown") +
+              "' cannot convert to '" + expectedKeyType->toString() + "'");
+  }
+  if (expectedValType && !isAssignable(firstValType, expectedValType)) {
+    error(expr->entries[0].second->loc,
+          "Map literal value type '" +
+              (firstValType ? firstValType->toString() : "unknown") +
+              "' cannot convert to '" + expectedValType->toString() + "'");
+  }
 
   for (size_t i = 1; i < expr->entries.size(); ++i) {
-    TypePtr kType = checkExpression(expr->entries[i].first);
-    TypePtr vType = checkExpression(expr->entries[i].second);
-    if (!firstKeyType->equals(kType)) {
+    TypePtr kType = checkExpression(expr->entries[i].first,
+                                    expectedKeyType ? expectedKeyType : firstKeyType);
+    TypePtr vType = checkExpression(expr->entries[i].second,
+                                    expectedValType ? expectedValType : firstValType);
+    if (expectedKeyType) {
+      if (!isAssignable(kType, expectedKeyType)) {
+        error(expr->loc, "Inconsistent key types in hashmap literal");
+      }
+    } else if (!firstKeyType->equals(kType)) {
       error(expr->loc, "Inconsistent key types in hashmap literal");
     }
-    if (!firstValType->equals(vType)) {
+    if (expectedValType) {
+      if (!isAssignable(vType, expectedValType)) {
+        error(expr->loc, "Inconsistent value types in hashmap literal");
+      }
+    } else if (!firstValType->equals(vType)) {
       error(expr->loc, "Inconsistent value types in hashmap literal");
     }
   }
 
-  if (expectedType && expectedType->isHashMap()) {
+  if (hasExpectedMap) {
     expr->inferredType = expectedType;
     return expectedType;
   }
@@ -4927,8 +5617,16 @@ TypePtr TypeChecker::checkMapLiteralExpr(std::shared_ptr<MapLiteralExprAST> expr
 }
 
 TypePtr TypeChecker::checkIndexExpr(std::shared_ptr<IndexExprAST> expr) {
-  TypePtr targetType = checkExpression(expr->target);
+  TypePtr rawTargetType = checkExpression(expr->target);
   TypePtr indexType = checkExpression(expr->index);
+  TypePtr targetType =
+      rawTargetType ? rawTargetType->underlyingType() : nullptr;
+  if (!targetType) targetType = rawTargetType;
+
+  if (targetType->isUnknown()) {
+    expr->inferredType = Type::makeUnknown();
+    return expr->inferredType;
+  }
 
   if ((isCoreListType(targetType) || isStdListType(targetType)) &&
       targetType->typeArgs.size() == 1) {
@@ -4975,16 +5673,19 @@ TypePtr TypeChecker::checkIndexExpr(std::shared_ptr<IndexExprAST> expr) {
     return targetType->pointerBase;
   } else {
     error(expr->loc,
-          "Indexing non-array/map type '" + targetType->toString() + "'");
+          "Indexing non-array/map type '" + rawTargetType->toString() + "'");
     expr->inferredType = Type::makeError();
     return expr->inferredType;
   }
 }
 
 TypePtr TypeChecker::checkSliceExpr(std::shared_ptr<SliceExprAST> expr) {
-  TypePtr targetType = checkExpression(expr->target);
+  TypePtr rawTargetType = checkExpression(expr->target);
   if (expr->startExpr) checkExpression(expr->startExpr);
   if (expr->endExpr) checkExpression(expr->endExpr);
+  TypePtr targetType =
+      rawTargetType ? rawTargetType->underlyingType() : nullptr;
+  if (!targetType) targetType = rawTargetType;
 
   if (targetType->isArray() || targetType->isSlice()) {
     TypePtr sliceType = Type::makeSlice(targetType->elementType);
@@ -4992,9 +5693,534 @@ TypePtr TypeChecker::checkSliceExpr(std::shared_ptr<SliceExprAST> expr) {
     return sliceType;
   } else {
     error(expr->loc,
-          "Slicing non-array/slice type '" + targetType->toString() + "'");
+          "Slicing non-array/slice type '" + rawTargetType->toString() + "'");
     expr->inferredType = Type::makeError();
     return expr->inferredType;
+  }
+}
+
+void TypeChecker::resetExprInferredTypes(ExprPtr expr) {
+  std::function<void(ExprPtr)> clearExpr;
+  std::function<void(StmtPtr)> clearStmt;
+
+  clearStmt = [&](StmtPtr stmt) {
+    if (!stmt) return;
+    stmt->inferredType.reset();
+    if (auto vStmt = std::dynamic_pointer_cast<VarDeclStmtAST>(stmt)) {
+      clearExpr(vStmt->initializer);
+    } else if (auto sbStmt =
+                   std::dynamic_pointer_cast<StructuralBindingStmtAST>(stmt)) {
+      clearExpr(sbStmt->initializer);
+    } else if (auto eStmt = std::dynamic_pointer_cast<ExprStmtAST>(stmt)) {
+      clearExpr(eStmt->expr);
+    } else if (auto rStmt = std::dynamic_pointer_cast<ReturnStmtAST>(stmt)) {
+      clearExpr(rStmt->value);
+    } else if (auto yStmt = std::dynamic_pointer_cast<YieldStmtAST>(stmt)) {
+      clearExpr(yStmt->value);
+    } else if (auto dStmt = std::dynamic_pointer_cast<DeferStmtAST>(stmt)) {
+      clearStmt(dStmt->deferredStmt);
+    } else if (auto wStmt = std::dynamic_pointer_cast<WhileStmtAST>(stmt)) {
+      clearExpr(wStmt->condition);
+      clearStmt(wStmt->body);
+    } else if (auto dwStmt =
+                   std::dynamic_pointer_cast<DoWhileStmtAST>(stmt)) {
+      clearStmt(dwStmt->body);
+      clearExpr(dwStmt->condition);
+    } else if (auto fStmt = std::dynamic_pointer_cast<ForStmtAST>(stmt)) {
+      clearStmt(fStmt->init);
+      clearExpr(fStmt->condition);
+      clearExpr(fStmt->post);
+      clearStmt(fStmt->body);
+    } else if (auto feStmt =
+                   std::dynamic_pointer_cast<ForEachStmtAST>(stmt)) {
+      clearExpr(feStmt->iterable);
+      clearStmt(feStmt->body);
+      if (feStmt->loweredLoop) clearStmt(feStmt->loweredLoop);
+      for (const auto& expanded : feStmt->expandedBodies) {
+        clearStmt(expanded);
+      }
+    }
+  };
+
+  clearExpr = [&](ExprPtr current) {
+    if (!current) return;
+    current->inferredType.reset();
+    if (auto node = std::dynamic_pointer_cast<TupleLiteralExprAST>(current)) {
+      for (const auto& elem : node->elements) clearExpr(elem);
+    } else if (auto node =
+                   std::dynamic_pointer_cast<ArrayLiteralExprAST>(current)) {
+      for (const auto& elem : node->elements) clearExpr(elem);
+    } else if (auto node =
+                   std::dynamic_pointer_cast<MapLiteralExprAST>(current)) {
+      for (const auto& entry : node->entries) {
+        clearExpr(entry.first);
+        clearExpr(entry.second);
+      }
+    } else if (auto node = std::dynamic_pointer_cast<IndexExprAST>(current)) {
+      clearExpr(node->target);
+      clearExpr(node->index);
+    } else if (auto node = std::dynamic_pointer_cast<SliceExprAST>(current)) {
+      clearExpr(node->target);
+      clearExpr(node->startExpr);
+      clearExpr(node->endExpr);
+    } else if (auto node = std::dynamic_pointer_cast<BinaryExprAST>(current)) {
+      clearExpr(node->left);
+      clearExpr(node->right);
+    } else if (auto node = std::dynamic_pointer_cast<UnaryExprAST>(current)) {
+      clearExpr(node->operand);
+    } else if (auto node =
+                   std::dynamic_pointer_cast<PostfixUnaryExprAST>(current)) {
+      clearExpr(node->operand);
+    } else if (auto node =
+                   std::dynamic_pointer_cast<MemberAccessExprAST>(current)) {
+      clearExpr(node->object);
+    } else if (auto node = std::dynamic_pointer_cast<CallExprAST>(current)) {
+      clearExpr(node->callee);
+      for (const auto& arg : node->arguments) clearExpr(arg);
+    } else if (auto node =
+                   std::dynamic_pointer_cast<StaticMethodCallExprAST>(current)) {
+      for (const auto& arg : node->arguments) clearExpr(arg);
+    } else if (auto node =
+                   std::dynamic_pointer_cast<StructInitExprAST>(current)) {
+      for (const auto& field : node->fieldInits) clearExpr(field.second);
+    } else if (auto node = std::dynamic_pointer_cast<YieldExprAST>(current)) {
+      clearExpr(node->yieldedExpr);
+    } else if (auto node = std::dynamic_pointer_cast<BlockExprAST>(current)) {
+      for (const auto& st : node->statements) clearStmt(st);
+      clearExpr(node->yieldExpr);
+    } else if (auto node = std::dynamic_pointer_cast<IfExprAST>(current)) {
+      clearExpr(node->condition);
+      clearExpr(node->thenBranch);
+      clearExpr(node->elseBranch);
+    } else if (auto node = std::dynamic_pointer_cast<SwitchExprAST>(current)) {
+      clearExpr(node->targetExpr);
+      for (const auto& c : node->cases) {
+        clearExpr(c.pattern);
+        clearExpr(c.rangeEnd);
+        clearExpr(c.body);
+      }
+    } else if (auto node = std::dynamic_pointer_cast<ClosureExprAST>(current)) {
+      clearExpr(node->body);
+    } else if (auto node = std::dynamic_pointer_cast<AssignExprAST>(current)) {
+      clearExpr(node->target);
+      clearExpr(node->value);
+    } else if (auto node = std::dynamic_pointer_cast<CastExprAST>(current)) {
+      clearExpr(node->expr);
+    }
+  };
+
+  clearExpr(expr);
+}
+
+static std::string normalizeAttributeLookupName(const std::string& name,
+                                                bool stripUnderscores) {
+  std::string out;
+  for (unsigned char ch : name) {
+    if (stripUnderscores && ch == '_') continue;
+    out.push_back(static_cast<char>(std::tolower(ch)));
+  }
+  return out;
+}
+
+bool TypeChecker::isBuiltInAttributeName(const std::string& name) const {
+  return name == "attribute" || name == "extern" || name == "c_abi" ||
+         name == "core" || name == "private" || name == "user_literal" ||
+         name == "userLiteral" || name == "no_custom_operators" ||
+         name == "infix_operator" || name == "prefix_operator" ||
+         name == "postfix_operator" || name == "cpp_include" ||
+         name == "link_name";
+}
+
+std::shared_ptr<StructDeclAST> TypeChecker::findAttributeStructDecl(
+    const std::string& name) const {
+  auto exact = m_attributeStructDecls.find(name);
+  if (exact != m_attributeStructDecls.end()) {
+    return exact->second;
+  }
+  const std::string lower = normalizeAttributeLookupName(name, false);
+  for (const auto& entry : m_attributeStructDecls) {
+    if (normalizeAttributeLookupName(entry.first, false) == lower) {
+      return entry.second;
+    }
+  }
+  const std::string compact = normalizeAttributeLookupName(name, true);
+  for (const auto& entry : m_attributeStructDecls) {
+    if (normalizeAttributeLookupName(entry.first, true) == compact) {
+      return entry.second;
+    }
+  }
+  return nullptr;
+}
+
+bool TypeChecker::isAllowedAttributeFieldType(
+    TypePtr type, std::set<std::string>& visiting) const {
+  if (!type) return false;
+  TypePtr t = type->underlyingType();
+  if (!t) t = type;
+
+  if (t->isPrimitive()) {
+    return t->name != "void" && t->name != "auto";
+  }
+  if (t->isEnum()) {
+    return true;
+  }
+  if (t->isPointer() && t->pointerBase) {
+    TypePtr base = t->pointerBase->underlyingType();
+    if (!base) base = t->pointerBase;
+    return base->isPrimitive() && base->name == "char";
+  }
+  if (t->isStruct() && t->typeArgs.empty()) {
+    if (m_attributeStructDecls.find(t->name) != m_attributeStructDecls.end()) {
+      if (visiting.count(t->name) > 0) {
+        return false;
+      }
+      visiting.insert(t->name);
+      Symbol* nestedSym = const_cast<SymbolTable&>(m_symbolTable).lookupType(t->name);
+      if (nestedSym && nestedSym->type) {
+        for (const auto& nf : nestedSym->type->fields) {
+          if (!isAllowedAttributeFieldType(nf.type, visiting)) {
+            visiting.erase(t->name);
+            return false;
+          }
+        }
+      }
+      visiting.erase(t->name);
+      return true;
+    }
+  }
+  return false;
+}
+
+void TypeChecker::validateAttributeStructs() {
+  for (const auto& entry : m_attributeStructDecls) {
+    const std::string& structName = entry.first;
+    if (m_validatedAttributeStructs.count(structName) > 0) continue;
+    m_validatedAttributeStructs.insert(structName);
+
+    const auto& sDecl = entry.second;
+    if (!sDecl) continue;
+
+    if (!sDecl->typeParams.empty()) {
+      error(sDecl->loc, "[[attribute]] struct '" + sDecl->name +
+                            "' cannot have generic type parameters");
+    }
+    if (isBuiltInAttributeName(sDecl->name) ||
+        isBuiltInAttributeName(normalizeAttributeLookupName(sDecl->name, false))) {
+      error(sDecl->loc, "[[attribute]] struct '" + sDecl->name +
+                            "' conflicts with built-in attribute name");
+    }
+
+    Symbol* sym = m_symbolTable.lookupType(sDecl->name);
+    if (!sym || !sym->type) continue;
+
+    std::set<std::string> visiting;
+    visiting.insert(sDecl->name);
+    for (const auto& field : sym->type->fields) {
+      TypePtr fType = field.type ? field.type->underlyingType() : nullptr;
+      if (!fType) fType = field.type;
+      if (fType && fType->isStruct() && fType->typeArgs.empty() &&
+          m_attributeStructDecls.count(fType->name) > 0 &&
+          visiting.count(fType->name) > 0) {
+        error(sDecl->loc, "Cyclic composition in [[attribute]] struct '" +
+                              sDecl->name + "' involving field '" + field.name +
+                              "'");
+        continue;
+      }
+      if (!isAllowedAttributeFieldType(field.type, visiting)) {
+        error(sDecl->loc, "[[attribute]] struct '" + sDecl->name +
+                              "' field '" + field.name +
+                              "' has unsupported complex type '" +
+                              (field.type ? field.type->toString() : "unknown") +
+                              "' (only primitive types, const char*, enums, "
+                              "and other [[attribute]] structs are allowed)");
+      }
+    }
+  }
+}
+
+UsedAttributeValue TypeChecker::defaultAttributeValueForType(
+    TypePtr type, std::set<std::string>& visiting) {
+  UsedAttributeValue out;
+  if (!type) return out;
+  TypePtr t = type->underlyingType();
+  if (!t) t = type;
+
+  if (t->isPrimitive()) {
+    if (t->name == "bool") {
+      out.kind = UsedAttributeValue::Kind::Bool;
+      out.boolVal = false;
+    } else if (t->name == "float" || t->name == "double") {
+      out.kind = UsedAttributeValue::Kind::Float;
+      out.floatVal = 0.0;
+    } else if (t->name == "string") {
+      out.kind = UsedAttributeValue::Kind::String;
+      out.strVal = "";
+    } else {
+      out.kind = UsedAttributeValue::Kind::Int;
+      out.intVal = 0;
+    }
+    return out;
+  }
+  if (t->isEnum()) {
+    out.kind = UsedAttributeValue::Kind::String;
+    out.strVal = !t->enumerators.empty() ? t->enumerators[0] : "";
+    return out;
+  }
+  if (t->isPointer() && t->pointerBase) {
+    out.kind = UsedAttributeValue::Kind::String;
+    out.strVal = "";
+    return out;
+  }
+  if (t->isStruct() && t->typeArgs.empty() &&
+      m_attributeStructDecls.count(t->name) > 0 &&
+      visiting.count(t->name) == 0) {
+    visiting.insert(t->name);
+    out.kind = UsedAttributeValue::Kind::Object;
+    Symbol* sym = m_symbolTable.lookupType(t->name);
+    if (sym && sym->type) {
+      for (const auto& f : sym->type->fields) {
+        out.fields.emplace_back(
+            f.name, defaultAttributeValueForType(f.type, visiting));
+      }
+    }
+    visiting.erase(t->name);
+    return out;
+  }
+  return out;
+}
+
+UsedAttributeValue TypeChecker::extractAttributeValue(
+    ExprPtr expr, TypePtr expectedType, const Location& loc) {
+  UsedAttributeValue val;
+  if (!expr) return val;
+
+  TypePtr effExpected =
+      expectedType ? expectedType->underlyingType() : nullptr;
+  if (!effExpected) effExpected = expectedType;
+
+  if (auto strLit = std::dynamic_pointer_cast<StringLiteralExprAST>(expr)) {
+    val.kind = UsedAttributeValue::Kind::String;
+    val.strVal = strLit->value;
+    return val;
+  }
+  if (auto boolLit = std::dynamic_pointer_cast<BoolLiteralExprAST>(expr)) {
+    val.kind = UsedAttributeValue::Kind::Bool;
+    val.boolVal = boolLit->value;
+    return val;
+  }
+  if (auto intLit = std::dynamic_pointer_cast<IntegerLiteralExprAST>(expr)) {
+    long long parsed = 0;
+    try {
+      parsed = std::stoll(intLit->value, nullptr, 0);
+    } catch (...) {
+    }
+    if (effExpected && isFloatType(effExpected)) {
+      val.kind = UsedAttributeValue::Kind::Float;
+      val.floatVal = static_cast<double>(parsed);
+    } else if (effExpected && effExpected->isPrimitive() &&
+               effExpected->name == "bool") {
+      val.kind = UsedAttributeValue::Kind::Bool;
+      val.boolVal = (parsed != 0);
+    } else {
+      val.kind = UsedAttributeValue::Kind::Int;
+      val.intVal = parsed;
+    }
+    return val;
+  }
+  if (auto fltLit = std::dynamic_pointer_cast<FloatLiteralExprAST>(expr)) {
+    double parsed = 0.0;
+    try {
+      parsed = std::stod(fltLit->value);
+    } catch (...) {
+    }
+    val.kind = UsedAttributeValue::Kind::Float;
+    val.floatVal = parsed;
+    return val;
+  }
+  if (auto charLit = std::dynamic_pointer_cast<CharLiteralExprAST>(expr)) {
+    val.kind = UsedAttributeValue::Kind::Int;
+    val.intVal = charLit->value.empty()
+                     ? 0
+                     : static_cast<long long>(
+                           static_cast<unsigned char>(charLit->value[0]));
+    return val;
+  }
+  if (std::dynamic_pointer_cast<NullLiteralExprAST>(expr)) {
+    val.kind = UsedAttributeValue::Kind::Null;
+    return val;
+  }
+  if (auto unExpr = std::dynamic_pointer_cast<UnaryExprAST>(expr)) {
+    UsedAttributeValue inner =
+        extractAttributeValue(unExpr->operand, expectedType, loc);
+    if (unExpr->op == "-") {
+      if (inner.kind == UsedAttributeValue::Kind::Int) {
+        inner.intVal = -inner.intVal;
+      } else if (inner.kind == UsedAttributeValue::Kind::Float) {
+        inner.floatVal = -inner.floatVal;
+      }
+      return inner;
+    }
+    if (unExpr->op == "+") {
+      return inner;
+    }
+    if (unExpr->op == "!" && inner.kind == UsedAttributeValue::Kind::Bool) {
+      inner.boolVal = !inner.boolVal;
+      return inner;
+    }
+  }
+  if (auto scopedId =
+          std::dynamic_pointer_cast<ScopedIdentifierExprAST>(expr)) {
+    if (expr->inferredType && expr->inferredType->isEnum()) {
+      val.kind = UsedAttributeValue::Kind::String;
+      val.strVal = scopedId->memberName;
+      return val;
+    }
+  }
+  if (auto idExpr = std::dynamic_pointer_cast<IdentifierExprAST>(expr)) {
+    if (expr->inferredType && expr->inferredType->isEnum()) {
+      val.kind = UsedAttributeValue::Kind::String;
+      val.strVal = idExpr->name;
+      return val;
+    }
+  }
+  if (auto stInit = std::dynamic_pointer_cast<StructInitExprAST>(expr)) {
+    TypePtr stType =
+        stInit->inferredType ? stInit->inferredType->underlyingType()
+                             : nullptr;
+    if (stType && stType->isStruct()) {
+      if (auto nestedAttrDecl = findAttributeStructDecl(stType->name)) {
+        std::vector<AttributeArg> nestedArgs;
+        for (const auto& fi : stInit->fieldInits) {
+          AttributeArg a;
+          if (fi.first.rfind("_pos_", 0) != 0) a.name = fi.first;
+          a.value = fi.second;
+          nestedArgs.push_back(a);
+        }
+        return evaluateAttributeStructInstance(nestedAttrDecl, nestedArgs,
+                                               stInit->loc);
+      }
+    }
+  }
+
+  error(loc, "Attribute argument must be a compile-time constant or nested "
+             "[[attribute]] struct literal");
+  return val;
+}
+
+UsedAttributeValue TypeChecker::evaluateAttributeStructInstance(
+    std::shared_ptr<StructDeclAST> attrDecl,
+    const std::vector<AttributeArg>& args, const Location& attrLoc) {
+  UsedAttributeValue obj;
+  obj.kind = UsedAttributeValue::Kind::Object;
+  if (!attrDecl) return obj;
+
+  Symbol* sym = m_symbolTable.lookupType(attrDecl->name);
+  if (!sym || !sym->type || !sym->type->isStruct()) return obj;
+  const auto& fields = sym->type->fields;
+
+  std::set<std::string> visiting;
+  visiting.insert(attrDecl->name);
+  for (const auto& f : fields) {
+    obj.fields.emplace_back(f.name,
+                            defaultAttributeValueForType(f.type, visiting));
+  }
+
+  std::vector<bool> initialized(fields.size(), false);
+  size_t nextPosIndex = 0;
+
+  for (const auto& arg : args) {
+    size_t fieldIdx = static_cast<size_t>(-1);
+    if (!arg.name.empty()) {
+      for (size_t i = 0; i < fields.size(); ++i) {
+        if (fields[i].name == arg.name) {
+          fieldIdx = i;
+          break;
+        }
+      }
+      if (fieldIdx == static_cast<size_t>(-1)) {
+        error(attrLoc, "Attribute '" + attrDecl->name + "' has no field named '" +
+                           arg.name + "'");
+        continue;
+      }
+    } else {
+      while (nextPosIndex < fields.size() && initialized[nextPosIndex]) {
+        ++nextPosIndex;
+      }
+      if (nextPosIndex >= fields.size()) {
+        error(attrLoc, "Too many positional arguments for attribute '" +
+                           attrDecl->name + "'");
+        continue;
+      }
+      fieldIdx = nextPosIndex++;
+    }
+
+    if (initialized[fieldIdx]) {
+      error(attrLoc, "Field '" + fields[fieldIdx].name +
+                         "' initialized more than once in attribute '" +
+                         attrDecl->name + "'");
+      continue;
+    }
+    initialized[fieldIdx] = true;
+
+    TypePtr expectedFieldType = fields[fieldIdx].type;
+    if (arg.value) {
+      TypePtr argType = checkExpression(arg.value, expectedFieldType);
+      if (argType && argType->kind != TypeKind::Error && expectedFieldType &&
+          !isAssignable(argType, expectedFieldType)) {
+        error(arg.value->loc,
+              "Cannot initialize attribute field '" + fields[fieldIdx].name +
+                  "' of type '" + expectedFieldType->toString() +
+                  "' with expression of type '" + argType->toString() + "'");
+        continue;
+      }
+      obj.fields[fieldIdx].second =
+          extractAttributeValue(arg.value, expectedFieldType, arg.value->loc);
+    }
+  }
+
+  return obj;
+}
+
+void TypeChecker::checkAndRecordAttributes(
+    const ASTNode* site, const std::vector<Attribute>& attributes,
+    const std::string& targetName, bool isFunction,
+    const std::string& functionMangledName) {
+  for (size_t i = 0; i < attributes.size(); ++i) {
+    const auto& attr = attributes[i];
+    if (isBuiltInAttributeName(attr.name)) {
+      for (const auto& arg : attr.args) {
+        if (arg.value) {
+          checkExpression(arg.value);
+        }
+      }
+      continue;
+    }
+
+    auto attrDecl = findAttributeStructDecl(attr.name);
+    if (!attrDecl) {
+      for (const auto& arg : attr.args) {
+        if (arg.value) {
+          checkExpression(arg.value);
+        }
+      }
+      error(attr.loc, "Unknown attribute '[[" + attr.name + "]]'");
+      continue;
+    }
+
+    if (site && !m_recordedAttributeSites.insert({site, i}).second) {
+      continue;
+    }
+
+    UsedAttributeValue data =
+        evaluateAttributeStructInstance(attrDecl, attr.args, attr.loc);
+
+    UsedAttributeInfo info;
+    info.attributeName = attrDecl->name;
+    info.targetName = targetName;
+    info.isFunction = isFunction;
+    info.functionMangledName = functionMangledName;
+    info.data = std::move(data);
+    m_result.usedAttributes.push_back(std::move(info));
   }
 }
 

@@ -332,6 +332,10 @@ void SymbolQueryEngine::visitStmt(StmtPtr stmt) {
     if (fStmt->condition) visitExpr(fStmt->condition);
     if (fStmt->post) visitExpr(fStmt->post);
     if (fStmt->body) visitStmt(fStmt->body);
+  } else if (auto feStmt = std::dynamic_pointer_cast<ForEachStmtAST>(stmt)) {
+    if (feStmt->iterable) visitExpr(feStmt->iterable);
+    if (feStmt->body) visitStmt(feStmt->body);
+    if (feStmt->loweredLoop) visitStmt(feStmt->loweredLoop);
   } else if (auto taStmt = std::dynamic_pointer_cast<TypeAliasStmtAST>(stmt)) {
     if (taStmt->decl) visitDecl(taStmt->decl);
   }

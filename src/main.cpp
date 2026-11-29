@@ -88,7 +88,8 @@ bool compile(std::string& filePath, std::string targetOutPath,
       lexer.hasErrors() || parser.hasErrors() || checkResult.hasErrors();
 
   if (!hasErrors && ast) {
-    cppCode = codeGen.generate(checkResult.astNodesToCodeGen, ast->topStatements);
+    cppCode = codeGen.generate(checkResult.astNodesToCodeGen, ast->topStatements,
+                               checkResult.usedAttributes);
     if (codeGen.hasErrors()) {
       hasErrors = true;
     }

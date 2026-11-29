@@ -2,6 +2,8 @@
 import std.fs.stds;
 import std.string.conv;
 import std.string.string;
+import std.result;
+
 
 [[extern]]
 int scanf(const char* fmt, void* ...);
@@ -18,11 +20,13 @@ struct StdinData {
 // TODO: Wrap this in Result<T> to handle the error cases
 // TODO:  Note that scanf returns result <= 0 when an error happend
 // TODO: Rewrite this function to be safe and use String instead of a fixed buffer.
-StdinData readIn(const char* message) {
+Result<StdinData> readIn(const char* message) {
     message.print();
     auto out = StdinData{};
-    scanf(" %4095[^\n]", &out.buffer);
-    return out;
+    if (scanf(" %4095[^\n]", &out.buffer) <= 0) {
+        return std::error("Failed to read from stdin");
+    }
+    return std::ok(out);
 }
 
 double to_double(StdinData* data) => (&data.buffer[0]).to_double();

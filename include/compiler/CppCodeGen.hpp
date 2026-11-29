@@ -15,7 +15,8 @@ namespace Glang {
 class CppCodeGen {
  public:
   std::string generate(const std::vector<ASTNodePtr>& nodes,
-                       const std::vector<StmtPtr>& topStatements = {});
+                       const std::vector<StmtPtr>& topStatements = {},
+                       const std::vector<UsedAttributeInfo>& usedAttributes = {});
 
   const std::vector<Error>& errors() const { return m_errors; }
   bool hasErrors() const { return !m_errors.empty(); }
@@ -52,8 +53,11 @@ class CppCodeGen {
   size_t m_nextDeferId{0};
   size_t m_nextArrayId{0};
   size_t m_nextSwitchId{0};
+  size_t m_nextPackId{0};
   bool m_inMainFunction{false};
   bool m_inGlobalInitializer{false};
+  bool m_suppressYieldReturn{false};
+  TypeASTPtr m_currentReturnTypeAst{nullptr};
   std::set<std::string> m_coreTypes;
   std::set<std::string> m_listTypes;
   std::set<std::string> m_lazyTypes;

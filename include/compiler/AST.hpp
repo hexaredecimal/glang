@@ -238,8 +238,14 @@ public:
     std::vector<TypePtr> targetParamTypes;
     TypePtr targetReturnType{nullptr};
     bool targetVariadic{false};
+    bool targetPack{false};
+    // Parallel to arguments: true when the argument was written with a spread
+    // suffix (`args...`) and forwards a tuple-backed type pack.
+    std::vector<bool> argumentSpread;
     CallExprAST(Location l, ExprPtr cal, std::vector<TypeASTPtr> tArgs, std::vector<ExprPtr> args)
         : ExprAST(std::move(l)), callee(std::move(cal)), templateArgs(std::move(tArgs)), arguments(std::move(args)) {}
+    CallExprAST(Location l, ExprPtr cal, std::vector<ExprPtr> args)
+        : ExprAST(std::move(l)), callee(std::move(cal)), templateArgs({}), arguments(std::move(args)) {}
     std::string toTreeString(int indent = 0) const override;
 };
 
@@ -316,6 +322,7 @@ public:
 struct ClosureParam {
     std::string name;
     TypeASTPtr typeAst{nullptr};
+    bool inferType{false};
 };
 
 class ClosureExprAST : public ExprAST {
@@ -479,6 +486,33 @@ public:
  std::string toTreeString(int indent = 0) const override;
 };
 
+// A range-for iteration written as `for (auto item : items)` or `for (Type item : items)`.
+// Unrolled at compile time for tuples/packs; lowered to an iterator-based loop for collections.
+class ForEachStmtAST : public StatementAST {
+public:
+    TypeASTPtr typeAst;  // nullptr if auto or omitted
+    std::string elementName;
+    ExprPtr iterable;
+    StmtPtr body;
+    StmtPtr loweredLoop;  // filled in during type checking for non-tuple iterables
+    // One type-checked copy of the body per tuple element, filled in during
+    // checking so each unrolled iteration can resolve element-typed calls.
+    std::vector<StmtPtr> expandedBodies;
+    ForEachStmtAST(Location l, TypeASTPtr type, std::string name, ExprPtr it, StmtPtr b)
+        : StatementAST(std::move(l)),
+          typeAst(std::move(type)),
+          elementName(std::move(name)),
+          iterable(std::move(it)),
+          body(std::move(b)) {}
+    ForEachStmtAST(Location l, std::string name, ExprPtr it, StmtPtr b)
+        : StatementAST(std::move(l)),
+          typeAst(nullptr),
+          elementName(std::move(name)),
+          iterable(std::move(it)),
+          body(std::move(b)) {}
+    std::string toTreeString(int indent = 0) const override;
+};
+
 // Note:  Top-Level Declarations
 class DeclAST : public ASTNode {
 public:
@@ -545,6 +579,9 @@ struct ParamDecl {
     std::string name;
     TypeASTPtr typeAst;
     bool isVariadic{false};
+    // True for a variadic *type pack* parameter such as `T... args`. The
+    // parameter's type is a tuple of the concrete argument types.
+    bool isPack{false};
     std::string doc;
 };
 
@@ -586,6 +623,24 @@ public:
     TypeAliasStmtAST(Location l, std::shared_ptr<TypeAliasDeclAST> d)
         : StatementAST(std::move(l)), decl(std::move(d)) {}
     std::string toTreeString(int indent = 0) const override;
+};
+
+struct UsedAttributeValue {
+    enum class Kind { Null, Bool, Int, Float, String, Object };
+    Kind kind{Kind::Null};
+    bool boolVal{false};
+    long long intVal{0};
+    double floatVal{0.0};
+    std::string strVal;
+    std::vector<std::pair<std::string, UsedAttributeValue>> fields;
+};
+
+struct UsedAttributeInfo {
+    std::string attributeName;
+    std::string targetName;
+    bool isFunction{false};
+    std::string functionMangledName;
+    UsedAttributeValue data;
 };
 
 class ProgramAST : public ASTNode {

@@ -228,3 +228,12 @@ int size<T>(List<T>* self) => std::list::size(self);
 bool is_empty<T>(List<T>* self) => std::list::is_empty(self);
 T[] as_slice<T>(List<T>* self) => std::list::as_slice(self);
 List<T> clone<T>(List<T> source) => std::list::clone(source);
+
+type ListIterator<T> = Iterator<T>;
+
+Iterator<T> std::list::iter<T>(List<T>* self) {
+    return Iterator<T>::new(std::list::data(self), self.length);
+}
+
+Iterator<T> iter<T>(List<T>* self) => std::list::iter(self);
+Iterator<T> iter<T>(List<T> self) => std::list::iter(&self);

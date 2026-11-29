@@ -310,6 +310,22 @@ String clone(String* self) => String::clone(self);
 bool equals(String* self, const char* other) => String::equals(self, other);
 int compare(String* self, const char* other) => String::compare(self, other);
 
+StringIterator iter(String* self) {
+    return StringIterator::new(self.c_str(), self.length as int);
+}
+
+StringIterator iter(String self) {
+    return StringIterator::new(self.c_str(), self.length as int);
+}
+
+StringIterator iter(const char* self) {
+    if (self == nullptr) {
+        StringIterator empty;
+        return empty;
+    }
+    return StringIterator::new(self, std::string::length(self) as int);
+}
+
 /// Convert a C string into an independent `String`.
 String to_string(const char* str) => String::from(str);
 String to_string(const char* str, ulong count) => String::from(str, count);

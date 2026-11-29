@@ -1,10 +1,11 @@
 #include "compiler/CppCodeGen.hpp"
 
 #include <cctype>
+#include <functional>
+#include <queue>
 #include <sstream>
 #include <algorithm>
-#include <cctype>
-#include <functional>
+#include <unordered_set>
 
 namespace Glang {
 
@@ -263,6 +264,21 @@ static std::string mangleTypeAST(TypeASTPtr ast) {
     return "Map_" + mangleTypeAST(ast->keyType) + "_" +
            mangleTypeAST(ast->elementType);
   }
+  if (ast->isTuple) {
+    std::string res = "Tup_";
+    for (const auto& t : ast->tupleElementTypes) {
+      res += mangleTypeAST(t) + "_";
+    }
+    return res;
+  }
+  if (ast->isFunctionType) {
+    std::string res = "Fn_";
+    for (const auto& p : ast->paramTypes) {
+      res += mangleTypeAST(p) + "_";
+    }
+    res += mangleTypeAST(ast->returnType);
+    return res;
+  }
 
   const std::string name =
       ast->resolvedName.empty() ? ast->name : ast->resolvedName;
@@ -304,6 +320,26 @@ static bool hasFunctionAttribute(const FunctionDeclAST& function,
   return false;
 }
 
+static bool containsUnknownType(TypePtr type) {
+  if (!type) return false;
+  if (type->isUnknown()) return true;
+  if (type->pointerBase && containsUnknownType(type->pointerBase)) return true;
+  if (type->elementType && containsUnknownType(type->elementType)) return true;
+  if (type->keyType && containsUnknownType(type->keyType)) return true;
+  if (type->aliasTarget && containsUnknownType(type->aliasTarget)) return true;
+  for (const auto& arg : type->typeArgs) {
+    if (containsUnknownType(arg)) return true;
+  }
+  for (const auto& param : type->paramTypes) {
+    if (containsUnknownType(param)) return true;
+  }
+  if (type->returnType && containsUnknownType(type->returnType)) return true;
+  for (const auto& elem : type->tupleElementTypes) {
+    if (containsUnknownType(elem)) return true;
+  }
+  return false;
+}
+
 std::string CppCodeGen::type(TypePtr value) const {
   if (!value) return "void";
   TypePtr t = value->underlyingType();
@@ -328,7 +364,9 @@ std::string CppCodeGen::type(TypePtr value) const {
   if (t->isPointer()) {
     if (t->pointerBase->isArray() || t->pointerBase->isHashMap())
        return type(t->pointerBase) + "&";
-    return type(t->pointerBase) + "*";
+    std::string base = type(t->pointerBase);
+    if (t->isConst && base.rfind("const ", 0) != 0) base = "const " + base;
+    return base + "*";
   }
   if (t->isArray()) return type(t->elementType);
   if (t->isSlice()) return "std::span<" + type(t->elementType) + ">";
@@ -361,7 +399,9 @@ std::string CppCodeGen::type(TypeASTPtr ast) const {
   if (ast->isPointer) {
     if (ast->pointerBase->isArray || ast->pointerBase->isMap)
        return type(ast->pointerBase) + "&";
-    return type(ast->pointerBase) + "*";
+    std::string base = type(ast->pointerBase);
+    if (ast->isConst && base.rfind("const ", 0) != 0) base = "const " + base;
+    return base + "*";
   }
 
   if (ast->isRuntimeSizedArray)
@@ -394,6 +434,7 @@ std::string CppCodeGen::type(TypeASTPtr ast) const {
   }
   const std::string& astName =
       ast->resolvedName.empty() ? ast->name : ast->resolvedName;
+  if (astName == "auto") return "auto";
   std::string primitive = cppPrimitive(astName);
   if (!primitive.empty())
     return ast->isConst ? "const " + primitive : primitive;
@@ -693,7 +734,10 @@ std::string CppCodeGen::statement(StmtPtr stmt, int level) {
   }
 
   if (auto variable = std::dynamic_pointer_cast<VarDeclStmtAST>(stmt)) {
-    std::string t = type(variable->inferredType);
+    std::string t =
+        (variable->initializer && containsUnknownType(variable->inferredType))
+            ? std::string("auto")
+            : type(variable->inferredType);
     std::string name = identifier(variable->name);
     if (variable->typeAst && variable->typeAst->isRuntimeSizedArray &&
         variable->inferredType && variable->inferredType->isSlice()) {
@@ -721,9 +765,18 @@ std::string CppCodeGen::statement(StmtPtr stmt, int level) {
     if (variable->initializer &&
         std::dynamic_pointer_cast<ArrayLiteralExprAST>(variable->initializer) &&
         variable->inferredType && variable->inferredType->isSlice()) {
+      auto array = std::dynamic_pointer_cast<ArrayLiteralExprAST>(
+          variable->initializer);
+      std::ostringstream elementsOut;
+      elementsOut << "{";
+      for (size_t item = 0; item < array->elements.size(); ++item) {
+        if (item) elementsOut << ", ";
+        elementsOut << expression(array->elements[item]);
+      }
+      elementsOut << "}";
       return pad + "std::vector<" +
              type(variable->inferredType->elementType) + "> " + name +
-             " = " + expression(variable->initializer) + ";\n";
+             " = " + elementsOut.str() + ";\n";
     }
     if (variable->initializer &&
         std::dynamic_pointer_cast<ArrayLiteralExprAST>(variable->initializer) &&
@@ -777,6 +830,12 @@ std::string CppCodeGen::statement(StmtPtr stmt, int level) {
     return pad + "return" + value + ";\n";
   }
   if (auto yield = std::dynamic_pointer_cast<YieldStmtAST>(stmt)) {
+    if (m_suppressYieldReturn) {
+      if (yield->value) {
+        return pad + expression(yield->value) + ";\n";
+      }
+      return "";
+    }
     std::string value;
     if (yield->value) {
       value = " " + decayToPointer(expression(yield->value),
@@ -810,6 +869,36 @@ std::string CppCodeGen::statement(StmtPtr stmt, int level) {
     return pad + "for ( " + (loop->init ? init : " ;") + (loop->condition ? expression(loop->condition) : "") +
            "; " + (loop->post ? expression(loop->post) : "") + ") " +
            statement(loop->body, level);
+  }
+  if (auto loop = std::dynamic_pointer_cast<ForEachStmtAST>(stmt)) {
+    if (loop->loweredLoop) {
+      return statement(loop->loweredLoop, level);
+    }
+    TypePtr iterableType =
+        loop->iterable ? loop->iterable->inferredType : nullptr;
+    TypePtr tupleType =
+        iterableType ? iterableType->underlyingType() : nullptr;
+    if (!tupleType || !tupleType->isTuple()) return "";
+    const std::string packName =
+        "glang_pack_" + std::to_string(m_nextPackId++);
+    std::ostringstream out;
+    out << pad << "{\n"
+        << pad << "  auto&& " << packName << " = "
+        << expression(loop->iterable) << ";\n";
+    for (size_t i = 0; i < tupleType->tupleElementTypes.size(); ++i) {
+      StmtPtr iterationBody =
+          (i < loop->expandedBodies.size() && loop->expandedBodies[i])
+              ? loop->expandedBodies[i]
+              : loop->body;
+      std::string elemType = loop->typeAst ? type(loop->typeAst) : "auto";
+      out << pad << "  {\n"
+          << pad << "    " << elemType << " " << identifier(loop->elementName)
+          << " = std::get<" << i << ">(" << packName << ");\n"
+          << statement(iterationBody, level + 2)
+          << pad << "  }\n";
+    }
+    out << pad << "}\n";
+    return out.str();
   }
   if (auto exprStmt = std::dynamic_pointer_cast<ExprStmtAST>(stmt)) {
     if (auto scope = std::dynamic_pointer_cast<BlockExprAST>(exprStmt->expr);
@@ -888,6 +977,16 @@ std::string CppCodeGen::block(std::shared_ptr<BlockExprAST> body, int level,
       collectExpression(loop->condition);
       collectExpression(loop->post);
       collectStatement(loop->body);
+    } else if (auto loop = std::dynamic_pointer_cast<ForEachStmtAST>(stmt)) {
+      if (loop->loweredLoop) {
+        collectStatement(loop->loweredLoop);
+      } else {
+        collectExpression(loop->iterable);
+        collectStatement(loop->body);
+        for (const auto& expanded : loop->expandedBodies) {
+          collectStatement(expanded);
+        }
+      }
     }
   };
   collectExpression = [&](ExprPtr current) {
@@ -979,8 +1078,12 @@ std::string CppCodeGen::block(std::shared_ptr<BlockExprAST> body, int level,
     if (body->yieldExpr) {
       if (auto exprStmt = std::dynamic_pointer_cast<ExprStmtAST>(stmt);
           exprStmt && exprStmt->expr.get() == body->yieldExpr.get()) {
-        out << indent(bodyLevel) << "return " << expression(body->yieldExpr)
-            << ";\n";
+        if (m_suppressYieldReturn) {
+          out << indent(bodyLevel) << expression(body->yieldExpr) << ";\n";
+        } else {
+          out << indent(bodyLevel) << "return " << expression(body->yieldExpr)
+              << ";\n";
+        }
         emittedYield = true;
         continue;
       }
@@ -996,8 +1099,12 @@ std::string CppCodeGen::block(std::shared_ptr<BlockExprAST> body, int level,
             body->statements.back()));
   }
   if (body->yieldExpr && !endsWithReturn && !emittedYield) {
-    out << indent(bodyLevel) << "return " << expression(body->yieldExpr)
-        << ";\n";
+    if (m_suppressYieldReturn) {
+      out << indent(bodyLevel) << expression(body->yieldExpr) << ";\n";
+    } else {
+      out << indent(bodyLevel) << "return " << expression(body->yieldExpr)
+          << ";\n";
+    }
   }
   if (!functionBody) out << indent(level) << "}\n";
   for (const auto& temporary : addressTemporaries) {
@@ -1030,23 +1137,16 @@ std::string CppCodeGen::callArgument(ExprPtr argument, TypePtr parameterType,
       auto array = std::dynamic_pointer_cast<ArrayLiteralExprAST>(argument);
       const std::string elementType = type(parameter->elementType);
       if (array->elements.empty()) {
-        return "std::span<" + elementType + ">()";
+        return "glang::make_slice<" + elementType + ">()";
       }
-      const std::string name =
-          "_glang_slice_arg_" + std::to_string(m_nextArrayId++);
-      // Materialize the literal as a raw C array so it works for every
-      // element type, including `bool` (std::vector<bool> cannot back a
-      // std::span and is therefore unusable here).
-      std::ostringstream storage;
-      storage << elementType << " " << name << "[" << array->elements.size()
-              << "] = {";
+      std::ostringstream out;
+      out << "glang::make_slice<" << elementType << ">({";
       for (size_t item = 0; item < array->elements.size(); ++item) {
-        if (item) storage << ", ";
-        storage << expression(array->elements[item]);
+        if (item) out << ", ";
+        out << expression(array->elements[item]);
       }
-      storage << "}";
-      temporaries.declarations.push_back(storage.str());
-      return "std::span<" + elementType + ">(" + name + ")";
+      out << "})";
+      return out.str();
     }
     if (parameter && parameter->isPointer()) {
       if (auto array =
@@ -1208,45 +1308,76 @@ std::string CppCodeGen::call(std::shared_ptr<CallExprAST> expr) {
 
   std::vector<std::string> arguments;
   CallTemporaries temporaries;
-  for (size_t i = 0; i < expr->arguments.size(); ++i) {
-    ExprPtr argument = expr->arguments[i];
-    const bool variadicArgument =
-        expr->targetVariadic && i + 1 == expr->arguments.size() &&
-        !expr->targetParamTypes.empty() &&
-        i + 1 == expr->targetParamTypes.size();
-    if (variadicArgument) {
-      TypePtr paramType = expr->targetParamTypes.back();
-      TypePtr elementType =
-          paramType && (paramType->isSlice() || paramType->isArray())
-              ? paramType->elementType
-              : nullptr;
-      if (elementType &&
-          std::dynamic_pointer_cast<ArrayLiteralExprAST>(argument)) {
-        auto array = std::dynamic_pointer_cast<ArrayLiteralExprAST>(argument);
-        std::ostringstream packed;
-        packed << "std::vector<" << type(elementType) << ">{";
-        for (size_t item = 0; item < array->elements.size(); ++item) {
-          if (item) packed << ", ";
-          packed << expression(array->elements[item]);
-        }
-        arguments.push_back(packed.str() + "}");
-        continue;
-      }
-      TypePtr argumentType = argument ? argument->inferredType : nullptr;
-      if (elementType && argumentType &&
-          (argumentType->isSlice() || argumentType->isArray())) {
-        const std::string value = expression(argument);
-        arguments.push_back("std::vector<" + type(elementType) + ">(" +
-                            "std::begin(" + value + "), std::end(" + value +
-                            "))");
-        continue;
-      }
+  if (expr->targetPack && !expr->targetParamTypes.empty()) {
+    const size_t fixedCount = expr->targetParamTypes.size() - 1;
+    for (size_t i = 0; i < fixedCount && i < expr->arguments.size(); ++i) {
+      arguments.push_back(callArgument(expr->arguments[i],
+                                       expr->targetParamTypes[i],
+                                       temporaries));
     }
-    TypePtr paramType =
-        i < expr->targetParamTypes.size() ? expr->targetParamTypes[i] : nullptr;
-    arguments.push_back(
-        variadicArgument ? expression(argument)
-                         : callArgument(argument, paramType, temporaries));
+    if (expr->arguments.size() > fixedCount) {
+      const bool forwardsTuple =
+          expr->arguments.size() == fixedCount + 1 &&
+          fixedCount < expr->argumentSpread.size() &&
+          expr->argumentSpread[fixedCount];
+      if (forwardsTuple) {
+        arguments.push_back(callArgument(expr->arguments[fixedCount],
+                                         expr->targetParamTypes.back(),
+                                         temporaries));
+      } else {
+        std::ostringstream packed;
+        packed << "std::make_tuple(";
+        for (size_t i = fixedCount; i < expr->arguments.size(); ++i) {
+          if (i > fixedCount) packed << ", ";
+          packed << expression(expr->arguments[i]);
+        }
+        packed << ")";
+        arguments.push_back(packed.str());
+      }
+    } else {
+      arguments.push_back("std::make_tuple()");
+    }
+  } else {
+    for (size_t i = 0; i < expr->arguments.size(); ++i) {
+      ExprPtr argument = expr->arguments[i];
+      const bool variadicArgument =
+          expr->targetVariadic && i + 1 == expr->arguments.size() &&
+          !expr->targetParamTypes.empty() &&
+          i + 1 == expr->targetParamTypes.size();
+      if (variadicArgument) {
+        TypePtr paramType = expr->targetParamTypes.back();
+        TypePtr elementType =
+            paramType && (paramType->isSlice() || paramType->isArray())
+                ? paramType->elementType
+                : nullptr;
+        if (elementType &&
+            std::dynamic_pointer_cast<ArrayLiteralExprAST>(argument)) {
+          auto array = std::dynamic_pointer_cast<ArrayLiteralExprAST>(argument);
+          std::ostringstream packed;
+          packed << "std::vector<" << type(elementType) << ">{";
+          for (size_t item = 0; item < array->elements.size(); ++item) {
+            if (item) packed << ", ";
+            packed << expression(array->elements[item]);
+          }
+          arguments.push_back(packed.str() + "}");
+          continue;
+        }
+        TypePtr argumentType = argument ? argument->inferredType : nullptr;
+        if (elementType && argumentType &&
+            (argumentType->isSlice() || argumentType->isArray())) {
+          const std::string value = expression(argument);
+          arguments.push_back("std::vector<" + type(elementType) + ">(" +
+                              "std::begin(" + value + "), std::end(" + value +
+                              "))");
+          continue;
+        }
+      }
+      TypePtr paramType =
+          i < expr->targetParamTypes.size() ? expr->targetParamTypes[i] : nullptr;
+      arguments.push_back(
+          variadicArgument ? expression(argument)
+                           : callArgument(argument, paramType, temporaries));
+    }
   }
 
   std::ostringstream invocation;
@@ -1262,6 +1393,30 @@ std::string CppCodeGen::call(std::shared_ptr<CallExprAST> expr) {
 std::string CppCodeGen::cast(std::shared_ptr<CastExprAST> expr) {
   const std::string target = type(expr->inferredType);
   const std::string value = expression(expr->expr);
+  TypePtr dst = expr->inferredType ? expr->inferredType->underlyingType()
+                                   : nullptr;
+  TypePtr src = expr->expr && expr->expr->inferredType
+                    ? expr->expr->inferredType->underlyingType()
+                    : nullptr;
+  if (dst && (dst->isFunction() || dst->isClosure())) {
+    std::string fnPtrType =
+        (dst->returnType ? type(dst->returnType) : "void") + " (*)(";
+    for (size_t i = 0; i < dst->paramTypes.size(); ++i) {
+      if (i) fnPtrType += ", ";
+      fnPtrType += type(dst->paramTypes[i]);
+    }
+    fnPtrType += ")";
+    if (dst->isFunctionPointer) {
+      return "reinterpret_cast<" + fnPtrType + ">(" + value + ")";
+    }
+    if (src && src->isPointer()) {
+      return target + "(reinterpret_cast<" + fnPtrType + ">(" + value + "))";
+    }
+  }
+  if (dst && dst->isPointer() && dst->pointerBase && dst->pointerBase->isVoid() &&
+      src && (src->isFunction() || src->isClosure()) && src->isFunctionPointer) {
+    return "reinterpret_cast<void*>(" + value + ")";
+  }
   if (expr->inferredType && expr->inferredType->isPointer() &&
       expr->inferredType->pointerBase &&
       expr->inferredType->pointerBase->isVoid() && expr->expr &&
@@ -1435,9 +1590,12 @@ std::string CppCodeGen::expression(ExprPtr expr) {
     return wrapCall(out.str(), temporaries);
   }
   if (auto value = std::dynamic_pointer_cast<AssignExprAST>(expr)) {
-    if (auto index = std::dynamic_pointer_cast<IndexExprAST>(value->target);
-        index && index->target && index->target->inferredType &&
-        index->target->inferredType->isHashMap()) {
+    auto index = std::dynamic_pointer_cast<IndexExprAST>(value->target);
+    TypePtr indexTargetType =
+        index && index->target && index->target->inferredType
+            ? index->target->inferredType->underlyingType()
+            : nullptr;
+    if (indexTargetType && indexTargetType->isHashMap()) {
       if (value->op == "=") {
         return "glang::map_set(" + expression(index->target) + ", " +
                expression(index->index) + ", " + expression(value->value) +
@@ -1485,28 +1643,28 @@ std::string CppCodeGen::expression(ExprPtr expr) {
   }
   if (auto value = std::dynamic_pointer_cast<MemberAccessExprAST>(expr)) {
     TypePtr objectType = value->object ? value->object->inferredType : nullptr;
-    if (value->memberName == "length" && objectType &&
-        m_listTypes.count(objectType->name)) {
+    TypePtr effObjectType = objectType ? objectType->underlyingType() : nullptr;
+    if (value->memberName == "length" && effObjectType &&
+        m_listTypes.count(effObjectType->name)) {
       return expression(value->object) + ".size()";
     }
-    if (value->memberName == "length" && objectType &&
-        (objectType->isArray() || objectType->isSlice())) {
-      TypePtr resolvedType = objectType->underlyingType();
-      if (resolvedType && resolvedType->isArray()) {
-        return std::to_string(resolvedType->arraySize);
+    if (value->memberName == "length" && effObjectType &&
+        (effObjectType->isArray() || effObjectType->isSlice())) {
+      if (effObjectType->isArray()) {
+        return std::to_string(effObjectType->arraySize);
       }
       return expression(value->object) + ".size()";
     }
 
-    if (objectType->isTuple()) {
+    if (effObjectType && effObjectType->isTuple()) {
         int index = std::stoul(value->memberName);
         return "std::get<" + std::to_string(index) + ">(" + expression(value->object) + ")";
     }
     const bool pointer =
-        (objectType && objectType->isPointer()) ||
-        (objectType && m_coreTypes.count(objectType->name) &&
-         !m_listTypes.count(objectType->name) &&
-         !m_lazyTypes.count(objectType->name));
+        (effObjectType && effObjectType->isPointer()) ||
+        (effObjectType && m_coreTypes.count(effObjectType->name) &&
+         !m_listTypes.count(effObjectType->name) &&
+         !m_lazyTypes.count(effObjectType->name));
     return expression(value->object) + (pointer ? "->" : ".") +
            identifier(value->memberName);
   }
@@ -1518,6 +1676,13 @@ std::string CppCodeGen::expression(ExprPtr expr) {
     if (targetType && targetType->isHashMap()) {
       return "glang::map_get(" + expression(value->target) + ", " +
              expression(value->index) + ")";
+    }
+    if (targetType && targetType->isTuple()) {
+      if (auto numLit =
+              std::dynamic_pointer_cast<IntegerLiteralExprAST>(value->index)) {
+        return "std::get<" + numLit->value + ">(" + expression(value->target) +
+               ")";
+      }
     }
     if (targetType && targetType->name == "List" &&
         targetType->isStruct() && targetType->typeArgs.size() == 1 &&
@@ -1782,12 +1947,23 @@ std::string CppCodeGen::expression(ExprPtr expr) {
   }
   if (auto value = std::dynamic_pointer_cast<CastExprAST>(expr)) return cast(value);
   if (auto value = std::dynamic_pointer_cast<ArrayLiteralExprAST>(expr)) {
-    std::ostringstream out;
-    const bool isSlice =
-        value->inferredType && value->inferredType->isSlice();
+    TypePtr effArrType =
+        value->inferredType ? value->inferredType->underlyingType() : nullptr;
+    const bool isSlice = effArrType && effArrType->isSlice();
     if (isSlice) {
-      out << "std::vector<" << type(value->inferredType->elementType) << ">";
+      const std::string elemCpp = type(effArrType->elementType);
+      if (value->elements.empty()) {
+        return "glang::make_slice<" + elemCpp + ">()";
+      }
+      std::ostringstream out;
+      out << "glang::make_slice<" << elemCpp << ">({";
+      for (size_t i = 0; i < value->elements.size(); ++i) {
+        if (i) out << ", ";
+        out << expression(value->elements[i]);
+      }
+      return out.str() + "})";
     }
+    std::ostringstream out;
     out << "{";
     for (size_t i = 0; i < value->elements.size(); ++i) {
       if (i) out << ", ";
@@ -1816,21 +1992,33 @@ std::string CppCodeGen::expression(ExprPtr expr) {
   if (auto value = std::dynamic_pointer_cast<ClosureExprAST>(expr)) {
     const bool prevMain = m_inMainFunction;
     TypeASTPtr previousReturnType = m_currentReturnTypeAst;
+    const bool prevSuppressYield = m_suppressYieldReturn;
     m_inMainFunction = false;
     m_currentReturnTypeAst = value->returnTypeAst;
+    TypePtr effClosure =
+        value->inferredType ? value->inferredType->underlyingType() : nullptr;
+    m_suppressYieldReturn =
+        effClosure && effClosure->returnType && effClosure->returnType->isVoid();
 
     std::string result = lambdaCapture() + "(";
-      for (size_t i = 0; i < value->params.size() ; ++i) {
+    for (size_t i = 0; i < value->params.size(); ++i) {
       if (i) result += ", ";
       ClosureParam& param = value->params[i];
-      result += declarator(param.typeAst, identifier(param.name));
+      if (param.inferType || !param.typeAst || param.typeAst->name == "auto") {
+        result += "auto " + identifier(param.name);
+      } else {
+        result += declarator(param.typeAst, identifier(param.name));
+      }
     }
     result += ")\n";
     if (auto _block = std::dynamic_pointer_cast<BlockExprAST>(value->body)) {
-        result += block(_block, 0, false);
+      result += block(_block, 0, false);
+    } else if (m_suppressYieldReturn) {
+      result += "{\n" + expression(value->body) + ";\n}\n";
     } else {
-        result +=  "{\n" + expression(value->body) + "\n}\n";
+      result += "{\nreturn " + expression(value->body) + ";\n}\n";
     }
+    m_suppressYieldReturn = prevSuppressYield;
     m_currentReturnTypeAst = previousReturnType;
     m_inMainFunction = prevMain;
     return result;
@@ -1841,8 +2029,10 @@ std::string CppCodeGen::expression(ExprPtr expr) {
   return "";
 }
 
-std::string CppCodeGen::generate(const std::vector<ASTNodePtr>& nodes,
-                                const std::vector<StmtPtr>& topStatements) {
+std::string CppCodeGen::generate(
+    const std::vector<ASTNodePtr>& nodes,
+    const std::vector<StmtPtr>& topStatements,
+    const std::vector<UsedAttributeInfo>& usedAttributes) {
     m_errors.clear();
     m_nextDeferId = 0;
     m_nextArrayId = 0;
@@ -1883,6 +2073,18 @@ std::string CppCodeGen::generate(const std::vector<ASTNodePtr>& nodes,
         << "template<class T> void list_push(std::vector<T>* list, T value) { list->push_back(std::move(value)); }\n"
         << "template<class T> int list_length(const std::vector<T>* list) { return static_cast<int>(list->size()); }\n"
         << "template<class T> std::span<T> slice_from_ptr(T* data, int count) { return std::span<T>(data, count > 0 ? static_cast<std::size_t>(count) : 0); }\n"
+        << "template<class T> inline std::span<T> make_slice(std::initializer_list<T> init = {}) {\n"
+        << "  if (init.size() == 0) return std::span<T>();\n"
+        << "  T* buf = new T[init.size()];\n"
+        << "  std::copy(init.begin(), init.end(), buf);\n"
+        << "  return std::span<T>(buf, init.size());\n"
+        << "}\n"
+        << "inline std::span<bool> make_slice(std::initializer_list<bool> init = {}) {\n"
+        << "  if (init.size() == 0) return std::span<bool>();\n"
+        << "  bool* buf = new bool[init.size()];\n"
+        << "  std::copy(init.begin(), init.end(), buf);\n"
+        << "  return std::span<bool>(buf, init.size());\n"
+        << "}\n"
         << "template <class Destination, class Source>\n"
         << "void array_copy(Destination& destination, const Source& source) {\n"
         << "  using Element = std::remove_reference_t<decltype(*std::begin(destination))>;\n"
@@ -1940,15 +2142,17 @@ std::string CppCodeGen::generate(const std::vector<ASTNodePtr>& nodes,
         << "  if (left == right) return true;\n"
         << "  return left && right && std::strcmp(left, right) == 0;\n"
         << "}\n"
+        << "template<class T> std::size_t deep_hash(const T& value);\n"
         << "template<class T, std::size_t N> std::size_t deep_hash(const T (&value)[N]);\n"
         << "template<class T, class A> std::size_t deep_hash(const std::vector<T, A>& value);\n"
-        << "template<class T, std::size_t E> std::size_t deep_hash(std::span<T, E> value);\n"
+        << "template<class T, std::size_t E> std::size_t deep_hash(const std::span<T, E>& value);\n"
         << "template<class... T> std::size_t deep_hash(const std::tuple<T...>& value);\n"
         << "template<class K, class V, class H, class E, class A> std::size_t deep_hash(const std::unordered_map<K, V, H, E, A>& value);\n"
         << "template<class R, class... Args> std::size_t deep_hash(const std::function<R(Args...)>& value);\n"
+        << "template<class T> bool deep_equal(const T& left, const T& right);\n"
         << "template<class T, std::size_t N> bool deep_equal(const T (&left)[N], const T (&right)[N]);\n"
         << "template<class T, class A> bool deep_equal(const std::vector<T, A>& left, const std::vector<T, A>& right);\n"
-        << "template<class T, std::size_t E1, std::size_t E2> bool deep_equal(std::span<T, E1> left, std::span<T, E2> right);\n"
+        << "template<class T, std::size_t E> bool deep_equal(const std::span<T, E>& left, const std::span<T, E>& right);\n"
         << "template<class... T> bool deep_equal(const std::tuple<T...>& left, const std::tuple<T...>& right);\n"
         << "template<class K, class V, class H, class E, class A> bool deep_equal(const std::unordered_map<K, V, H, E, A>& left, const std::unordered_map<K, V, H, E, A>& right);\n"
         << "template<class R, class... Args> bool deep_equal(const std::function<R(Args...)>& left, const std::function<R(Args...)>& right);\n"
@@ -1976,7 +2180,7 @@ std::string CppCodeGen::generate(const std::vector<ASTNodePtr>& nodes,
         << "  hash_combine(seed, value.size());\n"
         << "  return seed;\n"
         << "}\n"
-        << "template<class T, std::size_t E> std::size_t deep_hash(std::span<T, E> value) {\n"
+        << "template<class T, std::size_t E> std::size_t deep_hash(const std::span<T, E>& value) {\n"
         << "  std::size_t seed = 0;\n"
         << "  for (const auto& element : value) hash_combine(seed, deep_hash(element));\n"
         << "  hash_combine(seed, value.size());\n"
@@ -1999,14 +2203,6 @@ std::string CppCodeGen::generate(const std::vector<ASTNodePtr>& nodes,
         << "  hash_combine(seed, entries);\n"
         << "  return seed;\n"
         << "}\n"
-        << "template<class K, class V, class H, class E, class A> bool deep_equal(const std::unordered_map<K, V, H, E, A>& left, const std::unordered_map<K, V, H, E, A>& right) {\n"
-        << "  if (left.size() != right.size()) return false;\n"
-        << "  for (const auto& [key, value] : left) {\n"
-        << "    auto found = right.find(key);\n"
-        << "    if (found == right.end() || !deep_equal(value, found->second)) return false;\n"
-        << "  }\n"
-        << "  return true;\n"
-        << "}\n"
         << "template<class T> bool deep_equal(const T& left, const T& right) {\n"
         << "  if constexpr (is_c_string_v<T>) {\n"
         << "    return c_string_equal(left, right);\n"
@@ -2015,6 +2211,14 @@ std::string CppCodeGen::generate(const std::vector<ASTNodePtr>& nodes,
         << "  } else {\n"
         << "    static_assert(dependent_false<T>, \"Glang hashmap key type needs equality comparison\");\n"
         << "  }\n"
+        << "}\n"
+        << "template<class K, class V, class H, class E, class A> bool deep_equal(const std::unordered_map<K, V, H, E, A>& left, const std::unordered_map<K, V, H, E, A>& right) {\n"
+        << "  if (left.size() != right.size()) return false;\n"
+        << "  for (const auto& [key, value] : left) {\n"
+        << "    auto found = right.find(key);\n"
+        << "    if (found == right.end() || !deep_equal(value, found->second)) return false;\n"
+        << "  }\n"
+        << "  return true;\n"
         << "}\n"
         << "template<class T, std::size_t N> bool deep_equal(const T (&left)[N], const T (&right)[N]) {\n"
         << "  for (std::size_t i = 0; i < N; ++i) if (!deep_equal(left[i], right[i])) return false;\n"
@@ -2025,7 +2229,7 @@ std::string CppCodeGen::generate(const std::vector<ASTNodePtr>& nodes,
         << "  for (std::size_t i = 0; i < left.size(); ++i) if (!deep_equal(left[i], right[i])) return false;\n"
         << "  return true;\n"
         << "}\n"
-        << "template<class T, std::size_t E1, std::size_t E2> bool deep_equal(std::span<T, E1> left, std::span<T, E2> right) {\n"
+        << "template<class T, std::size_t E> bool deep_equal(const std::span<T, E>& left, const std::span<T, E>& right) {\n"
         << "  if (left.size() != right.size()) return false;\n"
         << "  for (std::size_t i = 0; i < left.size(); ++i) if (!deep_equal(left[i], right[i])) return false;\n"
         << "  return true;\n"
@@ -2454,34 +2658,53 @@ std::string CppCodeGen::generate(const std::vector<ASTNodePtr>& nodes,
             }
         }
     }
-    std::set<std::string> forwardDeclaredStructs;
+
+    // Emit all Enum declarations first (deduplicated) since structs/unions may
+    // hold enum values without depending on any struct layout.
+    std::set<std::string> emittedEnums;
     for (const auto& node : nodes) {
-        auto decl = std::dynamic_pointer_cast<StructDeclAST>(node);
-        if (!decl || !decl->typeParams.empty() || decl->name == "std" ||
-            std::any_of(decl->attributes.begin(), decl->attributes.end(),
-                        [](const auto& attr) { return attr.name == "core"; })) {
-            continue;
-        }
-        std::string structName = identifier(cppSpecializedName(decl->name));
-        if (forwardDeclaredStructs.insert(structName).second) {
-            out << "struct " << structName << ";\n";
-        }
-    }
-    if (!forwardDeclaredStructs.empty()) out << "\n";
-    for (const auto& node : nodes) {
-        if (auto decl = std::dynamic_pointer_cast<StructDeclAST>(node)) {
-            if (decl->name != "std") {
-                out << structDeclaration(decl) << "\n";
-            }
-        } else if (auto decl = std::dynamic_pointer_cast<UnionDeclAST>(node)) {
-            out << unionDeclaration(decl) << "\n";
-        } else if (auto decl = std::dynamic_pointer_cast<EnumDeclAST>(node)) {
-            out << "enum class " << identifier(decl->name) << " { ";
+        if (auto decl = std::dynamic_pointer_cast<EnumDeclAST>(node)) {
+            std::string enumName = identifier(decl->name);
+            if (!emittedEnums.insert(enumName).second) continue;
+            out << "enum class " << enumName << " { ";
             for (size_t i = 0; i < decl->enumerators.size(); ++i) {
                 if (i) out << ", ";
                 out << identifier(decl->enumerators[i]);
             }
             out << " };\n\n";
+        }
+    }
+
+    struct AggregateNode {
+        bool isStruct{true};
+        std::shared_ptr<StructDeclAST> structDecl;
+        std::shared_ptr<UnionDeclAST> unionDecl;
+        std::string cppName;
+        std::string rawName;
+        Location loc;
+    };
+    std::vector<AggregateNode> aggregates;
+    std::unordered_map<std::string, size_t> aggIndexByName;
+
+    for (const auto& node : nodes) {
+        if (auto decl = std::dynamic_pointer_cast<StructDeclAST>(node)) {
+            if (!decl->typeParams.empty() || decl->name == "std" ||
+                std::any_of(decl->attributes.begin(), decl->attributes.end(),
+                            [](const auto& attr) { return attr.name == "core"; })) {
+                continue;
+            }
+            std::string cppName = identifier(cppSpecializedName(decl->name));
+            if (aggIndexByName.count(cppName)) continue;
+            aggIndexByName[cppName] = aggregates.size();
+            aggregates.push_back(
+                {true, decl, nullptr, cppName, decl->name, decl->loc});
+        } else if (auto decl = std::dynamic_pointer_cast<UnionDeclAST>(node)) {
+            if (!decl->typeParams.empty()) continue;
+            std::string cppName = identifier(cppSpecializedName(decl->name));
+            if (aggIndexByName.count(cppName)) continue;
+            aggIndexByName[cppName] = aggregates.size();
+            aggregates.push_back(
+                {false, nullptr, decl, cppName, decl->name, decl->loc});
         } else if (auto decl = std::dynamic_pointer_cast<FunctionDeclAST>(node)) {
             functions.push_back(decl);
             m_functionNames[decl->name].emplace_back(
@@ -2492,6 +2715,130 @@ std::string CppCodeGen::generate(const std::vector<ASTNodePtr>& nodes,
             globalVariables.push_back(variable);
         }
     }
+
+    for (const auto& agg : aggregates) {
+        out << (agg.isStruct ? "struct " : "union ") << agg.cppName << ";\n";
+    }
+    if (!aggregates.empty()) out << "\n";
+
+    std::function<void(TypeASTPtr, std::set<size_t>&)> collectValueDeps =
+        [&](TypeASTPtr ast, std::set<size_t>& deps) {
+            if (!ast) return;
+            if (ast->isPointer || ast->isSlice || ast->isRuntimeSizedArray ||
+                ast->isFunctionPointer || ast->isFunctionType) {
+                return;
+            }
+            if (ast->isArray) {
+                collectValueDeps(ast->elementType, deps);
+                return;
+            }
+            if (ast->isTuple) {
+                for (const auto& elem : ast->tupleElementTypes) {
+                    collectValueDeps(elem, deps);
+                }
+                return;
+            }
+            if (ast->isMap) {
+                collectValueDeps(ast->keyType, deps);
+                collectValueDeps(ast->elementType, deps);
+                return;
+            }
+            const std::string& astName =
+                ast->resolvedName.empty() ? ast->name : ast->resolvedName;
+            if (m_coreTypes.count(astName)) {
+                if ((m_listTypes.count(astName) || m_lazyTypes.count(astName)) &&
+                    ast->templateArgs.size() == 1) {
+                    collectValueDeps(ast->templateArgs[0], deps);
+                }
+                return;
+            }
+            std::string depCppName = type(ast);
+            auto it = aggIndexByName.find(depCppName);
+            if (it != aggIndexByName.end()) {
+                deps.insert(it->second);
+            }
+        };
+
+    const size_t aggCount = aggregates.size();
+    std::vector<std::vector<size_t>> adj(aggCount);
+    std::vector<size_t> inDegree(aggCount, 0);
+    for (size_t i = 0; i < aggCount; ++i) {
+        std::set<size_t> deps;
+        const auto& fields = aggregates[i].isStruct
+                                 ? aggregates[i].structDecl->fields
+                                 : aggregates[i].unionDecl->fields;
+        for (const auto& field : fields) {
+            collectValueDeps(field.typeAst, deps);
+        }
+        for (size_t depIdx : deps) {
+            adj[depIdx].push_back(i);
+            inDegree[i]++;
+        }
+    }
+
+    std::priority_queue<size_t, std::vector<size_t>, std::greater<size_t>> ready;
+    for (size_t i = 0; i < aggCount; ++i) {
+        if (inDegree[i] == 0) ready.push(i);
+    }
+    std::vector<size_t> sortedAggs;
+    sortedAggs.reserve(aggCount);
+    while (!ready.empty()) {
+        size_t u = ready.top();
+        ready.pop();
+        sortedAggs.push_back(u);
+        for (size_t v : adj[u]) {
+            if (--inDegree[v] == 0) ready.push(v);
+        }
+    }
+
+    if (sortedAggs.size() < aggCount) {
+        for (size_t i = 0; i < aggCount; ++i) {
+            if (inDegree[i] == 0) continue;
+            // Check whether node `i` participates in a cycle (can reach itself
+            // through remaining un-emitted nodes).
+            std::vector<bool> visited(aggCount, false);
+            std::vector<size_t> stack = {i};
+            bool inCycle = false;
+            while (!stack.empty()) {
+                size_t cur = stack.back();
+                stack.pop_back();
+                for (size_t nxt : adj[cur]) {
+                    if (inDegree[nxt] == 0) continue;
+                    if (nxt == i) {
+                        inCycle = true;
+                        break;
+                    }
+                    if (!visited[nxt]) {
+                        visited[nxt] = true;
+                        stack.push_back(nxt);
+                    }
+                }
+                if (inCycle) break;
+            }
+            if (inCycle) {
+                m_errors.push_back(Error(
+                    aggregates[i].loc,
+                    "Cyclic value dependency involving '" +
+                        aggregates[i].rawName +
+                        "' (use a pointer or Box<T> to break the cycle)"));
+            }
+        }
+        if (m_errors.empty()) {
+            m_errors.push_back(Error(
+                aggregates[0].loc,
+                "Cyclic value dependency detected among structs/unions"));
+        }
+        return "";
+    }
+
+    for (size_t idx : sortedAggs) {
+        if (aggregates[idx].isStruct) {
+            out << structDeclaration(aggregates[idx].structDecl) << "\n";
+        } else {
+            out << unionDeclaration(aggregates[idx].unionDecl) << "\n";
+        }
+    }
+
     auto isBoxIntrinsic = [](const std::string& name) {
       static const char* suffixes[] = {"__new_box", "__new_box_with_deleter",
                                        "__box_from", "__adopt_box",
@@ -2507,7 +2854,11 @@ std::string CppCodeGen::generate(const std::vector<ASTNodePtr>& nodes,
       }
       return false;
     };
+    bool hasReflectAllAttributesDecl = false;
     for (const auto& function : functions) {
+        if (function->name == "__reflect_all_attributes") {
+            hasReflectAllAttributesDecl = true;
+        }
         if (isBoxIntrinsic(function->name)) continue;
         if (function->body && function->name != "main" &&
             !hasFunctionAttribute(*function, "extern")) {
@@ -2554,8 +2905,13 @@ std::string CppCodeGen::generate(const std::vector<ASTNodePtr>& nodes,
             }
             return;
         }
+        const std::string globalType =
+            (variable->initializer &&
+             containsUnknownType(variable->inferredType))
+                ? std::string("auto")
+                : type(variable->inferredType);
         out << (variable->isConst ? "const " : "")
-            << type(variable->inferredType) << " " << name;
+            << globalType << " " << name;
         if (variable->initializer) {
             out << " = " << expression(variable->initializer);
         } else {
@@ -2578,6 +2934,116 @@ std::string CppCodeGen::generate(const std::vector<ASTNodePtr>& nodes,
         if (function->body && !hasFunctionAttribute(*function, "extern")) {
             out << definition(function) << "\n";
         }
+    }
+    if (hasReflectAllAttributesDecl) {
+        std::function<void(std::ostringstream&, const UsedAttributeValue&)>
+            emitReflectVal = [&](std::ostringstream& buf,
+                                 const UsedAttributeValue& val) {
+                switch (val.kind) {
+                    case UsedAttributeValue::Kind::Bool:
+                        buf << "_mk_bool(" << (val.boolVal ? "true" : "false")
+                            << ")";
+                        break;
+                    case UsedAttributeValue::Kind::Int:
+                        buf << "_mk_int(" << val.intVal << "LL)";
+                        break;
+                    case UsedAttributeValue::Kind::Float:
+                        buf << "_mk_float(" << val.floatVal << ")";
+                        break;
+                    case UsedAttributeValue::Kind::String:
+                        buf << "_mk_str(" << cppLiteral(val.strVal, '"') << ")";
+                        break;
+                    case UsedAttributeValue::Kind::Object: {
+                        buf << "_mk_obj({";
+                        for (size_t i = 0; i < val.fields.size(); ++i) {
+                            if (i) buf << ", ";
+                            buf << "{" << cppLiteral(val.fields[i].first, '"')
+                                << ", ";
+                            emitReflectVal(buf, val.fields[i].second);
+                            buf << "}";
+                        }
+                        buf << "})";
+                        break;
+                    }
+                    case UsedAttributeValue::Kind::Null:
+                    default:
+                        buf << "_mk_null()";
+                        break;
+                }
+            };
+        out << "List__Reflect__AttributeInfo __reflect_all_attributes() {\n"
+            << "  auto _mk_null = []() {\n"
+            << "    Reflect__Value v{};\n"
+            << "    v.kind = Reflect__ValueKind::Null;\n"
+            << "    return v;\n"
+            << "  };\n"
+            << "  auto _mk_bool = [](bool b) {\n"
+            << "    Reflect__Value v{};\n"
+            << "    v.kind = Reflect__ValueKind::Bool;\n"
+            << "    v.bool_val = b;\n"
+            << "    return v;\n"
+            << "  };\n"
+            << "  auto _mk_int = [](long long n) {\n"
+            << "    Reflect__Value v{};\n"
+            << "    v.kind = Reflect__ValueKind::Int;\n"
+            << "    v.int_val = static_cast<long int>(n);\n"
+            << "    return v;\n"
+            << "  };\n"
+            << "  auto _mk_float = [](double d) {\n"
+            << "    Reflect__Value v{};\n"
+            << "    v.kind = Reflect__ValueKind::Float;\n"
+            << "    v.float_val = d;\n"
+            << "    return v;\n"
+            << "  };\n"
+            << "  auto _mk_str = [](const char* s) {\n"
+            << "    Reflect__Value v{};\n"
+            << "    v.kind = Reflect__ValueKind::String;\n"
+            << "    v.string_val = s;\n"
+            << "    return v;\n"
+            << "  };\n"
+            << "  auto _mk_obj = [](std::initializer_list<std::pair<const char*, Reflect__Value>> entries) {\n"
+            << "    Reflect__Value v{};\n"
+            << "    v.kind = Reflect__ValueKind::Object;\n"
+            << "    if (entries.size() > 0) {\n"
+            << "      const char** names = new const char*[entries.size()];\n"
+            << "      std::size_t idx = 0;\n"
+            << "      for (const auto& entry : entries) {\n"
+            << "        v.fields.insert_or_assign(entry.first, std::make_shared<Reflect__Value>(entry.second));\n"
+            << "        names[idx++] = entry.first;\n"
+            << "      }\n"
+            << "      v.field_names.storage = std::shared_ptr<const char*>(names, [](const char** p) { delete[] p; });\n"
+            << "      v.field_names.length = static_cast<int>(entries.size());\n"
+            << "      v.field_names.capacity = static_cast<int>(entries.size());\n"
+            << "    }\n"
+            << "    return v;\n"
+            << "  };\n"
+            << "  List__Reflect__AttributeInfo _attrs{};\n";
+        if (!usedAttributes.empty()) {
+            out << "  auto* _buf = new Reflect__AttributeInfo["
+                << usedAttributes.size() << "];\n";
+            for (size_t i = 0; i < usedAttributes.size(); ++i) {
+                const auto& ua = usedAttributes[i];
+                out << "  _buf[" << i << "].name = "
+                    << cppLiteral(ua.attributeName, '"') << ";\n"
+                    << "  _buf[" << i << "].target_name = "
+                    << cppLiteral(ua.targetName, '"') << ";\n"
+                    << "  _buf[" << i << "].is_function = "
+                    << (ua.isFunction ? "true" : "false") << ";\n"
+                    << "  _buf[" << i << "].function_ptr = "
+                    << (ua.isFunction && !ua.functionMangledName.empty()
+                            ? "reinterpret_cast<void*>(&" +
+                                  identifier(ua.functionMangledName) + ")"
+                            : "nullptr")
+                    << ";\n"
+                    << "  _buf[" << i << "].data = ";
+                emitReflectVal(out, ua.data);
+                out << ";\n";
+            }
+            out << "  _attrs.storage = std::shared_ptr<Reflect__AttributeInfo>(_buf, [](Reflect__AttributeInfo* p) { delete[] p; });\n"
+                << "  _attrs.length = " << usedAttributes.size() << ";\n"
+                << "  _attrs.capacity = " << usedAttributes.size() << ";\n";
+        }
+        out << "  return _attrs;\n}\n\n";
     }
     if (!runtimeTopStatements.empty()) {
         out << "int main() {\n";
