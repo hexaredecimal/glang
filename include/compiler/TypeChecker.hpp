@@ -14,12 +14,14 @@ namespace Glang {
 
 struct TypeCheckResult {
     std::vector<Error> errors;
+    std::vector<Error> warnings;
     std::vector<ASTNodePtr> astNodesToCodeGen;
     std::vector<std::shared_ptr<FunctionDeclAST>> instantiatedFunctions;
     std::vector<TypePtr> instantiatedTypes;
     std::vector<UsedAttributeInfo> usedAttributes;
 
     bool hasErrors() const { return !errors.empty(); }
+    bool hasWarnings() const { return !warnings.empty(); }
 };
 
 class TypeChecker {
@@ -32,11 +34,32 @@ public:
 
     const TypeCheckResult& result() const { return m_result; }
     const std::vector<Error>& errors() const { return m_result.errors; }
+    const std::vector<Error>& warnings() const { return m_result.warnings; }
     bool hasErrors() const { return !m_result.errors.empty(); }
+    bool hasWarnings() const { return !m_result.warnings.empty(); }
     const SymbolTable& symbolTable() const { return m_symbolTable; }
 
 private:
     void error(const Location& loc, const std::string& msg, const std::string& token = "");
+    void diagError(const Location& loc, const std::string& code,
+                   const std::string& msg, const std::string& help = "",
+                   const std::string& note = "", const std::string& label = "",
+                   const std::string& token = "");
+    void warning(const Location& loc, const std::string& code,
+                 const std::string& msg, const std::string& help = "",
+                 const std::string& note = "", const std::string& label = "",
+                 const std::string& token = "");
+
+    bool isExprConstLvalue(ExprPtr expr);
+    std::string describeConstOrigin(ExprPtr expr);
+    bool checkModifiableLvalue(ExprPtr expr, const Location& loc,
+                               const std::string& opDesc);
+    void checkImplicitConversion(TypePtr src, TypePtr target,
+                                 const Location& loc,
+                                 ExprPtr srcExpr = nullptr,
+                                 const std::string& context = "");
+    void checkConditionExpr(ExprPtr cond, const std::string& constructName);
+    std::vector<std::string> collectVisibleValueNames() const;
 
     TypePtr resolveTypeAST(TypeASTPtr ast);
 
@@ -184,7 +207,6 @@ private:
                                   TypePtr expectedType = nullptr);
     TypePtr checkNullLiteralExpr(std::shared_ptr<NullLiteralExprAST> expr);
     bool isCoreManagedType(TypePtr type) const;
-    bool isCoreListType(TypePtr type) const;
     bool isStdListType(TypePtr type) const;
     bool isCoreLazyType(TypePtr type) const;
     std::string qualifyImportedFunctionName(const FunctionDeclAST& function,

@@ -594,6 +594,11 @@ std::shared_ptr<const DocumentState> DocumentStore::buildDocumentState(
                 state->diagnostics.push_back(e);
             }
         }
+        for (const auto& w : tcRes.warnings) {
+            if (errorBelongsToDocument(w, *state)) {
+                state->diagnostics.push_back(w);
+            }
+        }
     } catch (const std::exception& e) {
         CompilerError err;
         err.filename = lexFilename;
@@ -1098,9 +1103,13 @@ public:
             diag.range.start.character = startC;
             diag.range.end.line = line0;
             diag.range.end.character = endC;
-            diag.severity = lsp::DiagnosticSeverity::Error;
+            diag.severity = d.isWarning() ? lsp::DiagnosticSeverity::Warning
+                                          : lsp::DiagnosticSeverity::Error;
             diag.source = "glang-lsp";
-            diag.message = d.message;
+            std::string message = d.message;
+            if (!d.note.empty()) message += "\nnote: " + d.note;
+            if (!d.help.empty()) message += "\nhelp: " + d.help;
+            diag.message = std::move(message);
             params.diagnostics.push_back(std::move(diag));
         }
 

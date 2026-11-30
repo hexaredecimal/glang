@@ -59,7 +59,6 @@ class CppCodeGen {
   bool m_suppressYieldReturn{false};
   TypeASTPtr m_currentReturnTypeAst{nullptr};
   std::set<std::string> m_coreTypes;
-  std::set<std::string> m_listTypes;
   std::set<std::string> m_lazyTypes;
   std::map<std::string, std::vector<std::pair<std::string, TypePtr>>>
       m_functionNames;

@@ -215,17 +215,25 @@ static std::string cppSpecializedName(const std::string& name) {  size_t open = 
 
 static std::string typeASTSpelling(TypeASTPtr ast) {
   if (!ast) return "void";
-  if (ast->isPointer) return typeASTSpelling(ast->pointerBase) + "*";
+  if (ast->isPointer) {
+    std::string res = typeASTSpelling(ast->pointerBase) + "*";
+    if (ast->isConst) res += " const";
+    return res;
+  }
   if (ast->isArray) {
     return typeASTSpelling(ast->elementType) + "[" +
            std::to_string(ast->arraySize) + "]";
   }
   if (ast->isSlice || ast->isRuntimeSizedArray) {
-    return typeASTSpelling(ast->elementType) + "[]";
+    std::string res = typeASTSpelling(ast->elementType) + "[]";
+    if (ast->isConst) res = "const " + res;
+    return res;
   }
   if (ast->isMap) {
-    return typeASTSpelling(ast->elementType) + "[" +
-           typeASTSpelling(ast->keyType) + "]";
+    std::string res = typeASTSpelling(ast->elementType) + "[" +
+                      typeASTSpelling(ast->keyType) + "]";
+    if (ast->isConst) res = "const " + res;
+    return res;
   }
   if (ast->isTuple) {
     std::string result = "(";
@@ -233,7 +241,9 @@ static std::string typeASTSpelling(TypeASTPtr ast) {
       if (i) result += ", ";
       result += typeASTSpelling(ast->tupleElementTypes[i]);
     }
-    return result + ")";
+    result += ")";
+    if (ast->isConst) result = "const " + result;
+    return result;
   }
 
   std::string result =
@@ -250,38 +260,40 @@ static std::string typeASTSpelling(TypeASTPtr ast) {
   return result;
 }
 
-static std::string mangleTypeAST(TypeASTPtr ast) {
+static std::string mangleTypeAST(TypeASTPtr ast, bool includeConst = false) {
   if (!ast) return "v";
-  if (ast->isPointer) return "P" + mangleTypeAST(ast->pointerBase);
+  std::string prefix = (includeConst && ast->isConst) ? "K" : "";
+  if (ast->isPointer) return prefix + "P" + mangleTypeAST(ast->pointerBase, true);
   if (ast->isArray) {
-    return "A" + std::to_string(ast->arraySize) + "_" +
-           mangleTypeAST(ast->elementType);
+    return prefix + "A" + std::to_string(ast->arraySize) + "_" +
+           mangleTypeAST(ast->elementType, true);
   }
   if (ast->isSlice || ast->isRuntimeSizedArray) {
-    return "Sl_" + mangleTypeAST(ast->elementType);
+    return prefix + "Sl_" + mangleTypeAST(ast->elementType, true);
   }
   if (ast->isMap) {
-    return "Map_" + mangleTypeAST(ast->keyType) + "_" +
-           mangleTypeAST(ast->elementType);
+    return prefix + "Map_" + mangleTypeAST(ast->keyType, true) + "_" +
+           mangleTypeAST(ast->elementType, true);
   }
   if (ast->isTuple) {
-    std::string res = "Tup_";
+    std::string res = prefix + "Tup_";
     for (const auto& t : ast->tupleElementTypes) {
-      res += mangleTypeAST(t) + "_";
+      res += mangleTypeAST(t, false) + "_";
     }
     return res;
   }
   if (ast->isFunctionType) {
-    std::string res = "Fn_";
+    std::string res = prefix + "Fn_";
     for (const auto& p : ast->paramTypes) {
-      res += mangleTypeAST(p) + "_";
+      res += mangleTypeAST(p, false) + "_";
     }
-    res += mangleTypeAST(ast->returnType);
+    res += mangleTypeAST(ast->returnType, false);
     return res;
   }
 
   const std::string name =
       ast->resolvedName.empty() ? ast->name : ast->resolvedName;
+  if (name == "nullptr_t") return prefix + "Dn";
   static const std::map<std::string, std::string> primitives = {
       {"int", "i"},       {"uint", "u"},   {"bool", "b"},
       {"char", "c"},      {"uchar", "uc"}, {"short", "s"},
@@ -289,7 +301,7 @@ static std::string mangleTypeAST(TypeASTPtr ast) {
       {"float", "f"},     {"double", "d"}, {"string", "str"},
       {"void", "v"}};
   auto primitive = primitives.find(name);
-  if (primitive != primitives.end()) return primitive->second;
+  if (primitive != primitives.end()) return prefix + primitive->second;
 
   auto encodeName = [](const std::string& value) {
     std::string encoded;
@@ -302,11 +314,11 @@ static std::string mangleTypeAST(TypeASTPtr ast) {
     }
     return encoded;
   };
-  std::string result = "S_" + encodeName(name);
+  std::string result = prefix + "S_" + encodeName(name);
   if (!ast->templateArgs.empty()) {
     result += "_G" + std::to_string(ast->templateArgs.size());
     for (const auto& arg : ast->templateArgs) {
-      result += "_" + mangleTypeAST(arg);
+      result += "_" + mangleTypeAST(arg, true);
     }
   }
   return result;
@@ -344,35 +356,43 @@ std::string CppCodeGen::type(TypePtr value) const {
   if (!value) return "void";
   TypePtr t = value->underlyingType();
   if (!t) return "void";
+  if (t->isNull()) {
+    return t->isConst ? "const std::nullptr_t" : "std::nullptr_t";
+  }
   if (t->isPrimitive()) {
     std::string primitive = cppPrimitive(t->name);
     if (!primitive.empty()) return t->isConst ? "const " + primitive
                                                : primitive;
-    if (t->name == "auto") return "auto";
-    return t->name;
+    if (t->name == "auto") return t->isConst ? "const auto" : "auto";
+    return t->isConst ? "const " + t->name : t->name;
   }
-  if (t->isGenericParam()) return identifier(t->name);
-  if (m_listTypes.count(t->name) && t->typeArgs.size() == 1) {
-    return "std::vector<" + type(t->typeArgs[0]) + ">";
+  if (t->isGenericParam()) {
+    std::string id = identifier(t->name);
+    return t->isConst ? "const " + id : id;
   }
   if (m_lazyTypes.count(t->name) && t->typeArgs.size() == 1) {
-    return "glang::Lazy<" + type(t->typeArgs[0]) + ">";
+    std::string res = "glang::Lazy<" + type(t->typeArgs[0]) + ">";
+    return t->isConst ? "const " + res : res;
   }
   if (m_coreTypes.count(t->name) && t->typeArgs.size() == 1) {
-    return "std::shared_ptr<" + type(t->typeArgs[0]) + ">";
+    std::string res = "std::shared_ptr<" + type(t->typeArgs[0]) + ">";
+    return t->isConst ? "const " + res : res;
   }
   if (t->isPointer()) {
-    if (t->pointerBase->isArray() || t->pointerBase->isHashMap())
+    if (t->pointerBase && (t->pointerBase->isArray() || t->pointerBase->isHashMap()))
        return type(t->pointerBase) + "&";
     std::string base = type(t->pointerBase);
-    if (t->isConst && base.rfind("const ", 0) != 0) base = "const " + base;
-    return base + "*";
+    return base + (t->isConst ? "* const" : "*");
   }
   if (t->isArray()) return type(t->elementType);
-  if (t->isSlice()) return "std::span<" + type(t->elementType) + ">";
+  if (t->isSlice()) {
+    std::string res = "std::span<" + type(t->elementType) + ">";
+    return t->isConst ? "const " + res : res;
+  }
   if (t->isHashMap()) {
-    return "std::unordered_map<" + type(t->keyType) + ", " +
-           type(t->elementType) + ", glang::DeepHash, glang::DeepEqual>";
+    std::string res = "std::unordered_map<" + type(t->keyType) + ", " +
+                      type(t->elementType) + ", glang::DeepHash, glang::DeepEqual>";
+    return t->isConst ? "const " + res : res;
   }
   if (t->isTuple()) {
     std::string result = "std::tuple<";
@@ -380,7 +400,8 @@ std::string CppCodeGen::type(TypePtr value) const {
       if (i) result += ", ";
       result += type(t->tupleElementTypes[i]);
     }
-    return result + ">";
+    result += ">";
+    return t->isConst ? "const " + result : result;
   }
   if (t->isFunction() || t->isClosure()) {
     std::string result = "std::function<" +
@@ -389,30 +410,35 @@ std::string CppCodeGen::type(TypePtr value) const {
       if (i) result += ", ";
       result += type(t->paramTypes[i]);
     }
-    return result + ")>";
+    result += ")>";
+    return t->isConst ? "const " + result : result;
   }
-  return identifier(cppSpecializedName(t->toString()));
+  const bool wasConst = t->isConst;
+  t->isConst = false;
+  std::string base = identifier(cppSpecializedName(t->toString()));
+  t->isConst = wasConst;
+  return wasConst ? "const " + base : base;
 }
 
 std::string CppCodeGen::type(TypeASTPtr ast) const {
   if (!ast) return "void";
   if (ast->isPointer) {
-    if (ast->pointerBase->isArray || ast->pointerBase->isMap)
+    if (ast->pointerBase && (ast->pointerBase->isArray || ast->pointerBase->isMap))
        return type(ast->pointerBase) + "&";
     std::string base = type(ast->pointerBase);
-    if (ast->isConst && base.rfind("const ", 0) != 0) base = "const " + base;
-    return base + "*";
+    return base + (ast->isConst ? "* const" : "*");
   }
 
-  if (ast->isRuntimeSizedArray)
-    return "std::span<" + type(ast->elementType) + ">";
-  if (ast->isSlice)
-    return "std::span<" + type(ast->elementType) + ">";
+  if (ast->isRuntimeSizedArray || ast->isSlice) {
+    std::string res = "std::span<" + type(ast->elementType) + ">";
+    return ast->isConst ? "const " + res : res;
+  }
   if (ast->isArray) return type(ast->elementType);
   if (ast->isMap) {
-    return "std::unordered_map<" + type(ast->keyType) + ", " +
-           type(ast->elementType) +
-           ", glang::DeepHash, glang::DeepEqual>";
+    std::string res = "std::unordered_map<" + type(ast->keyType) + ", " +
+                      type(ast->elementType) +
+                      ", glang::DeepHash, glang::DeepEqual>";
+    return ast->isConst ? "const " + res : res;
   }
   if (ast->isTuple) {
     std::string result = "std::tuple<";
@@ -420,7 +446,8 @@ std::string CppCodeGen::type(TypeASTPtr ast) const {
       if (i) result += ", ";
       result += type(ast->tupleElementTypes[i]);
     }
-    return result + ">";
+    result += ">";
+    return ast->isConst ? "const " + result : result;
   }
   if (ast->isFunctionType) {
     std::string result = "std::function<" +
@@ -430,27 +457,36 @@ std::string CppCodeGen::type(TypeASTPtr ast) const {
       if (i) result += ", ";
       result += type(ast->paramTypes[i]);
     }
-    return result + ")>";
+    result += ")>";
+    return ast->isConst ? "const " + result : result;
   }
   const std::string& astName =
       ast->resolvedName.empty() ? ast->name : ast->resolvedName;
-  if (astName == "auto") return "auto";
+  if (astName == "auto") return ast->isConst ? "const auto" : "auto";
+  if (astName == "nullptr_t") {
+    return ast->isConst ? "const std::nullptr_t" : "std::nullptr_t";
+  }
   std::string primitive = cppPrimitive(astName);
   if (!primitive.empty())
     return ast->isConst ? "const " + primitive : primitive;
-  if (m_listTypes.count(astName) && ast->templateArgs.size() == 1) {
-    return "std::vector<" + type(ast->templateArgs[0]) + ">";
-  }
   if (m_lazyTypes.count(astName) && ast->templateArgs.size() == 1) {
-    return "glang::Lazy<" + type(ast->templateArgs[0]) + ">";
+    std::string res = "glang::Lazy<" + type(ast->templateArgs[0]) + ">";
+    return ast->isConst ? "const " + res : res;
   }
   if (m_coreTypes.count(astName) && ast->templateArgs.size() == 1) {
-    return "std::shared_ptr<" + type(ast->templateArgs[0]) + ">";
+    std::string res = "std::shared_ptr<" + type(ast->templateArgs[0]) + ">";
+    return ast->isConst ? "const " + res : res;
   }
   if (!ast->templateArgs.empty()) {
-    return identifier(cppSpecializedName(typeASTSpelling(ast)));
+    const bool wasConst = ast->isConst;
+    ast->isConst = false;
+    std::string spelling = typeASTSpelling(ast);
+    ast->isConst = wasConst;
+    std::string base = identifier(cppSpecializedName(spelling));
+    return wasConst ? "const " + base : base;
   }
-  return identifier(cppSpecializedName(astName));
+  std::string base = identifier(cppSpecializedName(astName));
+  return ast->isConst ? "const " + base : base;
 }
 
 std::string CppCodeGen::declarator(TypePtr value,
@@ -459,7 +495,8 @@ std::string CppCodeGen::declarator(TypePtr value,
   if (!t) return "void " + name;
   if ((t->isFunction() || t->isClosure()) && t->isFunctionPointer) {
     std::string result =
-        (t->returnType ? type(t->returnType) : "void") + " (*" + name + ")(";
+        (t->returnType ? type(t->returnType) : "void") +
+        (t->isConst ? " (*const " : " (*") + name + ")(";
     for (size_t i = 0; i < t->paramTypes.size(); ++i) {
       if (i) result += ", ";
       result += type(t->paramTypes[i]);
@@ -473,9 +510,9 @@ std::string CppCodeGen::declarator(TypePtr value,
   if (t->isPointer()) {
     TypePtr base = t->pointerBase ? t->pointerBase->underlyingType() : nullptr;
     if (base && base->isArray()) {
-      return declarator(base, "(*" + name + ")");
+      return declarator(base, std::string("(*") + (t->isConst ? "const " : "") + name + ")");
     }
-    return type(t->pointerBase) + "* " + name;
+    return type(t->pointerBase) + (t->isConst ? "* const " : "* ") + name;
   }
   return type(t) + " " + name;
 }
@@ -485,8 +522,8 @@ std::string CppCodeGen::declarator(TypeASTPtr ast,
   if (!ast) return "void " + name;
   if (ast->isFunctionPointer) {
     std::string result =
-        (ast->returnType ? type(ast->returnType) : "void") + " (*" + name +
-        ")(";
+        (ast->returnType ? type(ast->returnType) : "void") +
+        (ast->isConst ? " (*const " : " (*") + name + ")(";
     for (size_t i = 0; i < ast->paramTypes.size(); ++i) {
       if (i) result += ", ";
       result += type(ast->paramTypes[i]);
@@ -499,9 +536,9 @@ std::string CppCodeGen::declarator(TypeASTPtr ast,
   }
   if (ast->isPointer) {
     if (ast->pointerBase && ast->pointerBase->isArray) {
-      return declarator(ast->pointerBase, "(*" + name + ")");
+      return declarator(ast->pointerBase, std::string("(*") + (ast->isConst ? "const " : "") + name + ")");
     }
-    return type(ast->pointerBase) + "* " + name;
+    return type(ast->pointerBase) + (ast->isConst ? "* const " : "* ") + name;
   }
   return type(ast) + " " + name;
 }
@@ -608,9 +645,9 @@ std::string CppCodeGen::declaration(
                             : type(param.typeAst);
     if (param.typeAst && !param.typeAst->isPointer &&
         m_coreTypes.count(param.typeAst->name) &&
-        !m_listTypes.count(param.typeAst->name) &&
         !m_lazyTypes.count(param.typeAst->name)) {
-      ptype = "const " + ptype + "&";
+      if (ptype.rfind("const ", 0) != 0) ptype = "const " + ptype;
+      ptype += "&";
     }
     out << ptype << " " << identifier(param.name);
   }
@@ -736,7 +773,8 @@ std::string CppCodeGen::statement(StmtPtr stmt, int level) {
   if (auto variable = std::dynamic_pointer_cast<VarDeclStmtAST>(stmt)) {
     std::string t =
         (variable->initializer && containsUnknownType(variable->inferredType))
-            ? std::string("auto")
+            ? (variable->isConst ? std::string("const auto")
+                                 : std::string("auto"))
             : type(variable->inferredType);
     std::string name = identifier(variable->name);
     if (variable->typeAst && variable->typeAst->isRuntimeSizedArray &&
@@ -774,6 +812,12 @@ std::string CppCodeGen::statement(StmtPtr stmt, int level) {
         elementsOut << expression(array->elements[item]);
       }
       elementsOut << "}";
+      if (variable->inferredType->elementType &&
+          variable->inferredType->elementType->isConst) {
+        return pad + t + " " + name + " = glang::make_slice<" +
+               type(variable->inferredType->elementType) + ">(" +
+               elementsOut.str() + ");\n";
+      }
       return pad + "std::vector<" +
              type(variable->inferredType->elementType) + "> " + name +
              " = " + elementsOut.str() + ";\n";
@@ -1206,8 +1250,6 @@ std::string CppCodeGen::call(std::shared_ptr<CallExprAST> expr) {
 
   if (auto id = std::dynamic_pointer_cast<IdentifierExprAST>(expr->callee)) {
     std::string intrinsic;
-    if (id->name == "__list_push") intrinsic = "glang::list_push";
-    if (id->name == "__list_length") intrinsic = "glang::list_length";
     if (id->name == "__slice_from_ptr") intrinsic = "glang::slice_from_ptr";
     if (id->name.rfind("__lazy_", 0) == 0) {
       intrinsic = "glang::" + id->name.substr(2);
@@ -1299,7 +1341,7 @@ std::string CppCodeGen::call(std::shared_ptr<CallExprAST> expr) {
           id->name, "", expr->targetParamTypes));
       name += "_G";
       for (const auto& typeArg : expr->templateArgs) {
-        name += mangleTypeAST(typeArg);
+        name += mangleTypeAST(typeArg, true);
       }
     }
   } else {
@@ -1392,7 +1434,7 @@ std::string CppCodeGen::call(std::shared_ptr<CallExprAST> expr) {
 
 std::string CppCodeGen::cast(std::shared_ptr<CastExprAST> expr) {
   const std::string target = type(expr->inferredType);
-  const std::string value = expression(expr->expr);
+  std::string value = expression(expr->expr);
   TypePtr dst = expr->inferredType ? expr->inferredType->underlyingType()
                                    : nullptr;
   TypePtr src = expr->expr && expr->expr->inferredType
@@ -1415,24 +1457,49 @@ std::string CppCodeGen::cast(std::shared_ptr<CastExprAST> expr) {
   }
   if (dst && dst->isPointer() && dst->pointerBase && dst->pointerBase->isVoid() &&
       src && (src->isFunction() || src->isClosure()) && src->isFunctionPointer) {
-    return "reinterpret_cast<void*>(" + value + ")";
+    return "reinterpret_cast<" + target + ">(" + value + ")";
   }
   if (expr->inferredType && expr->inferredType->isPointer() &&
       expr->inferredType->pointerBase &&
       expr->inferredType->pointerBase->isVoid() && expr->expr &&
       expr->expr->inferredType &&
       m_coreTypes.count(expr->expr->inferredType->name) &&
-      !m_listTypes.count(expr->expr->inferredType->name) &&
       !m_lazyTypes.count(expr->expr->inferredType->name)) {
-    return "static_cast<void*>(" + value + ".get())";
+    return "static_cast<" + target + ">(" + value + ".get())";
   }
   if (expr->inferredType && m_coreTypes.count(expr->inferredType->name) &&
-      !m_listTypes.count(expr->inferredType->name) &&
       !m_lazyTypes.count(expr->inferredType->name) &&
       expr->inferredType->typeArgs.size() == 1) {
     return "std::shared_ptr<" + type(expr->inferredType->typeArgs[0]) +
            ">(static_cast<" + type(expr->inferredType->typeArgs[0]) + "*>(" +
            value + "), [](auto*) {})";
+  }
+  if (src && src->isSlice() && dst && dst->isPointer()) {
+    std::string rawPtr = value + ".data()";
+    if (src->elementType && dst->pointerBase &&
+        !src->elementType->equals(dst->pointerBase, false) &&
+        !dst->pointerBase->isVoid()) {
+      return "reinterpret_cast<" + target + ">(" + rawPtr + ")";
+    }
+    return "static_cast<" + target + ">(" + rawPtr + ")";
+  }
+  auto isIntKind = [](TypePtr t) {
+    if (!t || !t->isPrimitive()) return false;
+    return t->name == "int" || t->name == "uint" || t->name == "short" ||
+           t->name == "ushort" || t->name == "long" || t->name == "ulong" ||
+           t->name == "size_t" || t->name == "char" || t->name == "uchar";
+  };
+  if (dst && dst->isPointer() && src && src->isPointer()) {
+    bool srcVoid = src->pointerBase && src->pointerBase->isVoid();
+    bool dstVoid = dst->pointerBase && dst->pointerBase->isVoid();
+    if (!srcVoid && !dstVoid) {
+      return "reinterpret_cast<" + target + ">(" + value + ")";
+    }
+    return "static_cast<" + target + ">(" + value + ")";
+  }
+  if ((dst && dst->isPointer() && src && isIntKind(src)) ||
+      (src && src->isPointer() && dst && isIntKind(dst))) {
+    return "reinterpret_cast<" + target + ">(" + value + ")";
   }
   return "static_cast<" + target + ">(" + value + ")";
 }
@@ -1645,10 +1712,6 @@ std::string CppCodeGen::expression(ExprPtr expr) {
     TypePtr objectType = value->object ? value->object->inferredType : nullptr;
     TypePtr effObjectType = objectType ? objectType->underlyingType() : nullptr;
     if (value->memberName == "length" && effObjectType &&
-        m_listTypes.count(effObjectType->name)) {
-      return expression(value->object) + ".size()";
-    }
-    if (value->memberName == "length" && effObjectType &&
         (effObjectType->isArray() || effObjectType->isSlice())) {
       if (effObjectType->isArray()) {
         return std::to_string(effObjectType->arraySize);
@@ -1663,7 +1726,6 @@ std::string CppCodeGen::expression(ExprPtr expr) {
     const bool pointer =
         (effObjectType && effObjectType->isPointer()) ||
         (effObjectType && m_coreTypes.count(effObjectType->name) &&
-         !m_listTypes.count(effObjectType->name) &&
          !m_lazyTypes.count(effObjectType->name));
     return expression(value->object) + (pointer ? "->" : ".") +
            identifier(value->memberName);
@@ -1685,8 +1747,7 @@ std::string CppCodeGen::expression(ExprPtr expr) {
       }
     }
     if (targetType && targetType->name == "List" &&
-        targetType->isStruct() && targetType->typeArgs.size() == 1 &&
-        !m_listTypes.count(targetType->name)) {
+        targetType->isStruct() && targetType->typeArgs.size() == 1) {
       return "(&(*" + expression(value->target) + ".storage))[" +
              expression(value->index) + "]";
     }
@@ -2037,7 +2098,6 @@ std::string CppCodeGen::generate(
     m_nextDeferId = 0;
     m_nextArrayId = 0;
     m_coreTypes.clear();
-    m_listTypes.clear();
     m_lazyTypes.clear();
     m_functionNames.clear();
     std::ostringstream out;
@@ -2070,12 +2130,11 @@ std::string CppCodeGen::generate(
     if (!cppIncludes.empty()) out << "\n";
 
     out << "namespace glang {\n"
-        << "template<class T> void list_push(std::vector<T>* list, T value) { list->push_back(std::move(value)); }\n"
-        << "template<class T> int list_length(const std::vector<T>* list) { return static_cast<int>(list->size()); }\n"
         << "template<class T> std::span<T> slice_from_ptr(T* data, int count) { return std::span<T>(data, count > 0 ? static_cast<std::size_t>(count) : 0); }\n"
-        << "template<class T> inline std::span<T> make_slice(std::initializer_list<T> init = {}) {\n"
+        << "template<class T> inline std::span<T> make_slice(std::initializer_list<std::remove_const_t<T>> init = {}) {\n"
         << "  if (init.size() == 0) return std::span<T>();\n"
-        << "  T* buf = new T[init.size()];\n"
+        << "  using Elem = std::remove_const_t<T>;\n"
+        << "  Elem* buf = new Elem[init.size()];\n"
         << "  std::copy(init.begin(), init.end(), buf);\n"
         << "  return std::span<T>(buf, init.size());\n"
         << "}\n"
@@ -2652,7 +2711,6 @@ std::string CppCodeGen::generate(
             for (const auto& attr : decl->attributes) {
                 if (attr.name == "core") {
                   m_coreTypes.insert(decl->name);
-                  if (decl->name == "List") m_listTypes.insert(decl->name);
                   if (decl->name == "Lazy") m_lazyTypes.insert(decl->name);
                 }
             }
@@ -2746,7 +2804,7 @@ std::string CppCodeGen::generate(
             const std::string& astName =
                 ast->resolvedName.empty() ? ast->name : ast->resolvedName;
             if (m_coreTypes.count(astName)) {
-                if ((m_listTypes.count(astName) || m_lazyTypes.count(astName)) &&
+                if (m_lazyTypes.count(astName) &&
                     ast->templateArgs.size() == 1) {
                     collectValueDeps(ast->templateArgs[0], deps);
                 }
@@ -2886,8 +2944,11 @@ std::string CppCodeGen::generate(
                                      ? identifier(variable->name)
                                      : scopedVariableIdentifier(variable->name);
         if (variable->inferredType && variable->inferredType->isArray()) {
-            out << (variable->isConst ? "const " : "")
-                << declarator(variable->inferredType, name);
+            std::string arrDecl = declarator(variable->inferredType, name);
+            if (variable->isConst && arrDecl.rfind("const ", 0) != 0) {
+                out << "const ";
+            }
+            out << arrDecl;
             if (std::dynamic_pointer_cast<ArrayLiteralExprAST>(
                     variable->initializer)) {
                 out << " = " << expression(variable->initializer) << ";\n";
@@ -2910,8 +2971,12 @@ std::string CppCodeGen::generate(
              containsUnknownType(variable->inferredType))
                 ? std::string("auto")
                 : type(variable->inferredType);
-        out << (variable->isConst ? "const " : "")
-            << globalType << " " << name;
+        const bool isPtr =
+            variable->inferredType && variable->inferredType->isPointer();
+        if (variable->isConst && !isPtr && globalType.rfind("const ", 0) != 0) {
+            out << "const ";
+        }
+        out << globalType << " " << name;
         if (variable->initializer) {
             out << " = " << expression(variable->initializer);
         } else {

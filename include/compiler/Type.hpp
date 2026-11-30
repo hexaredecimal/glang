@@ -10,6 +10,7 @@ namespace Glang {
 
 enum class TypeKind {
     Primitive,
+    Null,
     Pointer,
     Array,
     Slice,
@@ -73,6 +74,7 @@ public:
     Type(TypeKind k, std::string n = "") : kind(k), name(std::move(n)) {}
 
     static TypePtr makePrimitive(std::string name);
+    static TypePtr makeNull();
     static TypePtr makePointer(TypePtr base, bool isConst = false);
     static TypePtr makeArray(TypePtr elemType, int size);
     static TypePtr makeSlice(TypePtr elemType);
@@ -88,6 +90,7 @@ public:
     static TypePtr makeUnknown();
     static TypePtr makeError();
 
+    bool isNull() const { return kind == TypeKind::Null || (kind == TypeKind::Alias && aliasTarget && aliasTarget->isNull()); }
     bool isPointer() const { return kind == TypeKind::Pointer || (kind == TypeKind::Alias && aliasTarget && aliasTarget->isPointer()); }
     bool isPrimitive() const { return kind == TypeKind::Primitive || (kind == TypeKind::Alias && aliasTarget && aliasTarget->isPrimitive()); }
     bool isVoid() const { return (kind == TypeKind::Primitive && name == "void") || (kind == TypeKind::Alias && aliasTarget && aliasTarget->isVoid()); }
@@ -105,12 +108,12 @@ public:
 
     TypePtr underlyingType() const;
     std::string toString() const;
-    bool equals(const TypePtr& other) const;
+    bool equals(const TypePtr& other, bool checkTopLevelConst = false) const;
 
     TypePtr substitute(const std::map<std::string, TypePtr>& typeBindings) const;
 };
 
-std::string mangleType(TypePtr type);
+std::string mangleType(TypePtr type, bool includeConst = false);
 std::string mangleFunctionName(const std::string& name, const std::string& ownerType, const std::vector<TypePtr>& paramTypes);
 
 }  // namespace Glang

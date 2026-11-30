@@ -373,15 +373,11 @@ This section records verified discrepancies between the compiler, standard libra
    - Any array `T[N]` or slice `T[]` assigns to any pointer `U*` without verifying element-type compatibility.
    - `bool` is treated as an integer type, and numeric types convert mutually without explicit cast errors (deferring some incompatibilities to `g++`, which runs with `-fpermissive`).
 2. **`[user_literal]` vs `[userLiteral]` Bug**: `isBuiltInAttributeName` accepts both `user_literal` and `userLiteral`, and error messages print `[userLiteral]`, yet `hasAttribute(..., "user_literal")` is the only spelling recognized during checking and overload selection.
-3. **`std.string.string` SSO Capacity / Boundary Discrepancies**:
-   - Comments in `std/string/string.g` and `tests/90_stdlib_string.g` describe an inline capacity of 255/256 bytes, while `SSO_CAPACITY` and `char[40] sso` use 40 bytes.
-   - `String::push(String*, char)` grows only when `self.length >= self.capacity` (40) and then writes `buffer[self.length] = '\0'` at index 40, creating an off-by-one write past `sso[39]`.
-   - `String::detach` copies `self.length` bytes without copying the trailing NUL terminator (`+ 1`).
-4. **`std.result` Naming Drift in Older Tests**: `std/result.g` defines `is_ok` and `is_error` (not `is_err` or `isErr`). Tests `45`, `50`, `51`, `53`, `62`, and `76` (plus older `std.fs.read_to_string` return assumptions of `Result<Owned<char>>` vs current `Result<String>`) contain stale pre-refactor calls.
-5. **Stale Import & Return Type in `std/`**:
+3. **`std.result` Naming Drift in Older Tests**: `std/result.g` defines `is_ok` and `is_error` (not `is_err` or `isErr`). Tests `45`, `50`, `51`, `53`, `62`, and `76` (plus older `std.fs.read_to_string` return assumptions of `Result<Owned<char>>` vs current `Result<String>`) contain stale pre-refactor calls.
+4. **Stale Import & Return Type in `std/`**:
    - `std/container/lazy.g` imports `std.container.sequence`, whereas the active lazy module on `master` is `std.algo.lazy.seq`.
    - `std/algo/range.g` (`to_reduced`) declares return type `List<T>` instead of `T`.
-6. **Build Script & Repository Notes (`nob.cpp`)**: `tools/test-runner.cpp` is referenced by `nob.cpp` but absent from the repository; on POSIX, `nob.cpp` constructs `HOME + "./local/include"` instead of `"/.local/include"`.
+5. **Build Script & Repository Notes (`nob.cpp`)**: `tools/test-runner.cpp` is referenced by `nob.cpp` but absent from the repository; on POSIX, `nob.cpp` constructs `HOME + "./local/include"` instead of `"/.local/include"`.
 
 ---
 

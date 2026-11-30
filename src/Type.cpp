@@ -16,6 +16,11 @@ TypePtr substituteType(
     if (type->kind == TypeKind::GenericParam) {
         auto binding = typeBindings.find(type->name);
         if (binding != typeBindings.end() && binding->second) {
+            if (type->isConst && !binding->second->isConst) {
+                auto copy = std::make_shared<Type>(*binding->second);
+                copy->isConst = true;
+                return copy;
+            }
             return binding->second;
         }
     }
@@ -60,6 +65,10 @@ TypePtr substituteType(
 TypePtr Type::makePrimitive(std::string name) {
     auto t = std::make_shared<Type>(TypeKind::Primitive, name);
     return t;
+}
+
+TypePtr Type::makeNull() {
+    return std::make_shared<Type>(TypeKind::Null, "nullptr_t");
 }
 
 TypePtr Type::makePointer(TypePtr base, bool isConst) {
@@ -146,21 +155,29 @@ TypePtr Type::makeError() {
 }
 
 TypePtr Type::underlyingType() const {
+    bool isConstAccum = this->isConst;
     const Type* current = this;
     while (current && current->kind == TypeKind::Alias && current->aliasTarget) {
         current = current->aliasTarget.get();
+        if (current && current->isConst) isConstAccum = true;
     }
     if (!current) return nullptr;
-    return std::make_shared<Type>(*current);
+    auto copy = std::make_shared<Type>(*current);
+    copy->isConst = isConstAccum;
+    return copy;
 }
 
 std::string Type::toString() const {
     if (!this) return "unknown";
-    // If alias, prefer to show alias name with underlying type for clarity
     if (kind == TypeKind::Alias && aliasTarget) {
-        std::string base = aliasTarget->toString();
         if (isConst) return std::string("const ") + name;
-        return name ;
+        return name;
+    }
+
+    if (kind == TypeKind::Pointer) {
+        std::string res = (pointerBase ? pointerBase->toString() : "void") + "*";
+        if (isConst) res += " const";
+        return res;
     }
 
     std::string res;
@@ -168,15 +185,12 @@ std::string Type::toString() const {
 
     switch (kind) {
         case TypeKind::Primitive:
+        case TypeKind::Null:
         case TypeKind::GenericParam:
         case TypeKind::Enum:
         case TypeKind::Unknown:
         case TypeKind::Error:
             res += name;
-            break;
-
-        case TypeKind::Pointer:
-            res += (pointerBase ? pointerBase->toString() : "void") + "*";
             break;
 
         case TypeKind::Array:
@@ -232,56 +246,70 @@ std::string Type::toString() const {
     return res;
 }
 
-bool Type::equals(const TypePtr& other) const {
+bool Type::equals(const TypePtr& other, bool checkTopLevelConst) const {
     if (!this && !other) return true;
     if (!this || !other) return false;
-    // Unwrap aliases for equality checks
-    if (kind == TypeKind::Alias && aliasTarget) return aliasTarget->equals(other);
-    if (other->kind == TypeKind::Alias && other->aliasTarget) return equals(other->aliasTarget);
-    if (kind != other->kind) return false;
 
-    if (kind == TypeKind::Primitive || kind == TypeKind::GenericParam || kind == TypeKind::Enum) {
-        return name == other->name;
+    bool thisConst = isConst;
+    const Type* a = this;
+    while (a->kind == TypeKind::Alias && a->aliasTarget) {
+        a = a->aliasTarget.get();
+        if (a->isConst) thisConst = true;
     }
-    if (kind == TypeKind::Pointer) {
-        return pointerBase && other->pointerBase && pointerBase->equals(other->pointerBase);
+
+    bool otherConst = other->isConst;
+    const Type* b = other.get();
+    while (b->kind == TypeKind::Alias && b->aliasTarget) {
+        b = b->aliasTarget.get();
+        if (b->isConst) otherConst = true;
     }
-    if (kind == TypeKind::Array) {
-        return arraySize == other->arraySize && elementType && other->elementType && elementType->equals(other->elementType);
+
+    if (checkTopLevelConst && thisConst != otherConst) return false;
+    if (a->kind != b->kind) return false;
+
+    if (a->kind == TypeKind::Null) return true;
+    if (a->kind == TypeKind::Primitive || a->kind == TypeKind::GenericParam || a->kind == TypeKind::Enum) {
+        return a->name == b->name;
     }
-    if (kind == TypeKind::Slice) {
-        return elementType && other->elementType && elementType->equals(other->elementType);
+    if (a->kind == TypeKind::Pointer) {
+        return a->pointerBase && b->pointerBase && a->pointerBase->equals(b->pointerBase, true);
     }
-    if (kind == TypeKind::HashMap) {
-        return keyType && other->keyType && keyType->equals(other->keyType) &&
-               elementType && other->elementType && elementType->equals(other->elementType);
+    if (a->kind == TypeKind::Array) {
+        return a->arraySize == b->arraySize && a->elementType && b->elementType && a->elementType->equals(b->elementType, true);
     }
-    if (kind == TypeKind::Struct || kind == TypeKind::Union) {
-        if (name != other->name) return false;
-        if (typeArgs.size() != other->typeArgs.size()) return false;
-        for (size_t i = 0; i < typeArgs.size(); ++i) {
-            if (!typeArgs[i] || !other->typeArgs[i]) {
-                if (typeArgs[i] != other->typeArgs[i]) return false;
-            } else if (!typeArgs[i]->equals(other->typeArgs[i])) return false;
+    if (a->kind == TypeKind::Slice) {
+        return a->elementType && b->elementType && a->elementType->equals(b->elementType, true);
+    }
+    if (a->kind == TypeKind::HashMap) {
+        return a->keyType && b->keyType && a->keyType->equals(b->keyType, true) &&
+               a->elementType && b->elementType && a->elementType->equals(b->elementType, true);
+    }
+    if (a->kind == TypeKind::Struct || a->kind == TypeKind::Union) {
+        if (a->name != b->name) return false;
+        if (a->typeArgs.size() != b->typeArgs.size()) return false;
+        for (size_t i = 0; i < a->typeArgs.size(); ++i) {
+            if (!a->typeArgs[i] || !b->typeArgs[i]) {
+                if (a->typeArgs[i] != b->typeArgs[i]) return false;
+            } else if (!a->typeArgs[i]->equals(b->typeArgs[i], true)) return false;
         }
         return true;
     }
-    if (kind == TypeKind::Function || kind == TypeKind::Closure) {
-        if (paramTypes.size() != other->paramTypes.size()) return false;
-        for (size_t i = 0; i < paramTypes.size(); ++i) {
-            if (!paramTypes[i] || !other->paramTypes[i]) {
-                if (paramTypes[i] != other->paramTypes[i]) return false;
-            } else if (!paramTypes[i]->equals(other->paramTypes[i])) return false;
+    if (a->kind == TypeKind::Function || a->kind == TypeKind::Closure) {
+        if (a->paramTypes.size() != b->paramTypes.size()) return false;
+        for (size_t i = 0; i < a->paramTypes.size(); ++i) {
+            if (!a->paramTypes[i] || !b->paramTypes[i]) {
+                if (a->paramTypes[i] != b->paramTypes[i]) return false;
+            } else if (!a->paramTypes[i]->equals(b->paramTypes[i], false)) return false;
         }
-        if (!returnType || !other->returnType) return returnType == other->returnType;
-        return returnType->equals(other->returnType);
+        if (!a->returnType || !b->returnType) return a->returnType == b->returnType;
+        return a->returnType->equals(b->returnType, false);
     }
-    if (kind == TypeKind::Tuple) {
-        if (tupleElementTypes.size() != other->tupleElementTypes.size()) return false;
-        for (size_t i = 0; i < tupleElementTypes.size(); ++i) {
-            if (!tupleElementTypes[i] || !other->tupleElementTypes[i]) {
-                if (tupleElementTypes[i] != other->tupleElementTypes[i]) return false;
-            } else if (!tupleElementTypes[i]->equals(other->tupleElementTypes[i])) return false;
+    if (a->kind == TypeKind::Tuple) {
+        if (a->tupleElementTypes.size() != b->tupleElementTypes.size()) return false;
+        for (size_t i = 0; i < a->tupleElementTypes.size(); ++i) {
+            if (!a->tupleElementTypes[i] || !b->tupleElementTypes[i]) {
+                if (a->tupleElementTypes[i] != b->tupleElementTypes[i]) return false;
+            } else if (!a->tupleElementTypes[i]->equals(b->tupleElementTypes[i], false)) return false;
         }
         return true;
     }
@@ -294,8 +322,16 @@ TypePtr Type::substitute(
   return substituteType(this, typeBindings, substitutedTypes);
 }
 
-std::string mangleType(TypePtr type) {
+std::string mangleType(TypePtr type, bool includeConst) {
     if (!type) return "v";
+    bool effConst = type->isConst;
+    const Type* cur = type.get();
+    while (cur->kind == TypeKind::Alias && cur->aliasTarget) {
+        cur = cur->aliasTarget.get();
+        if (cur->isConst) effConst = true;
+    }
+    std::string prefix = (includeConst && effConst) ? "K" : "";
+
     auto encodeName = [](const std::string& name) {
         std::string encoded;
         for (char c : name) {
@@ -311,69 +347,69 @@ std::string mangleType(TypePtr type) {
         }
         return encoded;
     };
-    switch (type->kind) {
-        case TypeKind::Alias:
-            return mangleType(type->aliasTarget);
+    switch (cur->kind) {
+        case TypeKind::Null:
+            return prefix + "Dn";
         case TypeKind::Primitive: {
-            if (type->name == "int") return "i";
-            if (type->name == "uint") return "u";
-            if (type->name == "bool") return "b";
-            if (type->name == "char") return "c";
-            if (type->name == "uchar") return "uc";
-            if (type->name == "short") return "s";
-            if (type->name == "ushort") return "us";
-            if (type->name == "long") return "l";
-            if (type->name == "ulong") return "ul";
-            if (type->name == "float") return "f";
-            if (type->name == "double") return "d";
-            if (type->name == "string") return "str";
-            if (type->name == "void") return "v";
-            return type->name;
+            if (cur->name == "int") return prefix + "i";
+            if (cur->name == "uint") return prefix + "u";
+            if (cur->name == "bool") return prefix + "b";
+            if (cur->name == "char") return prefix + "c";
+            if (cur->name == "uchar") return prefix + "uc";
+            if (cur->name == "short") return prefix + "s";
+            if (cur->name == "ushort") return prefix + "us";
+            if (cur->name == "long") return prefix + "l";
+            if (cur->name == "ulong") return prefix + "ul";
+            if (cur->name == "float") return prefix + "f";
+            if (cur->name == "double") return prefix + "d";
+            if (cur->name == "string") return prefix + "str";
+            if (cur->name == "void") return prefix + "v";
+            return prefix + cur->name;
         }
         case TypeKind::Pointer:
-            return "P" + mangleType(type->pointerBase);
+            return prefix + "P" + mangleType(cur->pointerBase, true);
         case TypeKind::Array:
-            return "A" + std::to_string(type->arraySize) + "_" + mangleType(type->elementType);
+            return prefix + "A" + std::to_string(cur->arraySize) + "_" + mangleType(cur->elementType, true);
         case TypeKind::Slice:
-            return "Sl_" + mangleType(type->elementType);
+            return prefix + "Sl_" + mangleType(cur->elementType, true);
         case TypeKind::Struct:
         case TypeKind::Union: {
-            std::string res =
-                (type->kind == TypeKind::Struct ? "S_" : "U_") +
-                encodeName(type->name);
-            if (!type->typeArgs.empty()) {
-                res += "_G" + std::to_string(type->typeArgs.size());
-                for (const auto& arg : type->typeArgs) {
-                    res += "_" + mangleType(arg);
+            std::string res = prefix +
+                (cur->kind == TypeKind::Struct ? "S_" : "U_") +
+                encodeName(cur->name);
+            if (!cur->typeArgs.empty()) {
+                res += "_G" + std::to_string(cur->typeArgs.size());
+                for (const auto& arg : cur->typeArgs) {
+                    res += "_" + mangleType(arg, true);
                 }
             }
             return res;
         }
         case TypeKind::GenericParam:
-            return "G_" + encodeName(type->name);
+            return prefix + "G_" + encodeName(cur->name);
         case TypeKind::Enum:
-            return "E_" + encodeName(type->name);
+            return prefix + "E_" + encodeName(cur->name);
         case TypeKind::HashMap:
-            return "Map_" + mangleType(type->keyType) + "_" +
-                   mangleType(type->elementType);
+            return prefix + "Map_" + mangleType(cur->keyType, true) + "_" +
+                   mangleType(cur->elementType, true);
         case TypeKind::Function:
         case TypeKind::Closure: {
-            std::string res = "Fn_";
-            for (const auto& p : type->paramTypes) {
-                res += mangleType(p) + "_";
+            std::string res = prefix + "Fn_";
+            for (const auto& p : cur->paramTypes) {
+                res += mangleType(p, false) + "_";
             }
-            res += mangleType(type->returnType);
+            res += mangleType(cur->returnType, false);
             return res;
         }
         case TypeKind::Tuple: {
-            std::string res = "Tup_";
-            for (const auto& t : type->tupleElementTypes) {
-                res += mangleType(t) + "_";
+            std::string res = prefix + "Tup_";
+            for (const auto& t : cur->tupleElementTypes) {
+                res += mangleType(t, false) + "_";
             }
             return res;
         }
         default:
-            return type->name.empty() ? "unk" : encodeName(type->name);
+            return prefix + (cur->name.empty() ? "unk" : encodeName(cur->name));
     }
 }
 

@@ -207,8 +207,10 @@ TypeASTPtr Parser::parseType() {
             peekNext().kind == TokenKind::LParen;
         if (check(TokenKind::Star) && !bareOperatorStar) {
             advance();
+            bool ptrConst = match(TokenKind::KwConst);
             auto ptrAst = std::make_shared<TypeASTNode>(loc, typeAst->name + "*");
             ptrAst->isPointer = true;
+            ptrAst->isConst = ptrConst;
             ptrAst->pointerBase = typeAst;
             typeAst = ptrAst;
         } else if (match(TokenKind::LBracket)) {
@@ -880,33 +882,16 @@ StmtPtr Parser::parseStatement() {
   }
 
   if (check(TokenKind::KwConst)) {
-    size_t savedPos = m_current;
-    size_t savedErrCount = m_errors.size();
-    TypeASTPtr qualifiedType = parseType();
-    const bool constPointeePointer =
-        qualifiedType && qualifiedType->isPointer;
-    m_current = savedPos;
-    m_errors.resize(savedErrCount);
-    if (constPointeePointer) {
-      return parseVarDeclStmt(false, false);
-    }
-
-    advance();
-    bool isStatic = false;
-    if (check(TokenKind::KwStatic)) {
+    if (peekNext().kind == TokenKind::KwStatic) {
       advance();
-      isStatic = true;
+      advance();
+      return parseVarDeclStmt(true, true);
     }
-    return parseVarDeclStmt(true, isStatic);
+    return parseVarDeclStmt(false, false);
   }
   if (check(TokenKind::KwStatic)) {
     advance();
-    bool isConst = false;
-    if (check(TokenKind::KwConst)) {
-      advance();
-      isConst = true;
-    }
-    return parseVarDeclStmt(isConst, true);
+    return parseVarDeclStmt(false, true);
   }
   if (check(TokenKind::KwType)) {
     advance();
@@ -998,8 +983,12 @@ StmtPtr Parser::parseStatement() {
         return std::make_shared<ExprStmtAST>(loc, expr);
       }
       match(TokenKind::Semicolon);
+      const bool candidateConst =
+          candidateType->isConst ||
+          (candidateType->isArray && candidateType->elementType &&
+           candidateType->elementType->isConst);
       auto vDecl = std::make_shared<VarDeclStmtAST>(loc, varName, candidateType,
-                                                    initExpr, false);
+                                                    initExpr, candidateConst);
       vDecl->doc = loc.filename.empty() ? "" : peek().leadingDoc;  // assign doc
       return vDecl;
     }
@@ -1018,6 +1007,11 @@ StmtPtr Parser::parseVarDeclStmt(bool isConst, bool isStatic) {
   std::string doc =
       (isConst || isStatic) ? previous().leadingDoc : peek().leadingDoc;
   TypeASTPtr typeAst = parseType();
+  const bool effectiveConst =
+      isConst ||
+      (typeAst && (typeAst->isConst ||
+                   (typeAst->isArray && typeAst->elementType &&
+                    typeAst->elementType->isConst)));
   std::string varName;
 
   if (check(TokenKind::LParen)) {
@@ -1035,7 +1029,7 @@ StmtPtr Parser::parseVarDeclStmt(bool isConst, bool isStatic) {
       auto initExpr = parseExpression();
       consume(TokenKind::Semicolon, "Expected ';' declaration");
       auto varDecl = std::make_shared<StructuralBindingStmtAST>(loc, variables, typeAst,
-                                                                initExpr, isConst, isStatic);
+                                                                initExpr, effectiveConst, isStatic);
       varDecl->doc = doc;
       return varDecl;
   }
@@ -1063,7 +1057,7 @@ StmtPtr Parser::parseVarDeclStmt(bool isConst, bool isStatic) {
   }
   match(TokenKind::Semicolon);
   auto varDecl = std::make_shared<VarDeclStmtAST>(loc, varName, typeAst,
-                                                  initExpr, isConst, isStatic);
+                                                  initExpr, effectiveConst, isStatic);
   varDecl->doc = doc;
   return varDecl;
 }

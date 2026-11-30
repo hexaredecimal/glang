@@ -4,6 +4,7 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "args/args.hpp"
@@ -14,7 +15,6 @@
 #include "compiler/TypeChecker.hpp"
 
 #define LOG_IMPLEMENTATION
-// #define LOG_RANG // Enables rang usage and highlights marked text instead
 #include <logloc/log.h>
 
 #define NOB_IMPLEMENTATION
@@ -27,37 +27,81 @@ using namespace Glang;
 bool write_cpp(const std::string& path, const std::string& source) {
   std::ofstream outFile(path);
   if (!outFile.is_open()) {
-    std::cerr << "Error: Failed to write to file: " << path << std::endl;
+    std::cerr << "error: failed to write to file `" << path << "`" << std::endl;
     return false;
   }
 
   outFile << source;
   if (!outFile) {
-    std::cerr << "Error: Failed while writing file: " << path << std::endl;
+    std::cerr << "error: failed while writing file `" << path << "`" << std::endl;
     return false;
   }
   return true;
 }
 
 std::vector<std::string> get_lines(const std::string& path) {
-  std::ifstream file(path);
   std::vector<std::string> lines{};
-  if (!file) {
-    int line = __builtin_LINE();
-    int col = 1;
-    logloc::Log msg;
-    msg.set_start_info(line, col);
-    msg.set_kind("[Error]");
-    msg.set_message("Failed to read file: " + path);
-    msg.report();
-    return lines;
-  }
+  if (path.empty()) return lines;
 
-  std::string line;
-  while (std::getline(file, line)) {
-    lines.push_back(line);
+  auto read_file = [&](const std::string& candidate) -> bool {
+    std::ifstream file(candidate);
+    if (!file.is_open()) return false;
+    std::string line;
+    while (std::getline(file, line)) {
+      lines.push_back(line);
+    }
+    return true;
+  };
+
+  if (read_file(path)) return lines;
+
+  // Support module-style filenames recorded during imports (e.g. "std.fs.file")
+  std::string rel = path;
+  for (char& c : rel) {
+    if (c == '.') c = '/';
+  }
+  rel += ".g";
+  const std::vector<std::string> candidates = {
+      rel, "std/" + rel, "../" + rel, "../std/" + rel,
+      "examples/" + rel, "../examples/" + rel};
+  for (const auto& candidate : candidates) {
+    if (read_file(candidate)) return lines;
   }
   return lines;
+}
+
+static const std::vector<std::string>& get_cached_lines(
+    const std::string& path,
+    std::unordered_map<std::string, std::vector<std::string>>& cache) {
+  auto it = cache.find(path);
+  if (it == cache.end()) {
+    it = cache.emplace(path, get_lines(path)).first;
+  }
+  return it->second;
+}
+
+static void report_diagnostic(
+    const Error& diag,
+    const std::string& defaultCode,
+    std::unordered_map<std::string, std::vector<std::string>>& lineCache) {
+  logloc::Log msg;
+  msg.set_filename(diag.filename);
+  msg.set_message(diag.message);
+  msg.set_severity(diag.severityString());
+  msg.set_code(diag.code.empty() ? defaultCode : diag.code);
+  if (!diag.label.empty()) msg.set_label(diag.label);
+  if (!diag.note.empty()) msg.set_note(diag.note);
+  if (!diag.help.empty()) msg.set_help(diag.help);
+  msg.set_input_lines(get_cached_lines(diag.filename, lineCache));
+  msg.set_start_info(diag.line, diag.column);
+  int endLine = diag.endLine > 0 ? diag.endLine : diag.line;
+  int endCol = diag.endColumn > 0
+                   ? diag.endColumn
+                   : diag.column + static_cast<int>(diag.token.size());
+  msg.set_end_info(endLine, endCol);
+  msg.reveal_lines_before(1);
+  msg.reveal_lines_after(1);
+  msg.report();
 }
 
 bool compile(std::string& filePath, std::string targetOutPath,
@@ -65,7 +109,7 @@ bool compile(std::string& filePath, std::string targetOutPath,
   std::string code = "";
   std::ifstream file(filePath);
   if (!file.is_open()) {
-    std::cerr << "Error: Could not open file " << filePath << std::endl;
+    std::cerr << "error: could not open file `" << filePath << "`" << std::endl;
     return false;
   }
   std::stringstream ss;
@@ -95,53 +139,54 @@ bool compile(std::string& filePath, std::string targetOutPath,
     }
   }
 
+  std::unordered_map<std::string, std::vector<std::string>> lineCache;
+  lineCache[filePath] = [&]() {
+    std::vector<std::string> lines;
+    std::istringstream iss(code);
+    std::string l;
+    while (std::getline(iss, l)) lines.push_back(l);
+    return lines;
+  }();
+
+  for (const auto& warn : checkResult.warnings) {
+    report_diagnostic(warn, "W0001", lineCache);
+  }
 
   if (hasErrors) {
-
     for (const auto& err : lexer.errors()) {
-      logloc::Log msg;
-      msg.set_filename(err.filename);
-      msg.set_message(err.message);
-      msg.set_input_lines(get_lines(err.filename));
-      msg.set_start_info(err.line, err.column); 
-      msg.set_end_info(err.line, err.column + err.token.size());
-      msg.set_kind("Lexer Error"); 
-      msg.reveal_lines_after(3);
-      msg.report();
+      report_diagnostic(err, "E0001", lineCache);
     }
     for (const auto& err : parser.errors()) {
-      logloc::Log msg;
-      msg.set_filename(err.filename);
-      msg.set_message(err.message);
-      msg.set_input_lines(get_lines(err.filename));
-      msg.set_start_info(err.line, err.column); 
-      msg.set_end_info(err.line, err.column + err.token.size());
-      msg.set_kind("Parse Error"); 
-      msg.reveal_lines_after(3);
-      msg.report();
+      report_diagnostic(err, "E0002", lineCache);
     }
     for (const auto& err : checkResult.errors) {
-      logloc::Log msg;
-      msg.set_filename(err.filename);
-      msg.set_message(err.message);
-      msg.set_input_lines(get_lines(err.filename));
-      msg.set_start_info(err.line, err.column); 
-      msg.set_end_info(err.line, err.column + err.token.size());
-      msg.set_kind("Type Error"); 
-      msg.reveal_lines_after(3);
-      msg.report();
+      report_diagnostic(err, "E0300", lineCache);
     }
     for (const auto& err : codeGen.errors()) {
-      logloc::Log msg;
-      msg.set_filename(err.filename);
-      msg.set_message(err.message);
-      msg.set_input_lines(get_lines(err.filename));
-      msg.set_start_info(err.line, err.column); 
-      msg.set_end_info(err.line, err.column + err.token.size());
-      msg.set_kind("Codegen Error"); 
-      msg.reveal_lines_after(3);
-      msg.report();
+      report_diagnostic(err, "E0900", lineCache);
     }
+  }
+
+  const size_t warningCount = checkResult.warnings.size();
+  const size_t errorCount = lexer.errors().size() + parser.errors().size() +
+                            checkResult.errors.size() +
+                            codeGen.errors().size();
+
+  if (warningCount > 0) {
+    logloc::detail::init_color_control_once();
+    std::cerr << rang::style::bold << rang::fgB::yellow << "warning"
+              << rang::style::reset << rang::style::bold << ": "
+              << warningCount << (warningCount == 1 ? " warning" : " warnings")
+              << " emitted" << rang::style::reset << '\n';
+  }
+  if (hasErrors) {
+    logloc::detail::init_color_control_once();
+    std::cerr << rang::style::bold << rang::fgB::red << "error"
+              << rang::style::reset << rang::style::bold << ": could not compile `"
+              << filePath << "` due to " << errorCount
+              << (errorCount == 1 ? " previous error" : " previous errors")
+              << rang::style::reset << '\n';
+    return false;
   }
 
   if (cppCode.empty()) {

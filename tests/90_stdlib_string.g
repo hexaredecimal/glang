@@ -27,28 +27,33 @@ void main() {
   empty.clear();
   expect(empty.is_empty() && empty.c_str()[0] == '\0', 5);
 
-  // The 255/256 boundary covers the inline-to-heap transition and always
+  // The 39/40 boundary covers the inline-to-heap transition and always
   // leaves room for the terminating NUL.
   String boundary = String::new();
-  for (int index = 0; index < 255; ++index) {
+  for (int index = 0; index < 39; ++index) {
     boundary.push('a');
   }
-  expect(boundary.size() == 255, 6);
-  expect(boundary.c_str()[254] == 'a', 7);
-  expect(boundary.c_str()[255] == '\0', 8);
+  expect(boundary.size() == 39, 6);
+  expect(boundary.c_str()[38] == 'a', 7);
+  expect(boundary.c_str()[39] == '\0', 8);
   boundary.push('b');
-  expect(boundary.size() == 256, 9);
-  expect(boundary.c_str()[255] == 'b', 10);
-  expect(boundary.c_str()[256] == '\0', 11);
+  expect(boundary.size() == 40, 9);
+  expect(boundary.c_str()[39] == 'b', 10);
+  expect(boundary.c_str()[40] == '\0', 11);
+
+  // A 40-character literal spills to the heap so its NUL fits as well.
+  String literal40 = String::from("0123456789012345678901234567890123456789");
+  expect(literal40.size() == 40, 54);
+  expect(literal40.c_str()[40] == '\0', 55);
 
   // Copies share heap storage until one of them is mutated.
   String boundaryCopy = boundary;
   boundaryCopy.push('c');
-  expect(boundary.size() == 256, 12);
-  expect(boundaryCopy.size() == 257, 13);
-  expect(boundary.c_str()[255] == 'b', 14);
-  expect(boundaryCopy.c_str()[256] == 'c', 15);
-  expect(boundaryCopy.c_str()[257] == '\0', 16);
+  expect(boundary.size() == 40, 12);
+  expect(boundaryCopy.size() == 41, 13);
+  expect(boundary.c_str()[39] == 'b', 14);
+  expect(boundaryCopy.c_str()[40] == 'c', 15);
+  expect(boundaryCopy.c_str()[41] == '\0', 16);
 
   // Constructors, capacity, cloning, and clearing.
   String spaced = String::with_capacity(300);
