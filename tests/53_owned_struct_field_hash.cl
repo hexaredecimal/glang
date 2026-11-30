@@ -7,7 +7,7 @@ struct Foo {
 
 int main() {
   auto ownedResult = std::memory::fromValue(42);
-  if (ownedResult.isErr()) {
+  if (ownedResult.is_error()) {
     return 1;
   }
   auto owned = ownedResult.unwrap();

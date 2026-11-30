@@ -7,7 +7,7 @@ struct LinkedList<T> {
 
 std::memory::Owned<LinkedList<T>> LinkedList<T>::new(T item) {
   auto allocation = std::memory::make_owned<LinkedList<T>>();
-  if (allocation.isErr()) {
+  if (allocation.is_error()) {
     std::memory::Owned<LinkedList<T>> empty;
     return empty;
   }

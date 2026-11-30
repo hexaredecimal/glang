@@ -1,5 +1,6 @@
 
 import std.math.prelude;
+import std.time.clock;
 
 /// A 64-bit xorshift pseudo-random generator. Copies of an `Random` value have
 /// independent state; pass a pointer when advancing it.
@@ -9,6 +10,7 @@ struct Random {
 
 
 Random Random::new(ulong seed) => Random{normalize_seed(seed)};
+Random Random::new() => Random::new(Clock::epoch_seconds());
 
 ulong normalize_seed(ulong seed) {
     if (seed == 0) {

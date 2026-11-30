@@ -27,7 +27,7 @@ int main() {
   free(buffer as void*);
 
   auto contentsResult = std::fs::read_to_string("tests/fread_input.txt");
-  if (contentsResult.isErr()) {
+  if (contentsResult.is_error()) {
     return 4;
   }
 
@@ -44,7 +44,7 @@ int main() {
 
   auto missingContents =
       std::fs::read_to_string("tests/this_file_does_not_exist.gl");
-  if (!missingContents.isErr()) {
+  if (!missingContents.is_error()) {
     auto unexpectedContents = missingContents.unwrap();
     std::memory::release(&unexpectedContents);
     return 6;

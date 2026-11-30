@@ -41,18 +41,18 @@ Wrapped<Result<double>> wrapError() {
 }
 
 int main() {
-  if (!globalFailure.isErr()) {
+  if (!globalFailure.is_error()) {
     return 1;
   }
 
   auto failure = failInt();
-  if (!failure.isErr()) {
+  if (!failure.is_error()) {
     return 2;
   }
 
   auto ufcsFailure = failUfcs();
   auto staticFailure = failStatic();
-  if (!ufcsFailure.isErr() || !staticFailure.isErr()) {
+  if (!ufcsFailure.is_error() || !staticFailure.is_error()) {
     return 3;
   }
 
@@ -62,7 +62,7 @@ int main() {
   }
 
   auto wrapped = wrapError();
-  if (!wrapped.value.isErr()) {
+  if (!wrapped.value.is_error()) {
     return 5;
   }
 

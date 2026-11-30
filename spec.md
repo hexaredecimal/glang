@@ -1,231 +1,389 @@
 # Glang Language Specification
 
-**Status:** implementation specification for the compiler in this repository.  
-**Backend:** generated C++ (currently tested with a modern `g++`).  
-**Conformance note:** Glang is experimental. This document distinguishes behavior the compiler intends to provide from behavior inherited from C++ or not yet guaranteed. The numbered tests under `tests/` are executable examples, not a complete conformance suite.
+**Status:** Implementation specification aligned with the `master` compiler sources (`src/`), standard library (`std/`), and test suite (`tests/`).  
+**Backend:** Generated C++26 (`g++ -std=c++26 -Wno-write-strings -Wno-attributes -fpermissive`).  
+**Conformance note:** Glang is an experimental systems/application language compiling via C++. This specification documents implemented behavior on `master`, distinguishes compiler-enforced guarantees from C++-inherited behavior, and explicitly calls out known compiler quirks and drifted standard-library/test items in Section 9.
 
-## 1. Translation and execution model
+---
 
-A Glang source file is lexed and parsed into an AST, type-checked with imported source modules, translated to C++, then optionally compiled and linked by the command-line driver. A successful type check does not guarantee that the generated C++ is accepted by every compiler or platform. Native object layout, integer widths, calling conventions, standard-library behavior, and undefined behavior follow the target C++ implementation.
+## 1. Translation, Compilation, and Module Model
 
-Imports identify source modules using dotted names (`std.fs.read`). The compiler resolves and checks imported modules as part of the compilation. Selective imports use a colon (`import std.io.print: printf, puts;`). Imports do not install native dependencies or supply arbitrary C/C++ headers. Prefix, infix, and postfix operators declared in an imported module are available in the importing file without redeclaration. Operators are always imported wholesale, including when a selective symbol list is present, because an operator spelling cannot appear in that list.
+### 1.1 Pipeline
+Each compilation runs in four stages:
+1. **Lexing (`Lexer`)**: Tokenizes source text into tokens with source locations (`filename`, `line`, `column`) and collects doc comments.
+2. **Parsing (`Parser`)**: Builds an AST for imports, declarations, top-level statements, and type expressions.
+3. **Type Checking & Module Loading (`TypeChecker`)**: Recursively resolves `import`ed `.g` files, checks declarations and statements, specializes generics, resolves overloads/operators/UFCS, and collects `[[attribute]]` metadata.
+4. **C++ Code Generation (`CppCodeGen`) & Native Linking (`gcli`)**: Emits a single C++26 translation unit (with runtime helper templates for `defer`, `std::map` hashing/equality, `Box<T>`, slices, and reflection data) and invokes `g++` unless `--cpp` is passed.
 
-## 2. Lexical elements
+### 1.2 Modules and Imports
+Imports use dotted module paths mapped to filesystem paths relative to the entry file directory, the current working directory, and the repository `std/` tree (for example, `std.fs.read` resolves to `std/fs/read.g`, and `std.string` resolves to `std/string.g`).
 
-Identifiers begin with an ASCII letter or underscore and continue with letters, digits, or underscores. Whitespace is insignificant except where it separates tokens. `//` starts a line comment; `/* ... */` starts a block comment. Documentation comments are collected for language tooling.
+- **Whole-module import**: `import std.io.print;`
+- **Selective import**: `import std.io.print: print, println;`
+- **Comma-separated import list**: `import std.io.print: println, std.result;`
 
-Integer and floating-point literals may contain underscores. String literals use double quotes and character literals use single quotes. The lexer decodes C-style escapes including newline, tab, carriage return, slash, quotes, control escapes, octal byte escapes, hexadecimal byte escapes, and NUL (`\0`). The C++ backend re-escapes the decoded bytes. Strings are byte strings with C-string behavior in standard C APIs; an embedded NUL terminates such API operations. A character is one target `char` byte, not a Unicode scalar value.
+Rules:
+- Circular imports are guarded against re-inclusion.
+- Selective imports restrict ordinary named symbols brought into the importer's scope, **except** operator declarations: `[prefix_operator]`, `[infix_operator]`, and `[postfix_operator]` declarations are imported wholesale and transitively across re-exports because operator tokens cannot appear in selective import lists.
+- Declarations marked `private` (attribute `[private]`) are restricted to their defining module.
+- Imports do not install external native libraries or discover C/C++ header include directories automatically; use `[[cpp_include("...")]]` for headers and `-I` / `-L` / `-l` flags on `gcli build`.
 
-The lexer recognizes the following keywords: `import`, `struct`, `union`, `enum`, `type`, `const`, `static`, `auto`, `void`, `bool`, `char`, `uchar`, `short`, `ushort`, `int`, `uint`, `long`, `ulong`, `float`, `double`, `if`, `else`, `switch`, `case`, `default`, `yield`, `return`, `while`, `do`, `for`, `break`, `continue`, `defer`, `as`, `sizeof`, `true`, `false`, and `nullptr`.
+---
 
-Attributes are written as `[name]` or `[[name, other]]`. Implemented uses include `extern`, `c_abi`, `core`, `private`, `userLiteral`, and `no_custom_operators`. Attributes are compiler metadata, not a general macro facility.
+## 2. Lexical Specification
 
-## 3. Declarations and types
+### 2.1 Identifiers, Whitespace, and Comments
+- **Identifiers**: Begin with an ASCII letter (`a`–`z`, `A`–`Z`) or `_`, followed by ASCII letters, digits (`0`–`9`), or `_`.
+- **Whitespace**: Space, tab, `\r`, `\n` are insignificant except as token separators and in two parser disambiguations (postfix `(` / `[` after `=>` bodies, and struct/array literal context).
+- **Comments**:
+  - `// ...` single-line comment
+  - `/* ... */` block comment (supports nesting if tracked, or standard C-style delimiters)
+  - `/// ...` documentation comments attached by tooling (`SymbolQuery` / `LSPServer`)
 
-The following grammar is schematic EBNF. It omits documentation text and error-recovery productions; `identifier` and `expression` refer to their normal lexical and syntactic forms.
+### 2.2 Literals
+- **Integer literals**: Decimal (`42`, `1_000_000`), hexadecimal (`0xFF_FF`), binary (`0b1010_0101`), octal (`0o755`), with optional numeric underscores `_`.
+- **Floating-point literals**: Decimal with fractional part and/or exponent (`3.14`, `1_000.5`, `1e-3`, `2.5e+4`).
+- **String literals**: Double-quoted `"..."`. Supports C-style escapes (`\n`, `\t`, `\r`, `\\`, `\"`, `\0`, `\xNN`, octal escapes). Strings are byte strings; C APIs treat the first NUL byte as terminator.
+- **Character literals**: Single-quoted `'a'`, `'\n'`, `'\0'`, `'\x1b'`, representing a single target `char` byte (not a Unicode scalar value).
+- **Boolean & null literals**: `true`, `false`, `nullptr`.
+- **User-defined literal suffixes**: An identifier immediately following an integer, float, string, or character literal (e.g., `500ms`, `3.5km`, `"hello"s`, `'A'c`) is parsed as a `LiteralSuffix` expression and resolved to a matching `[user_literal]` function.
+
+### 2.3 Keywords
+`import`, `struct`, `union`, `enum`, `type`, `const`, `static`, `auto`, `void`, `bool`, `char`, `uchar`, `short`, `ushort`, `int`, `uint`, `long`, `ulong`, `float`, `double`, `if`, `else`, `switch`, `case`, `default`, `yield`, `return`, `while`, `do`, `for`, `in`, `break`, `continue`, `defer`, `as`, `sizeof`, `true`, `false`, `nullptr`.
+
+### 2.4 Operators, Delimiters, and `>>` / Quoted Tokens
+- **Delimiters**: `( ) { } [ ] , ; : :: . .. ... -> =>`
+- **Built-in operators**: `+ - * / % ++ -- == != < <= > >= && || ! ~ & | ^ << >> = += -= *= /= %= <<= >>= &= |= ^=`
+- **Special operator tokens**: `|>` (pipeline), `??`, `%%`, `^^`, `<=>`, `?` (postfix), and arbitrary user-defined symbol operators.
+- **Generic `>>` splitting**: When parsing nested generic type arguments such as `List<Box<int>>`, the parser splits a `>>` token into two `>` tokens as needed.
+- **Backtick-quoted operator names**: In operator *declarations*, symbol-named operators must be enclosed in backticks (e.g. `` `+` ``, `` `<=` ``, `` `|>` ``, `` `*` ``) to avoid ambiguity with return pointer `*` or generic `<...>` lists. At call/use sites, backticks are omitted (`a + b`, `a |> f`). Empty (```` `` ````), unterminated, or invalid quoted operator names are diagnosed by the lexer.
+
+---
+
+## 3. Concrete Grammar (EBNF)
+
+The following grammar reflects `Parser.cpp` on `master`. Nonterminals omitted for brevity (`identifier`, `string_literal`, `char_literal`, `int_literal`, `float_literal`) correspond to lexer tokens.
 
 ```ebnf
-program          = { import | declaration | top_level_statement } ;
-module_path      = identifier { "." identifier } ;
-import           = "import" module_path [ ":" identifier { "," identifier } ]
-                   { "," module_path [ ":" identifier { "," identifier } ] }
-                   [ ";" ] ;
-declaration      = { attribute } ( struct_decl | union_decl | enum_decl
-                   | type_alias | function_decl ) ;
-attribute        = "[" attribute_list "]" | "[[" attribute_list "]]" ;
-attribute_list   = attribute_item { "," attribute_item } ;
-attribute_item   = identifier [ "(" [ expression { "," expression } ] ")" ] ;
-struct_decl      = "struct" qualified_name [ type_parameters ] "{"
-                   { field | associated_alias } "}" ;
-union_decl       = "union" qualified_name [ type_parameters ] "{"
-                   { field } "}" ;
-enum_decl        = "enum" qualified_name "{"
-                   { identifier [ "," | ";" ] } "}" ;
-field            = type identifier ";" ;
-associated_alias = "type" identifier "=" type [ ";" ] ;
-type_alias       = "type" identifier [ type_parameters ] "=" type [ ";" ] ;
-function_decl    = type qualified_name [ type_parameters ] "(" parameters ")"
-                   ( block | "=>" expression [ ";" ] | ";" ) ;
-operator_decl    = { attribute } type operator_symbol [ type_parameters ]
-                   "(" parameters ")" ( block | "=>" expression [ ";" ] | ";" ) ;
-operator_symbol  = identifier | operator_token ;
-type_parameters  = "<" identifier { "," identifier } ">" ;
-parameters       = [ parameter { "," parameter } ] ;
-parameter        = type identifier | type "..." identifier ;
-type             = [ "const" ] qualified_name [ type_arguments ]
-                   { "*" | "[" [ expression | type ] "]" | "[]" } ;
-type_arguments   = "<" type { "," type } ">" ;
-qualified_name   = identifier { "::" identifier } ;
-top_level_statement = statement ;
-block            = "{" { statement } "}" ;
-variable_decl    = [ "const" | "static" ] type identifier
-                   [ "=" expression ] ";" ;
-for_init         = variable_decl | expression ;
-statement        = block | variable_decl | expression [ ";" ]
-                   | "return" [ expression ] [ ";" ]
-                   | "yield" expression [ ";" ]
-                   | "if" "(" expression ")" statement
-                     [ "else" statement ]
-                   | "while" "(" expression ")" statement
-                   | "do" statement "while" "(" expression ")" [ ";" ]
-                   | "for" "(" [ for_init ] ";" [ expression ] ";"
-                     [ expression ] ")" statement
-                   | "break" [ ";" ] | "continue" [ ";" ]
-                   | "defer" statement ;
-expression      = assignment_expression | if_expression
-                   | switch_expression | block_expression ;
-assignment_expression = logical_or_expression
-                   [ assignment_operator assignment_expression ] ;
-assignment_operator = "=" | "+=" | "-=" | "*=" | "/=" | "%="
-                   | "<<=" | ">>=" | "&=" | "|=" | "^=" ;
-if_expression   = "if" "(" expression ")" expression
-                   [ "else" expression ] ;
-switch_expression = "switch" "(" expression ")" "{"
-                   { "case" expression [ ".." expression ]
-                     "->" expression } "}" ;
-block_expression = block ;
+program             = { import_stmt | declaration | top_level_stmt } ;
+
+module_path         = identifier { "." identifier } ;
+import_item         = module_path [ ":" identifier { "," identifier } ] ;
+import_stmt         = "import" import_item { "," import_item } [ ";" ] ;
+
+declaration         = { attribute }
+                      ( struct_decl
+                      | union_decl
+                      | enum_decl
+                      | type_alias
+                      | function_decl
+                      | operator_decl
+                      | var_decl ) ;
+
+attribute           = "[" attribute_list "]" | "[[" attribute_list "]]" ;
+attribute_list      = attribute_arg { "," attribute_arg } ;
+attribute_arg       = identifier [ "(" [ attr_value { "," attr_value } ] ")" ] ;
+attr_value          = [ identifier ( ":" | "=" ) ] expression ;
+
+qualified_name      = identifier { "::" identifier } ;
+type_parameters     = "<" type_param { "," type_param } ">" ;
+type_param          = identifier [ "..." ] ;
+
+struct_decl         = "struct" qualified_name [ type_parameters ] "{"
+                        { field_decl | type_alias }
+                      "}" ;
+union_decl          = "union" qualified_name [ type_parameters ] "{"
+                        { field_decl }
+                      "}" ;
+enum_decl           = "enum" qualified_name "{"
+                        { identifier [ "=" expression ] [ "," | ";" ] }
+                      "}" ;
+field_decl          = type identifier [ "=" expression ] ";" ;
+type_alias          = "type" identifier [ type_parameters ] "=" type [ ";" ] ;
+
+function_decl       = type qualified_name [ type_parameters ] "(" parameters ")"
+                      ( block | "=>" expression [ ";" ] | ";" ) ;
+operator_decl       = type ( identifier | quoted_operator ) [ type_parameters ]
+                      "(" parameters ")" ( block | "=>" expression [ ";" ] | ";" ) ;
+
+parameters          = [ parameter { "," parameter } ] ;
+parameter           = type [ "..." ] [ identifier ]
+                    | type "(*" [ identifier ] ")" "(" [ type { "," type } ] ")" ;
+
+type                = fn_ptr_type
+                    | closure_type
+                    | named_or_compound_type ;
+
+closure_type        = "(" [ type { "," type } ] ")" "->" type ;
+fn_ptr_type         = [ "const" ] qualified_name [ type_arguments ]
+                      { "*" } "(*" [ identifier ] ")" "(" [ type { "," type } ] ")" ;
+named_or_compound_type
+                    = [ "const" ] ( tuple_type | qualified_name [ type_arguments ] )
+                      { "*" | "[]" | "[" ( expression | type ) "]" } ;
+tuple_type          = "(" type { "," type } ")" ;
+type_arguments      = "<" type { "," type } ">" ;
+
+top_level_stmt      = statement ;
+block               = "{" { statement } "}" ;
+
+statement           = block
+                    | { attribute } var_decl
+                    | { attribute } structural_binding
+                    | type_alias
+                    | "return" [ expression ] [ ";" ]
+                    | "yield" expression [ ";" ]
+                    | "if" "(" expression ")" statement [ "else" statement ]
+                    | "while" "(" expression ")" statement
+                    | "do" statement "while" "(" expression ")" [ ";" ]
+                    | c_for_stmt
+                    | range_for_stmt
+                    | "break" [ ";" ]
+                    | "continue" [ ";" ]
+                    | "defer" statement
+                    | expression [ ";" ] ;
+
+var_decl            = [ "const" | "static" ] type identifier [ "=" expression ] ";" ;
+structural_binding  = ( "auto" | type ) "(" identifier { "," identifier } ")" "=" expression ";" ;
+
+c_for_stmt          = "for" "(" [ var_decl | expression ] ";" [ expression ] ";" [ expression ] ")" statement ;
+range_for_stmt      = "for" "(" [ ( "auto" [ "&" | "*" ] | type ) ] identifier ( ":" | "in" ) expression ")" statement ;
+
+expression          = assignment_expr | if_expr | switch_expr | block ;
+assignment_expr     = pipeline_expr [ assign_op assignment_expr ] ;
+assign_op           = "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "<<=" | ">>=" | "&=" | "|=" | "^=" ;
+
+pipeline_expr       = custom_infix_expr { "|>" custom_infix_expr } ;
+custom_infix_expr   = logical_or_expr { custom_infix_op logical_or_expr } ;
+logical_or_expr     = logical_and_expr { "||" logical_and_expr } ;
+logical_and_expr    = bit_or_expr { "&&" bit_or_expr } ;
+bit_or_expr         = bit_xor_expr { "|" bit_xor_expr } ;
+bit_xor_expr        = bit_and_expr { "^" bit_and_expr } ;
+bit_and_expr        = equality_expr { "&" equality_expr } ;
+equality_expr       = relational_expr { ( "==" | "!=" ) relational_expr } ;
+relational_expr     = shift_expr { ( "<" | "<=" | ">" | ">=" ) shift_expr } ;
+shift_expr          = additive_expr { ( "<<" | ">>" ) additive_expr } ;
+additive_expr       = mult_expr { ( "+" | "-" ) mult_expr } ;
+mult_expr           = cast_expr { ( "*" | "/" | "%" ) cast_expr } ;
+cast_expr           = unary_expr { "as" type } ;
+unary_expr          = ( "+" | "-" | "!" | "~" | "&" | "*" | "++" | "--" | "sizeof" | custom_prefix_op ) unary_expr
+                    | postfix_expr ;
+
+postfix_expr        = primary_expr {
+                        "(" [ call_arg { "," call_arg } ] ")" [ trailing_lambda ]
+                      | trailing_lambda
+                      | ( "." | "->" ) identifier
+                      | "[" ( [ expression ] ( ".." | ":" ) [ expression ] | expression ) "]"
+                      | "++" | "--" | custom_postfix_op
+                    } ;
+call_arg            = expression [ "..." ] ;
+
+primary_expr        = literal [ identifier ]
+                    | "(" [ expression { "," expression } ] ")" [ "->" ( block | expression ) ]
+                    | "[" [ map_or_array_elements ] "]"
+                    | "{" [ lambda_body ] "}"
+                    | qualified_name [ type_arguments ] [ struct_literal ]
+                    | "if" "(" expression ")" expression [ "else" expression ]
+                    | "switch" "(" expression ")" "{" { "case" expression [ ".." expression ] "->" expression [ ";" ] } [ "default" "->" expression [ ";" ] ] "}" ;
+
+struct_literal      = "{" [ struct_field_init { "," struct_field_init } ] "}" ;
+struct_field_init   = [ identifier ":" ] expression ;
+map_or_array_elements
+                    = ":"                                                    (* empty map [:] *)
+                    | expression ":" expression { "," expression ":" expression }
+                    | expression { "," expression } ;
 ```
 
-The primitive types are `void`, `bool`, `char`, `uchar`, `short`, `ushort`, `int`, `uint`, `long`, `ulong`, `float`, `double`, and library-provided `size_t`. Their representation follows the target C++ toolchain. `auto` is supported for local inference.
+Notes on grammar disambiguation:
+- **Type packs**: Inside `<...>`, `T...` declares a variadic type parameter pack (`Parser.cpp:744`). In parameter lists, `T... args` can denote either a pack parameter (when `T` is declared with `T...`) or a homogeneous variadic slice (`T... vals` packed into `T[]` / `std::vector<T>`, or `void*... args` for C variadic externs).
+- **Shorthand `=>` postfix rule**: After `=>`, if `(` or `[` begins on a new line, postfix call/indexing stops (`m_stopPostfixAtNewline`), so `(int, int) next_fn()` or `[attr]` on the following line begins a new declaration.
+- **Postfix `trailing_lambda`**: `fn(a) { ... }` appends a lambda as the final argument; `fn { x -> ... }` passes a lambda as the sole argument.
 
-`T*` is a raw pointer. `T[N]` is a fixed-size array; `T[]` is a non-owning slice. In a type position, `Value[Key]` is a hashmap. The parser also accepts runtime-sized local arrays as `T[expression]`; because the parser distinguishes these from maps heuristically, ambiguous bracket forms should be written unambiguously.
+---
 
-Structs have named fields and may contain associated aliases. Struct literals support positional and named fields, for example `Point{1, 2}` and `Point{x: 1, y: 2}`. Missing fields are value-initialized by generated C++. A union overlays its fields and has no built-in active-member tag. Enums are named sets of enumerators and are referenced as `Enum::Member`.
+## 4. Types, Declarations, and Visibility
 
-Type aliases are transparent for type checking. Generic structs, unions, and functions use `<...>` type parameters. Concrete specializations are generated when required. An associated type can be selected with `Type::Alias`; generic associated aliases are substituted when the owning type is specialized.
+### 4.1 Primitive and Built-in Types
+- **Primitives**: `void`, `bool`, `char`, `uchar`, `short`, `ushort`, `int`, `uint`, `long`, `ulong`, `float`, `double`. Representations and widths follow the target C++26 toolchain. `size_t` is provided via `std.types.size`.
+- **`auto`**: Performs local variable type inference from a required initializer, or accepts `auto item : iterable` in range-`for` loops.
+- **Core Box type (`[[core]] Box<T>`)**: Reference-counted nullable heap wrapper lowered to `std::shared_ptr<T>`. Supports `Box<T>::new()`, `Box<T>::new(deleter)`, `Box<T>::adopt(ptr, deleter)`, `Box<T>::array(count)` (heap-allocates `new T[count]()` with `delete[]` deleter), `Box<T>::from(val)`, `to_box(val)`, `use_count(&box)`, `ptr()`, and `is_null()`.
 
-A declaration may omit an explicit type-parameter list when its signature uses a bare single uppercase-letter type name, such as `T` or `U`, that is not otherwise declared. The checker then treats that name as an implicit type parameter. Explicit `T`-style parameters are still the preferred form for new code.
+### 4.2 Compound and Derived Types
+- **Pointers (`T*`)**: Raw, unchecked pointers. Dereferenced with `*p`, addressed with `&x`.
+- **Fixed-size arrays (`T[N]`)**: Lowered to native C++ arrays `T name[N]`. `.length` yields compile-time `N`. Value assignment emits element-wise copy; passing `T[N]` to `T*` follows C-style array-to-pointer decay.
+- **Runtime-sized local arrays (`T[expr]`)**: Lowered to vector-backed spans in local scope. Do not return spans backed by local runtime arrays.
+- **Slices (`T[]`)**: Non-owning `(pointer, length)` views lowered to `std::span<T>`. Support `.length`, indexing, sub-slicing (`s[1..4]`, `s[1:4]`, `s[..3]`, `s[2..]`, `s[:]`), and decay to `T*` via `.data()`.
+- **Hash maps (`Value[Key]`)**: Lowered to `std::unordered_map` with Glang recursive equality and hashing helpers (`std::string` hash/eq for `const char*`, field-wise for structs, byte-representation for unions). Empty map literal is `[:]`. Indexing `m[k]` reads without inserting and returns `(Value, bool)`; assignment `m[k] = v` inserts or updates; `&m[k]` yields `Value*` (inserting default if absent).
+- **Tuples (`(T1, T2, ...)`)**: Fixed-length heterogeneous product types (`()` is the empty tuple). Fields are accessed positionally as `.0`, `.1`, etc., or destructured with structural binding.
+- **Structs (`struct Name`)**: Named product types with fields (optional default initializers) and associated type aliases (`type Alias = Type;`). Missing fields in `Name{...}` literals are value-initialized. Supports both positional `Name{a, b}` and named `Name{x: a, y: b}` initializers.
+- **Unions (`union Name`)**: Untagged C-style overlaid fields. No active-variant tag is tracked by the compiler; union equality/hashing operates on object bytes.
+- **Enums (`enum Name`)**: Scoped named constants accessed as `Name::Member` (with optional integer enumerator values).
 
-Expression bodies (`=> expression`) accept tuple parameters and tuple return types, as in `(T, U) to_tuple<T, U>(Pair<T, U> pair) => (pair.first, pair.second);`. Within a shorthand body, a parenthesized or bracketed postfix construct that starts on a new line is treated as the beginning of the next declaration, not as a call or index expression.
+### 4.3 Callable and Function Types
+Glang provides two distinct callable type syntaxes:
+1. **Closure / general callable type**: `(T1, T2) -> R` — lowered to `std::function<R(T1, T2)>`; accepts capturing lambdas, non-capturing lambdas, and function names.
+2. **C function pointer type**: `R (*name)(T1, T2)` or `R (*)(T1, T2)` — lowered to a native C++ function pointer when used in `c_abi` contexts, aliases (`type CCallback = void (*)(int);`), struct fields, or casts.
 
-A numeric literal suffix can be handled by a function annotated `[userLiteral]`. The suffix names the conversion function; it must accept the literal value and return the desired user type. This is a conversion hook, not general compile-time evaluation.
+### 4.4 Type Aliases and Visibility
+- Top-level `type Alias<...> = Target;` and struct-scoped `type Alias = Target;` (accessed as `Owner::Alias`) are transparent to type checking and canonicalized before C++ generic emission.
+- `const` defines constant bindings/qualifiers; `static` defines static duration bindings.
+- `[private]` restricts declaration visibility to the module where it is defined.
 
-Operator functions are declared with `[infix_operator]`, `[prefix_operator]`, or `[postfix_operator]`. The declared name follows the return type and is either an identifier, for example `Pair<A, B> to<A, B>(A left, B right)`, or a symbol enclosed in backticks, for example ``bool `<`(Measure left, Measure right)``, ``T `|>` <T>(T value, T (*fn)(T))``, and ``const char* `*` (const char* left, const char* right)``. Infix operators take exactly two parameters; prefix and postfix operators take exactly one. The checker diagnoses wrong arity and conflicting operator-kind attributes. Built-in symbols can be overloaded, and a matching operator declaration is tried before the built-in operation; this includes the relational spellings `<`, `<=`, `>`, and `>=`, the modulo spelling `%`, and the custom spellings `??`, `%%`, and `<=>`.
+### 4.5 Generics, Implicit Generics, and Variadic Packs
+- Explicit generics use `<T, U>` on structs, unions, functions, and type aliases.
+- **Implicit single-letter generics**: If a signature uses an undeclared single uppercase ASCII letter (e.g., `T`, `U`, `K`, `V`), the type checker automatically binds it as an implicit generic type parameter. Explicit `<T>` is preferred for clarity.
+- **Type packs (`<T...>`, `T... args`)**: A type parameter written `T...` captures zero or more heterogeneous trailing argument types as a `std::tuple` pack. Forwarding `args...` expands the pack directly to a callee expecting a pack without re-wrapping.
+- **Homogeneous variadics (`T... vals`)**: Without `T...` in `<...>`, trailing arguments of type `T` are packed into a `T[]` slice/vector.
+- **Monomorphization**: Concrete specializations are instantiated on demand per binding set. Mutual and pointer-indirected recursive generics (e.g., `Node<T>*`, `Box<Node<T>>`) are supported; unbounded expansion with growing type arguments is diagnosed.
 
-The function attribute `[no_custom_operators]` disables user-defined operator resolution within that function body. Built-in operator semantics are still checked and used, so pointer/null comparisons and ordinary arithmetic continue to work even if a matching custom operator is declared elsewhere. If an expression has no valid built-in interpretation but would match a custom operator, the checker reports that the custom operator is disabled. The restriction also applies when a generic function is instantiated.
+---
 
-Backticks distinguish a symbol operator name from the surrounding type syntax. In ``Vec2* `*`(Vec2 value, double scalar)`` the return type is `Vec2*` and the declared operator is `*`; in ``bool `<=`(Measure left, Measure right)`` the `<=` is an operator name rather than the start of a generic argument list or a comparison. A symbol-named operator declared without backticks is diagnosed. Backticks are declaration syntax only: uses are written with the bare operator, such as `a * b`, `a <= b`, or `a |> f`. Identifier-named operators such as `to` remain unquoted in declarations.
+## 5. Statements, Scopes, and Control Flow
 
-Importing a module makes its operator declarations available during parsing of the importing file. Both identifier-named operators such as `to` and `combine` and symbol-named operators such as `<`, `??`, `%%`, `|>`, and `<=>` are imported. Operators are imported wholesale even when the import has a selective symbol list, because an operator spelling cannot appear in that list; the selective import still restricts ordinary named symbols. Operator discovery follows imports transitively, so an operator re-exported through an intermediate module is also available.
+### 5.1 Bindings and Structural Destructuring
+- `Type name = expr;` or `auto name = expr;` (`auto` requires an initializer).
+- Structural binding: `auto (a, b) = expr;` (or typed `(T1, T2)` / aggregate types) destructures tuples, structs/unions positionally, fixed arrays (binding count must equal array length), and slices (assumes runtime length is sufficient).
 
-## 4. Statements and scopes
+### 5.2 Loops and Range-Based `for` Protocol
+- `while (cond) stmt` and `do stmt while (cond);`
+- **C-style `for`**: `for (init; cond; step) stmt`
+- **Range-based `for`**: `for (item : xs)`, `for (auto item : xs)`, `for (Type item : xs)`, or `for (item in xs)` (`auto&` / `auto*` tokens are accepted by the parser and treated as `auto`).
+  - **Over tuples / `<T...>` type packs**: Statically unrolled at compile time across indices `0..N-1` using `std::get<i>(...)`, allowing `item` to take a different concrete type on each iteration.
+  - **Over iterators and iterables**: If the target expression already has a `.has_next()` method, it is iterated directly (`while (it.has_next()) { auto item = it.next(); ... }`). Otherwise, the compiler calls `.iter()` on the collection and consumes the returned iterator via `has_next()` and `next()`.
+- `break` and `continue` apply to the innermost enclosing loop.
 
-The compiler supports local declarations, expression statements, blocks, `return`, `yield`, `if`/`else`, `switch`, `while`, `do ... while`, C-style `for`, `break`, `continue`, `defer`, and structural bindings. A local may have an explicit type or use `auto`; `auto` requires an initializer. The entry point is `main`; the backend emits a C++ `int main()` and translates a bare `return` from a source `void main()` to a successful process return.
+### 5.3 `if`, `switch`, and Block Expressions
+- **`if`**: Usable as statement or expression (`if (cond) { yield a; } else { yield b; }`). An `if` expression without `else` defaults to a zero/default-initialized value if the condition is false.
+- **`switch`**: Expression (also usable in statement position) matching `case val -> expr` and inclusive numeric ranges `case lo..hi -> expr`, with optional `default -> expr`. Arms may be blocks using `yield`. If no arm matches and no `default` is present, the generated helper throws `std::logic_error`.
 
-Tuple structural binding uses `auto (first, second) = expression;`. Tuple members use numeric indices, such as `.0`. Structural binding also destructures fixed arrays, slices, and struct or union values positionally; bound names do not need to match struct field names, but their count and order must match the aggregate shape. For fixed arrays, the number of names must equal the compile-time array length. The backend emits C++ structured bindings for tuples and structs and element-wise copies for arrays and slices; slice access assumes the slice is long enough and does not insert a length check.
+### 5.4 `defer` and Top-Level Execution
+- `defer stmt;` registers an RAII scope guard executing `stmt` when the enclosing C++ block exits (including early `return` or exceptions), in LIFO order.
+- Top-level statements outside functions are permitted in entry files and lowered into `main`. `main` may be declared `void main()` or `int main()` (with block or `=>` body); a bare `return;` in `void main()` emits `return 0;`.
 
-`defer statement;` registers the statement for scope exit. The backend implements this with an RAII guard, so deferred statements run when the corresponding C++ scope exits, including stack unwinding. Multiple guards are destroyed in reverse construction order. Cleanup timing therefore follows generated scopes, not textual line position.
+---
 
-## 5. Expressions
+## 6. Expressions, Precedence, Operators, and Lambdas
 
-Expressions include literals, identifiers, qualified identifiers, calls, static-method calls, member access, indexing and slicing, struct literals, tuples, closures, casts, `sizeof`, unary and binary operators, assignments, `if`, `switch`, and block expressions.
+### 6.1 Precedence (Lowest to Highest)
+1. **Assignment** (right-associative): `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `<<=`, `>>=`, `&=`, `|=`, `^=`
+2. **Pipeline**: `|>` (`lhs |> f(a)` lowers syntactically at parse time to `f(lhs, a)`; `lhs |> f` resolves through `[infix_operator]` `` `|>` ``)
+3. **Custom infix operators** (left-associative): Any declared `[infix_operator]` identifier or symbol (e.g. `to`, `combine`, `??`, `%%`, `<=>`)
+4. **Logical OR**: `||`
+5. **Logical AND**: `&&`
+6. **Bitwise OR / XOR / AND**: `|`, `^`, `&`
+7. **Equality**: `==`, `!=`
+8. **Relational**: `<`, `<=`, `>`, `>=`
+9. **Shift**: `<<`, `>>`
+10. **Additive**: `+`, `-`
+11. **Multiplicative**: `*`, `/`, `%`
+12. **Cast (`as`) and Unary**: `expr as Type`, `+`, `-`, `!`, `~`, `&`, `*`, `++`, `--`, `sizeof`, `[prefix_operator]` symbols
+13. **Postfix**: calls `(...)`, trailing lambdas, `.member`, `->member`, `[idx]`, slices `[a..b]`/`[a:b]`, `++`, `--`, `[postfix_operator]` symbols
 
-The parser groups operators from lower to higher precedence as follows:
+Because custom infix operators sit **below `||`** and **above assignment**, parenthesize mixed expressions such as `(a ?? b) != 0` or `(1 to 2) == p`.
 
-| Precedence, low to high | Operators |
-|---|---|
-| Assignment | `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `<<=`, `>>=`, `&=`, `|=`, `^=` |
-| User-defined infix (left-associative) | declared `[infix_operator]` symbols, including custom tokens such as `|>` |
-| Logical OR | `||` |
-| Logical AND | `&&` |
-| Bitwise OR, XOR, AND | `|`, `^`, `&` |
-| Equality | `==`, `!=` |
-| Relational | `<`, `<=`, `>`, `>=` |
-| Shift | `<<`, `>>` |
-| Additive | `+`, `-` |
-| Multiplicative | `*`, `/`, `%` |
-| Cast and unary | `as`, unary `+`, `-`, `!`, `~`, `&`, `*`, `++`, `--`, `sizeof`, declared prefix operators |
-| Postfix | calls, member access, indexing, slicing, postfix `++`, `--`, declared postfix operators |
+### 6.2 Custom Operators and `[no_custom_operators]`
+- Declared with `[infix_operator]` (arity 2), `[prefix_operator]` (arity 1), or `[postfix_operator]` (arity 1).
+- Symbol-named operators must be backtick-quoted in their declaration: ``bool `<`(A a, A b)``. Identifier-named operators remain unquoted: `Pair<A, B> to<A, B>(A a, B b)`.
+- Overloading built-in symbols (`+`, `<`, `==`, `%`, etc.) is tried before built-in operators, **except** null-literal pointer comparisons (`ptr == nullptr` / `ptr != nullptr`), which always use built-in pointer comparison.
+- Annotating a function `[no_custom_operators]` disables custom operator lookup inside its body (propagated to generic instantiations).
 
-Assignments are right-associative. Most arithmetic, pointer, and cast behavior follows the generated C++ expression. The type checker rejects a subset of invalid operations, but accepted casts and pointer operations are not runtime-checked.
+### 6.3 Member Access, UFCS, and Static Dispatch
+- `.member` and `->member` both auto-dereference raw pointers (`T*`) and `Box<T>` values. Accessing a field or method on `char*` / `uchar*` slices/pointers also participates in UFCS resolution.
+- **UFCS**: `x.foo(y)` tries struct field/method `Owner::foo(&x, y)` (taking `&x` automatically for pointer `self` parameters when `x` is addressable) and free functions `foo(x, y)`.
+- **Static methods**: `Type::method(args)` dispatches to `Type`-scoped functions, including concrete generic types (`List<int>::new()`).
 
-User-defined infix operators are parsed at one defined precedence level, below all built-in binary operators, and are left-associative, so unknown symbols do not need a hard-coded precedence. Because a declared operator binds looser than comparison and arithmetic operators, mixed expressions require parentheses: `(3 combine 4) != 7`, `(1 %% 2) != 12`, and `(a ?? b) != 12`, not `3 combine 4 != 7`. Symbol spellings are encoded into generated function names (`|>` becomes `pipe_greaterthan`, `=` becomes `equal`, and so on). When an infix `|>` operator is declared and its right operand is a call, `value |> f(args)` is additionally lowered to `f(value, args)`; a non-call right operand resolves through the declared operator function.
+### 6.4 Lambdas and Closures
+Supported lambda forms:
+- **Braced typed/untyped**: `{ int x -> x + 1; }`, `{ x -> x * 2; }`, `{ -> 42; }`
+- **Arrow form**: `(int x) -> x + 1`, `(a, b) -> a + b`, `() -> 42`, `(a, b) -> { return a + b; }`
+- **Trailing closure**: `xs.map() { x -> x * 2 }` or `run { -> println("hi"); }`
 
-### Contextual type inference
-
-When a concrete expected type is available, the checker propagates it into an expression. Expected types come from declared variable initializers, function return types, assignment targets, tuple elements, struct fields, `if` and `switch` branches, and block yields. For a generic call, the expected result type is unified recursively with the function's declared return type; inferred bindings are combined with bindings from explicit type arguments and call arguments, and incompatible return candidates are rejected. This applies to direct, UFCS, user-literal, and static-method overload selection.
-
-Expected-type propagation supplements rather than replaces argument inference. If neither arguments nor context determine a type parameter, the call is ambiguous and requires explicit type information. Conflicting explicit, argument-derived, and expected bindings are not silently treated as a successful specialization. Type aliases inside generic arguments are canonicalized when concrete generic aggregates are instantiated so generated C++ declarations and uses agree.
-
-### `if` and `switch`
-
-`if` may appear as a statement or expression. Expression branches produce values using `yield`; `else` is optional. If no branch is taken in an if-expression without an else, the generated expression uses a default-initialized result. This is not exhaustive control flow and may conceal a missing case.
-
-`switch` is an expression with `case pattern -> expression` arms. Numeric inclusive ranges use `case low..high -> expression`. An arm may yield from a block. The backend does not synthesize a `default` arm when none is present; an unmatched value throws `std::logic_error` from the generated expression helper. Exhaustiveness and duplicate-case checking are limited.
-
-### Calls, methods, and closures
-
-Functions may be overloaded. Methods use `Owner::method`; static dispatch on a concrete generic type is supported. UFCS permits `value.method(args)` to call a compatible free or static function with the receiver as its first argument. Generic inference and variadic packing are supported in tested forms.
-
-Closures use `{ typed_parameter -> expression; }` syntax and capture surrounding variables. Explicit closure parameter and return types inside generic function bodies are substituted for each concrete specialization. Function types in generic signatures are likewise specialized. The C++ backend generally represents function and closure values with `std::function`; this is not a guarantee of zero allocation or C function-pointer ABI compatibility.
-
-## 6. Generic inference and specialization
-
-Type parameters are inferred recursively from arguments and expected result types. Inferred structure can include pointers, arrays, slices, maps, tuples, function types, and generic aggregate arguments. A generic aggregate initializer can infer type arguments from its field values or from a concrete expected aggregate type. If inference remains incomplete (for example, an empty literal or a no-argument generic call without a concrete result context), supply explicit type arguments or a declaration with a concrete type.
-
-Declarations may omit the explicit `<...>` list when their signatures mention an otherwise-undeclared bare single-letter type name. Such names are collected as implicit type parameters during registration so the declaration remains a template rather than becoming a reference to an undeclared struct.
-
-Each function specialization is checked and emitted for its concrete binding set. Specializations for distinct types must remain independent; mutation of one specialization must not change another. Recursive generic aggregate instantiation is tracked while fields are resolved, allowing finite recursion through pointer-bearing wrappers. If resolving a generic declaration re-enters the same declaration with different type arguments, the checker diagnoses unbounded specialization expansion rather than recursing indefinitely. A recursively embedded by-value layout remains invalid in the C++ backend. The implementation is still experimental around mutually dependent parameters, overload ambiguity, and inference through more complex nested expressions; these are not promised to behave like a complete language-wide constraint solver.
-
-## 7. Collections, pointers, and memory
-
-Raw pointers can be dereferenced with `*` and addressed with `&`. Pointer field access automatically dereferences the receiver in supported member-access contexts. These features do not add null checks, bounds checks, borrowing, or lifetime tracking.
-
-Fixed arrays and slices support indexing. The C++ backend emits fixed arrays as native C++ arrays (`T name[N]`), and fixed-array `.length` is emitted as the compile-time bound. C++ function parameters declared as fixed arrays follow C/C++ array-to-pointer parameter adjustment, which supports C-style interfaces. Glang initialization and copy assignment are lowered to element copies because C++ arrays cannot be assigned as whole values. Array fields participate recursively in generated equality and hashing. Slices remain non-owning `std::span` values with runtime length; retaining a slice beyond the lifetime of its backing storage is invalid. Runtime-sized local arrays are represented as vector-backed spans; returning or retaining such a span after its local backing vector has been destroyed is invalid.
-
-`Value[Key]` maps to a C++ unordered map with Glang equality and hashing helpers. `map[key]` reads without inserting and yields `(value, found)`; assigning to `map[key]` inserts or replaces. Supported aggregate keys use recursive field equality and hashing. C-string pointers compare and hash by string contents. Union fields are compared and hashed by object representation, not by an active variant; padding and inactive bytes can affect results. Unsupported key types may fail while compiling generated C++.
-
-`Box<T>` is a nullable reference-counted core type mapped to `std::shared_ptr<T>`. `Box<T>::new()` creates an initialized `T` with `std::make_shared<T>()`; `Box<T>::new(deleter)` creates one with a custom `void (*)(T*)` deleter, and `Box<T>::adopt(pointer, deleter)` takes ownership of an existing pointer with that deleter. `Box<T>::from(value)` and `to_box(value)` copy a value into a new box. Copying a `Box` shares ownership. It supports pointer-like dereference and field access. Converting a raw pointer to `Box<T>` with a cast creates a non-owning shared handle; the raw allocation must outlive all such handles. Use `adopt` when ownership should transfer.
-
-Taking the address of a struct literal materializes storage. Within a block the temporary lasts until that block exits. In a pointer-returning expression body the backend heap-materializes the value so the returned pointer remains valid. Raw-pointer ownership remains the caller's responsibility.
-
-`List<T>` is the managed dynamic array in the source standard library and maps to `std::vector<T>`; its elements are released with the vector and callers do not manually free its backing storage. Its API and iterator/invalidation guarantees are smaller than those of a mature standard container. `std.container.stack` and `std.container.queue` provide source-level `Stack<T>` and `Queue<T>` adapters over `List<T>`; their empty-capable operations return `(value, found)` tuples. `std.container.pair` provides `Pair<T, U>` with positional `first`/`second` fields. `std.container.set` provides a `Set<T>` backed by `List<T>` and a parallel active-flag list; `add`/`insert`, `contains`/`has`, `remove`/`erase`, `len`, `is_empty`, and `clear` are available, and removal deactivates a slot that re-insertion can reactivate. `Set<T>` does not require hashing; values must support `==`. `std.container.sequence` provides `List<T>`, the pull-based `Lazy<T>` sequence type, and integer ranges; `std.container.list` and `std.container.lazy` re-export it. `Lazy<T>` maps to a shared-state runtime sequence whose elements are produced only when a terminal operation pulls them. `to_lazy` wraps arrays, fixed arrays, slices, `List<T>` values, C strings (as `char` elements), existing lazy sequences, and `range` results; owned copies are made for non-lazy sources. `map`, `filter`, `take`, `drop`, `take_while`, `drop_while`, `stride`, `inspect`, `flat_map`, `enumerate`, `zip`, and `chain` are lazy combinators. `to_list`, `fold`, `reduce`, `count`, `count_if`, `any`, `all`, `sum`, `first`, `first_or`, `last_or`, `nth`, and `for_each` consume the sequence. Lazy sequences are single-pass and copies share progression state, so consuming one copy advances the others. `std::Option<T>` and `Result<T>` are source-level generic tagged-result conventions built from Glang aggregates/unions; the result helpers expose `Ok`/`Err` operations, and `isOk`/`isErr` are available as UFCS-compatible spellings of `is_ok`/`is_err`, but these types do not provide compiler-enforced exception or ownership propagation.
-
-`std.memory.Owned<T>` represents a manually releasable allocation. Its `ptr` points to `T`, and its `count` is the number of allocated elements. `Result<Owned<T>>` is used by fallible ownership-producing helpers, including `fromValue`, `fromPtr`, `allocateOwned`, string duplication, `toOwned`, and `std.fs.read_to_string`. The caller must handle the error before accessing the value and release successful ownership with `std::memory::release(&owned)`. Release frees the allocation and clears the pointer/count. `fromPtr` adopts a non-null allocation; callers must transfer ownership and must not free it separately. The lower-level `std.memory.allocate` API returns a raw pointer and success flag for interoperation and requires manual matching cleanup.
-
-## 8. Standard library and C interoperability
-
-The source standard library includes modules for results, allocation, owned memory, strings, C file I/O, printing, managed lists, reference-counted boxes, encoding, hashing, containers, math, geometry, and other helpers. String helpers cover trimming, counting, replacement, comparison, parsing, a fixed-capacity `StringBuilder`, padding, and zero-allocation splitting/joining; `std.algo.search` and `std.algo.aggregate` provide array searching and reduction helpers; `std.fs.path` provides the `Path` value type and `std.fs.write` extends filesystem support; `std.io.error` writes to standard error; `std.math` provides C math bindings, numeric helpers, and a deterministic random generator; `std.encoding` provides hex and Base64 conversion; `std.hash` provides FNV-1a and djb2 hashing; `std.container` provides `BitSet` and `Heap<T>` alongside the sequence types; and `std.geom` provides vectors and rectangles. Aggregate modules `std.fs`, `std.string`, `std.container`, `std.math`, `std.geom`, and `std.encoding` import their component modules for convenience. It is not a complete platform-independent runtime. `std.fs.read_to_string(path)` returns `Result<Owned<char>>`; it allocates a NUL-terminated buffer and frees a partial buffer on a short read.
-
-`Path` is a fixed-capacity value type with a `char[1024]` buffer, so it requires no destructor or ownership tracking. `std.fs.path` overloads `/` for every combination of `const char*` and `Path`, inserting a single separator, and `+` appends a suffix without a separator. `auto path = "C:" / "Users" / "mfana" / "Downloads";` produces `C:/Users/mfana/Downloads`. `parent`, `normalize`, `with_extension`, `is_absolute`, `file_name`, `extension`, and `has_extension` query or derive paths. `c_str()` and `to_string()` return a pointer into the Path buffer, so they must be called on an lvalue rather than a temporary.
-
-`StringBuilder` is a fixed-capacity (`char[2048]`) value type. `builder()` creates an empty builder, `builder_from(text)` seeds one, and `append`/`<<` append strings, characters, integers, doubles, and booleans. Each append returns the updated builder, so chaining is assignment-based: `builder = builder << "value=" << 42;`. `to_string()`/`c_str()` expose the buffer; `clear`, `len`, `capacity`, and `is_empty` manage it. Appends beyond capacity are truncated.
-
-`std.string.split` provides `split_count`, `split_view`/`split_next` for zero-allocation length-delimited iteration, in-place `split(char* text, char delimiter)` returning `List<char*>`, and `join` overloads that build a `StringBuilder` from a list or a `SplitView`. `std.string.pad` provides `pad_left`/`pad_start`, `pad_right`/`pad_end`, `pad_center`, `zfill`, `truncate_width`, and `repeat_text`, all returning `StringBuilder` values. `std.geom.vector` provides the value types `Vec2` and `Vec3`; `+`, `-`, unary `-`, scalar `*` and `/`, dot product through vector `*`, and 3D cross product through `%` are operator overloads, alongside `magnitude`, `normalized`, `distance`, and `lerp` helpers.
-
-`std.encoding.hex` and `std.encoding.base64` encode into caller-provided buffers. Length helpers report the required capacity, including the terminating NUL; encoding and decoding return the number of units written, or `-1` for invalid input, a null pointer, or an insufficient buffer. `hex_valid` and `base64_valid` validate input without writing. `std.hash` provides FNV-1a 32-bit (`hash_string`, `hash_bytes`), djb2 64-bit (`hash_string64`, `hash_bytes64`), `hash_int`, and `hash_combine`; the byte variants hash exactly the requested length, including embedded NUL bytes.
-
-`BitSet` is a growable bitset over 32-bit words. `make_bitset(count)` creates it, `bitset_resize` changes the addressable size, and `bitset_set`, `bitset_reset`, `bitset_toggle`, and `bitset_test` reject out-of-range indices rather than growing implicitly. `Heap<T>` is a binary min-heap over `List<T>` with `heap_push`, `heap_pop`, `heap_peek`, `heap_push_all`, and `heap_from`; empty-capable operations return `(value, found)`. `std.math.random` provides the xorshift64 `Rng` value type: `make_rng(seed)` and `rng_reseed` set state, pointer arguments advance it, and `rng_next`, `rng_next_uint`, `rng_next_int`, `rng_range`, `rng_double`, `rng_range_double`, `rng_bool`, `rng_roll`, and `rng_shuffle` provide random values and in-place shuffling. A zero seed is replaced by a fixed non-zero state.
-
-`Rect` holds `double` fields `x`, `y`, `width`, and `height`. `make_rect` and `rect_from_points` construct rectangles; `rect_left`, `rect_right`, `rect_top`, `rect_bottom`, `rect_center_x`, `rect_center_y`, `rect_area`, and `rect_perimeter` query them; and `rect_contains`, `rect_contains_rect`, `rect_intersects`, `rect_intersection`, and `rect_union` handle spatial relations. `rect_inflate`, `rect_translate`, and `rect_scale` return adjusted copies, and the operator overloads `+`, `*`, and `<` denote union, scaling, and area comparison. A null-literal comparison such as `pointer == nullptr` always denotes built-in pointer comparison, even when a content-comparing `const char*` equality operator is in scope.
-
-An external function may be declared with `[[extern]]`. Add `c_abi` for C linkage:
-
+### 6.5 User-Defined Literals (`[user_literal]`)
+A single-argument conversion function marked `[user_literal]` intercepts literals bearing a matching identifier suffix:
 ```glang
-[[extern, c_abi]]
-size_t fread(void* buffer, size_t itemSize, size_t itemCount, FILE* file);
+[[user_literal]]
+Duration ms(long value) => Duration{millis: value};
+// Usage: auto d = 250ms;
 ```
+Works on integer, float, string, and character literals. **Note:** Although `userLiteral` is accepted as an attribute token by the lexer/built-in list, only the snake_case spelling `user_literal` passes the current compiler check (see Section 9.1).
 
-Declarations must match the actual native ABI and headers. C variadic functions use an ellipsis parameter and retain C's default promotions and format-string hazards. Glang does not verify a format string against variadic arguments. Link libraries and search paths are supplied to the native build command using repeatable `-l` and `-L` options; these do not add include directories.
+---
 
-The C++ backend emits helper code for defer, maps, hashing/equality, core managed types, and collections. Generated symbol names, aggregate layout, and cross-translation-unit linkage are implementation details and are not a stable ABI.
+## 7. Custom Attributes and Compile-Time Reflection
 
-## 9. Diagnostics, limitations, and conformance
+### 7.1 Defining and Applying Custom Attributes
+A user-defined attribute schema is declared by marking a non-generic `struct` with `[[attribute]]`:
+```glang
+[[attribute]]
+struct Route {
+    HttpMethod method;
+    const char* path;
+    bool auth = true;
+}
+```
+Compiler rules enforced by `TypeChecker`:
+- Target must be a `struct` (not `union`, `enum`, or `type` alias) with **no generic type parameters**.
+- Cannot shadow built-in attribute names (`attribute`, `extern`, `c_abi`, `core`, `private`, `user_literal`, `userLiteral`, `no_custom_operators`, `infix_operator`, `prefix_operator`, `postfix_operator`, `cpp_include`, `link_name`).
+- Recursive/cyclic attribute struct fields are rejected.
+- Allowed field types: primitive scalar types (excluding `void` and `auto`), `const char*`, `enum` types, and other non-generic `[[attribute]]` structs.
 
-The compiler reports lexical, parse, import, and type-checking diagnostics with source locations. Diagnostics and recovery are evolving; some errors can still surface only when the generated C++ is compiled. A program is practically usable only when both Glang translation and the chosen C++ compiler succeed.
+Attributes may annotate top-level declarations (functions, structs, enums, globals) and local variable / structural binding declarations. Attribute arguments support positional and named (`field: value` or `field = value`) compile-time constant expressions (literals, unary `-/+/!`, enum members, and nested `[[attribute]]` struct literals). Schema lookup falls back case-insensitively and underscore-insensitively.
 
-The language currently does not promise:
+### 7.2 Reflection API (`std.reflect.attributes`)
+Importing `std.reflect.attributes` exposes `__reflect_all_attributes()` wrapped in:
+- `Reflect::get_attributes()` -> `List<Reflect::AttributeInfo>`
+- `Reflect::get_attributes(Reflect::Attribute query)` -> filtered `List<Reflect::AttributeInfo>`
+- `Reflect::AttributeInfo` fields: `name`, `target_name`, `is_function`, `function_ptr` (`void*`), `data` (`Reflect::Value`).
+- `Reflect::Value` dynamically tags `Null`, `Bool`, `Int`, `Float`, `String`, and `Object` (`has`, `get`, `get_opt`, `keys`, `size`, `as_int_or`, `as_string_or`, etc.).
 
-- memory safety, ownership checking, null safety, or lifetime analysis for raw pointers and slices;
-- automatic array bounds checking or checked casts;
-- a fixed cross-platform ABI or fixed widths for target-dependent scalar types;
-- tagged-union semantics, stable hash/equality for arbitrary object representations, or automatic hashing for every user type;
-- complete overload resolution or universal generic inference in underconstrained expressions;
-- a complete package manager, project build graph, native header discovery, or stable multi-translation-unit ABI;
-- a production-grade LSP implementation or compatibility guarantees for standard-library APIs.
+---
 
-Use explicit types and casts at FFI boundaries, handle all `Result` values, pair raw allocations with their matching deallocator, and run generated programs under the target C++ toolchain. Changes to parser, type checker, code generator, or standard library should be accompanied by tests that transpile, compile, and execute representative programs.
+## 8. Memory Model, C/C++ Interop, and Standard Library Overview
 
-## 10. Maturity assessment
+### 8.1 Memory Management Options
+1. **Stack / Value Types**: Structs, fixed arrays, `Path`, `StringBuilder`, `Rng`, `Vec2`/`Vec3`, `Rect`.
+2. **Reference-Counted (`Box<T>`)**: Nullable `std::shared_ptr<T>` with optional custom deleters (`Box<T>::new(deleter)`, `Box<T>::adopt(ptr, deleter)`, `Box<T>::array(n)`).
+3. **Explicit Manual Ownership (`std.memory.owned`)**: `Owned<T>` (`ptr`, `count`) released via `.release()`, `.take()`, or `std::memory::release(&owned)`.
+4. **Raw Pointers & Slices (`T*`, `T[]`)**: Zero runtime checks; lifetime and bounds safety are programmer responsibilities.
 
-**Rating: 5.5/10 as a language implementation; 7/10 as an experimental compiler prototype.** Glang has a broad and useful foundation—generics, associated aliases, contextual inference, collections, C interoperability, and a working C++ backend—but its memory and lifetime model, diagnostics, generic edge cases, portability guarantees, and build workflow are not yet mature. The highest-value improvements are stronger automated conformance testing across C++ toolchains, compiler-side diagnostics instead of generated-C++ failures, explicit lifetime/ownership rules, more complete contextual inference and overload resolution, and a stable project/dependency build system.
+### 8.2 C and C++ Interoperability
+- `[[extern]]` declares external symbols; add `c_abi` (`[[extern, c_abi]]`) for `extern "C"` linkage.
+- `[[cpp_include("header.hpp")]]` injects `#include "header.hpp"` into generated C++.
+- `[[link_name("native_sym")]]` maps a Glang declaration (including namespaced names) to a specific native symbol name.
+- Native C callbacks can be passed via `R (*)(Args)` function pointer types and `c_abi` wrappers.
+
+### 8.3 Standard Library Modules (`std/`)
+- **`std.io.print`, `std.io.error`**: `print` / `println` (type-safe `<T...>` format strings + `String`/`const char*`/`T` overloads), `eprint`/`eprintln`, `printf`, `puts`.
+- **`std.string` / `std.string.string` / `std.string.format`**: SSO + Copy-On-Write `String` (`+`, `==`, `!=`, `format<T...>`, `StringIterator`), `StringBuilder` (fixed `char[2048]` buffer), `trim`, `split`/`SplitView`/`join`, `pad`, `replace`, `parse`, `search`, `count`.
+- **`std.container`**: `List<T>` (`Box<T>`-backed dynamic array; copies share storage unless `.clone()` is called), `Set<T>`, `Stack<T>`, `Queue<T>`, `Pair<T, U>`, `BitSet`, `Heap<T>`.
+- **`std.algo` & `std.iter`**: `Iterator<T>`, `range`, `zip`, `sort`, `search`, `aggregate`, and `std.algo.lazy.seq` (`Lazy<T>` pull-based pipelines: `map`, `filter`, `take`, `drop`, `flat_map`, `enumerate`, `fold`, `reduce`, `to_list`).
+- **`std.option` & `std.result`**: `std::Option<T>` (`std::some`, `std::none`) and `Result<T>` (`std::ok`, `std::error`, `is_ok`, `is_error`, `?`, `??`, `unwrap`, `unwrap_or`, `unwrap_safe`).
+- **`std.fs`**: `Path` (`/` and `+` operators, `char[1024]`), `std.fs.read`, `std.fs.write`.
+- **`std.time`**: Proleptic Gregorian `Date`, millisecond-precision `TimeOfDay`, `DateTime`, signed `Duration`, and `Clock` (`DateTime::now`, `Date::today`, `Clock::epoch_seconds`); ISO 8601/RFC 3339 parsing and formatting, `strftime`-style `%` formatting, epoch conversions, calendar arithmetic, and fixed-offset helpers.
+- **`std.encoding`, `std.hash`, `std.math`, `std.geom`, `std.reflect.attributes`, `std.cui`**: Hex/Base64, FNV-1a/djb2, C math + xorshift64 `Rng`, `Vec2`/`Vec3`/`Rect`, attribute reflection, and CUI 1.4.0 bindings.
+
+---
+
+## 9. Known Compiler Caveats, Quirks, and Drifted Tests
+
+This section records verified discrepancies between the compiler, standard library, and test suite on `master`:
+
+1. **Permissive `isAssignable` Type Checking (`TypeChecker.cpp`)**:
+   - Any source type can assign to `void*` (not restricted to pointer types).
+   - Any two pointer types (`T*` and `U*`) are mutually assignable without a cast.
+   - Any array `T[N]` or slice `T[]` assigns to any pointer `U*` without verifying element-type compatibility.
+   - `bool` is treated as an integer type, and numeric types convert mutually without explicit cast errors (deferring some incompatibilities to `g++`, which runs with `-fpermissive`).
+2. **`[user_literal]` vs `[userLiteral]` Bug**: `isBuiltInAttributeName` accepts both `user_literal` and `userLiteral`, and error messages print `[userLiteral]`, yet `hasAttribute(..., "user_literal")` is the only spelling recognized during checking and overload selection.
+3. **`std.string.string` SSO Capacity / Boundary Discrepancies**:
+   - Comments in `std/string/string.g` and `tests/90_stdlib_string.g` describe an inline capacity of 255/256 bytes, while `SSO_CAPACITY` and `char[40] sso` use 40 bytes.
+   - `String::push(String*, char)` grows only when `self.length >= self.capacity` (40) and then writes `buffer[self.length] = '\0'` at index 40, creating an off-by-one write past `sso[39]`.
+   - `String::detach` copies `self.length` bytes without copying the trailing NUL terminator (`+ 1`).
+4. **`std.result` Naming Drift in Older Tests**: `std/result.g` defines `is_ok` and `is_error` (not `is_err` or `isErr`). Tests `45`, `50`, `51`, `53`, `62`, and `76` (plus older `std.fs.read_to_string` return assumptions of `Result<Owned<char>>` vs current `Result<String>`) contain stale pre-refactor calls.
+5. **Stale Import & Return Type in `std/`**:
+   - `std/container/lazy.g` imports `std.container.sequence`, whereas the active lazy module on `master` is `std.algo.lazy.seq`.
+   - `std/algo/range.g` (`to_reduced`) declares return type `List<T>` instead of `T`.
+6. **Build Script & Repository Notes (`nob.cpp`)**: `tools/test-runner.cpp` is referenced by `nob.cpp` but absent from the repository; on POSIX, `nob.cpp` constructs `HOME + "./local/include"` instead of `"/.local/include"`.
+
+---
+
+## 10. Non-Guarantees Summary
+Glang currently does **not** guarantee memory/lifetime safety for raw pointers or slices, automatic bounds checking, checked casts, tagged unions, exhaustive `switch` / `if`-expression checks, complete constraint-based generic inference, or a stable cross-module C++ ABI. Pair manual `Owned<T>` / raw allocations with explicit cleanup, validate `Result`/`Option` before unwrapping, and run generated binaries under the target toolchain.

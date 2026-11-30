@@ -53,3 +53,5 @@
 [18-11-2026]: Added CUI bindings in `std/cui.g` for yappatronics' C99 immediate-mode UI library, including mirrored C layout/options structs, app/window and core widget `_ex` APIs, and `std::cui` size/color/app-desc helpers; vendored CUI 1.4.0 under `third_party/cui`.
 [18-11-2026]: Added `examples/cui/hello.g` plus a Windows build/smoke script and regression test 87; the example exercises switches, checkboxes, sliders, text input, buttons, cards, badges, progress, and toasts through the Glang binding.
 
+[30-11-2026]: Added std.time (std/time.g) with proleptic Gregorian Date, TimeOfDay, DateTime, signed Duration, and Clock, plus ISO 8601/RFC 3339 parsing and formatting, strftime-style formatting, epoch conversions, calendar arithmetic, and fixed-offset helpers.
+[30-11-2026]: Added regression test 96 for std.time covering leap days, field normalization, sub-second precision, offset normalization, formatting, and the wall clock.

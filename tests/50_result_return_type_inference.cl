@@ -9,12 +9,12 @@ Result<int> failedInt() {
 
 void main() {
   auto failure = failedInt();
-  if (!failure.isErr()) {
+  if (!failure.is_error()) {
     return;
   }
 
   auto ownedResult = "Glang".toOwned();
-  if (ownedResult.isErr()) {
+  if (ownedResult.is_error()) {
     return;
   }
 
@@ -30,7 +30,7 @@ void main() {
   }
 
   auto allocated = std::memory::fromValue(7);
-  if (allocated.isErr()) {
+  if (allocated.is_error()) {
     return;
   }
 
@@ -41,7 +41,7 @@ void main() {
   std::memory::release(&ownedInt);
 
   auto ownedArrayResult = std::memory::allocateOwned<int>(2);
-  if (ownedArrayResult.isErr()) {
+  if (ownedArrayResult.is_error()) {
     return;
   }
   auto ownedArray = ownedArrayResult.unwrap();
@@ -60,7 +60,7 @@ void main() {
   }
   raw[0] = 'a';
   auto adoptedResult = std::memory::fromPtr(raw, 4);
-  if (adoptedResult.isErr()) {
+  if (adoptedResult.is_error()) {
     free(raw as void*);
     return;
   }
@@ -72,7 +72,7 @@ void main() {
   std::memory::release(&adopted);
 
   auto duplicateResult = std::string::dup("copy");
-  if (duplicateResult.isErr()) {
+  if (duplicateResult.is_error()) {
     return;
   }
   auto duplicate = duplicateResult.unwrap();
