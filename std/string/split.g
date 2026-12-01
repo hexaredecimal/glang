@@ -35,6 +35,8 @@ int std::string::split::count(const char* text, char delimiter) =>
     count_text(text, delimiter);
 int count(const char* text, char delimiter) =>
     count_text(text, delimiter);
+int split_count(const char* text, char delimiter) =>
+    count_text(text, delimiter);
 
 /// Create a view for iterating the delimiter-separated segments of `text`.
 SplitView SplitView::new(const char* text, char delimiter) {
@@ -54,6 +56,8 @@ SplitView SplitView::new(const char* text, char delimiter) {
 }
 
 SplitView std::string::split::view(const char* text, char delimiter) =>
+    SplitView::new(text, delimiter);
+SplitView split_view(const char* text, char delimiter) =>
     SplitView::new(text, delimiter);
 
 /// Return the next segment as (pointer, length, found). `found` is false once
@@ -77,6 +81,8 @@ SplitView std::string::split::view(const char* text, char delimiter) =>
 }
 
 (const char*, int, bool) std::string::split::next(SplitView* view) =>
+    next(view);
+(const char*, int, bool) split_next(SplitView* view) =>
     next(view);
 
 /// Split `text` into independently owned `String` segments. The input is not
@@ -107,28 +113,65 @@ List<String> std::string::split::segments(const char* text,
 List<String> String::split(String* self, char delimiter) =>
     split(String::c_str(self), delimiter);
 
-/// Join a list of borrowed strings into a fixed-capacity StringBuilder.
-StringBuilder join(List<char*> parts, const char* separator) {
-    StringBuilder result = StringBuilder::new();
-    for (int index = 0; index < parts.length; index = index + 1) {
-        if (index > 0) {
-            result = builder_append_text(result, separator);
+/// Split `text` into lines, stripping trailing `\r` from `\r\n`.
+/// A trailing newline at the very end does not produce a spurious empty line.
+List<String> lines(const char* text) {
+    List<String> result = List<String>::new();
+    if (text == nullptr || text[0] == '\0') {
+        return result;
+    }
+    int len = std::string::length(text) as int;
+    int start = 0;
+    for (int index = 0; index < len; index = index + 1) {
+        if (text[index] == '\n') {
+            int end = index;
+            if (end > start && text[end - 1] == '\r') {
+                end = end - 1;
+            }
+            result.push_back(String::from(text + start, (end - start) as ulong));
+            start = index + 1;
         }
-        result = builder_append_text(result, parts[index]);
+    }
+    if (start < len) {
+        int end = len;
+        if (end > start && text[end - 1] == '\r') {
+            end = end - 1;
+        }
+        result.push_back(String::from(text + start, (end - start) as ulong));
     }
     return result;
 }
 
-/// Join a list of owned strings into a fixed-capacity StringBuilder.
+List<String> String::lines(String* self) => lines(String::c_str(self));
+
+/// Join a list of borrowed strings into an unbounded StringBuilder.
+StringBuilder join(List<char*> parts, const char* separator) {
+    StringBuilder result = StringBuilder::new();
+    for (int index = 0; index < parts.length; index = index + 1) {
+        if (index > 0) {
+            result.push(separator);
+        }
+        result.push(parts[index]);
+    }
+    return result;
+}
+
+/// Join a list of owned strings into an unbounded StringBuilder.
 StringBuilder join(List<String> parts, const char* separator) {
     StringBuilder result = StringBuilder::new();
     for (int index = 0; index < parts.length; index = index + 1) {
         if (index > 0) {
-            result = builder_append_text(result, separator);
+            result.push(separator);
         }
-        result = builder_append_text(result, parts[index].c_str());
+        result.push(parts[index]);
     }
     return result;
+}
+
+/// Join a list of owned strings directly into an owned `String`.
+String join_strings(List<String> parts, const char* separator) {
+    StringBuilder result = join(parts, separator);
+    return result.build();
 }
 
 StringBuilder std::string::split::join(List<char*> parts,
@@ -149,12 +192,10 @@ StringBuilder join(SplitView view, const char* separator) {
             break;
         }
         if (!first) {
-            result = builder_append_text(result, separator);
+            result.push(separator);
         }
         first = false;
-        for (int index = 0; index < length; index = index + 1) {
-            result = builder_append_char(result, segment[index]);
-        }
+        result.append_bytes(segment, length as ulong);
     }
     return result;
 }
