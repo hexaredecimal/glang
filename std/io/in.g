@@ -1,12 +1,9 @@
-
 import std.fs.stds;
+import std.io.print;
 import std.string.conv;
 import std.string.string;
+import std.string.builder;
 import std.result;
-
-
-[[extern]]
-int scanf(const char* fmt, void* ...);
 
 [[extern]]
 int getc(File* fp);
@@ -15,22 +12,67 @@ int getc(File* fp);
 int getchar();
 
 struct StdinData {
-    char[4096] buffer;
-}
-// TODO: Wrap this in Result<T> to handle the error cases
-// TODO:  Note that scanf returns result <= 0 when an error happend
-// TODO: Rewrite this function to be safe and use String instead of a fixed buffer.
-Result<StdinData> readIn(const char* message) {
-    message.print();
-    auto out = StdinData{};
-    if (scanf(" %4095[^\n]", &out.buffer) <= 0) {
-        return std::error("Failed to read from stdin");
-    }
-    return std::ok(out);
+    String text;
 }
 
-double to_double(StdinData* data) => (&data.buffer[0]).to_double();
-float to_float(StdinData* data) => (&data.buffer[0]).to_double() as float;
-long to_long(StdinData* data) => (&data.buffer[0]).to_long();
-int to_int(StdinData* data) => (&data.buffer[0]).to_int();
-String to_string(StdinData* data) => String::from(data.buffer, data.buffer.length);
+/// Read an entire line of arbitrary length from stdin into a `String`, stripping
+/// trailing `\r` / `\n`. Returns an error on EOF with no characters read.
+Result<String> read_line() {
+    StringBuilder sb = StringBuilder::new();
+    bool sawAny = false;
+    while (true) {
+        int ch = getc(File::StdIn);
+        if (ch < 0) {
+            break;
+        }
+        sawAny = true;
+        if (ch == ('\n' as int)) {
+            break;
+        }
+        if (ch != ('\r' as int)) {
+            sb.push(ch as char);
+        }
+    }
+    if (!sawAny) {
+        return std::error("Failed to read line from stdin (EOF)");
+    }
+    return std::ok(sb.build());
+}
+
+Result<String> read_line(const char* prompt) {
+    if (prompt != nullptr) {
+        prompt.print();
+    }
+    return read_line();
+}
+
+/// Read all remaining bytes from stdin into a `String` (no fixed limit).
+Result<String> read_all() {
+    StringBuilder sb = StringBuilder::new();
+    while (true) {
+        int ch = getc(File::StdIn);
+        if (ch < 0) {
+            break;
+        }
+        sb.push(ch as char);
+    }
+    return std::ok(sb.build());
+}
+
+/// Prompt and read a line of arbitrary length from stdin wrapped in `StdinData`.
+Result<StdinData> read_in(const char* message) {
+    if (message != nullptr) {
+        message.print();
+    }
+    auto lineRes = read_line();
+    if (lineRes.is_err()) {
+        return std::error("Failed to read from stdin");
+    }
+    return std::ok(StdinData{lineRes.unwrap()});
+}
+
+double to_double(StdinData* data) => data.text.c_str().to_double();
+float to_float(StdinData* data) => data.text.c_str().to_double() as float;
+long to_long(StdinData* data) => data.text.c_str().to_long();
+int to_int(StdinData* data) => data.text.c_str().to_int();
+String to_string(StdinData* data) => data.text.clone();
