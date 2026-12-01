@@ -1,54 +1,58 @@
 import std.fs.prelude;
+import std.string.string;
+import std.string.builder;
 import std.string.search;
 import std.string.len;
 
-/// A fixed-capacity, value-type filesystem path. Paths longer than the
-/// capacity are truncated. Copying a Path copies its buffer.
+/// A dynamically sized filesystem path backed by `String` (`Box<char>` + SSO),
+/// with no fixed length limit. Value copies are cheap via copy-on-write.
 struct Path {
-    char[1024] data;
-    int length;
+    String data;
 }
 
 /// Construct a Path from a C string. `null` produces an empty path.
-Path Path::new(const char* text) {
-    Path result;
-    result.length = 0;
-    result.data[0] = '\0';
-    if (text == nullptr) {
-        return result;
-    }
-    int index = 0;
-    while (text[index] != '\0' && index < 1023) {
-        result.data[index] = text[index];
-        index = index + 1;
-    }
-    result.data[index] = '\0';
-    result.length = index;
-    return result;
-}
+Path Path::new(const char* text) => Path{String::from(text)};
 
+Path Path::from(String text) => Path{text.clone()};
+
+Path make_path(const char* text) => Path::new(text);
+Path to_path(const char* text) => Path::new(text);
 Path std::fs::make_path(const char* text) => Path::new(text);
 Path std::fs::to_path(const char* text) => Path::new(text);
 
 /// Pointer to the Path's NUL-terminated buffer. The pointer is valid while
 /// the Path value remains alive and unmodified.
-const char* path_c_str(Path* path) => &path.data[0];
+const char* path_c_str(Path* path) {
+    if (path == nullptr) {
+        return "";
+    }
+    return path.data.c_str();
+}
 
 const char* c_str(Path* path) => path_c_str(path);
+const char* to_string(Path* path) => path_c_str(path);
 const char* std::fs::c_str(Path* path) => path_c_str(path);
+String to_owned(Path* path) {
+    if (path == nullptr) {
+        return String::new();
+    }
+    return path.data.clone();
+}
 
-int path_length(Path path) => path.length;
-int len(Path path) => path.length;
-int length(Path path) => path.length;
+int path_length(Path path) => path.data.size();
+int len(Path path) => path.data.size();
+int length(Path path) => path.data.size();
 
-bool path_is_empty(Path path) => path.length == 0;
-bool is_empty(Path path) => path.length == 0;
+bool path_is_empty(Path path) => path.data.is_empty();
+bool is_empty(Path path) => path.data.is_empty();
 
 bool path_ends_with_separator(Path path) {
-    if (path.length == 0) {
+    int n = path.data.size();
+    if (n == 0) {
         return false;
     }
-    char last = path.data[path.length - 1];
+    const char* raw = path.data.c_str();
+    char last = raw[n - 1];
     return last == '/' || last == '\\';
 }
 
@@ -64,14 +68,9 @@ Path append_path(Path path, const char* text) {
     if (text == nullptr) {
         return path;
     }
-    int index = 0;
-    while (text[index] != '\0' && path.length < 1023) {
-        path.data[path.length] = text[index];
-        path.length = path.length + 1;
-        index = index + 1;
-    }
-    path.data[path.length] = '\0';
-    return path;
+    Path result = Path{path.data.clone()};
+    result.data.push(text);
+    return result;
 }
 
 Path std::fs::append_path(Path path, const char* text) => append_path(path, text);
@@ -84,51 +83,43 @@ Path join_path(const char* left, const char* right) {
         return result;
     }
     bool needSeparator =
-        result.length > 0 && !path_ends_with_separator(result) &&
+        !result.data.is_empty() && !path_ends_with_separator(result) &&
         !path_starts_with_separator(right);
     if (needSeparator) {
-        result.data[result.length] = '/';
-        result.length = result.length + 1;
+        result.data.push('/');
     }
-    return append_path(result, right);
+    result.data.push(right);
+    return result;
 }
 
 Path std::fs::join_path(const char* left, const char* right) => join_path(left, right);
+Path Path::join(Path* self, const char* right) => join_path(path_c_str(self), right);
 
 /// Remove the last component. Roots such as "/" and "C:/" are preserved.
 Path parent_path(Path path) {
-    int end = path.length - 1;
-    while (end >= 0 &&
-           (path.data[end] == '/' || path.data[end] == '\\')) {
+    int n = path.data.size();
+    const char* raw = path.data.c_str();
+    int end = n - 1;
+    while (end >= 0 && (raw[end] == '/' || raw[end] == '\\')) {
         end = end - 1;
     }
     int split = end;
-    while (split >= 0 && path.data[split] != '/' && path.data[split] != '\\') {
+    while (split >= 0 && raw[split] != '/' && raw[split] != '\\') {
         split = split - 1;
     }
     if (split < 0) {
-        if (path.length >= 2 && path.data[1] == ':') {
-            path.length = 2;
-            path.data[2] = '\0';
-        } else {
-            path.length = 0;
-            path.data[0] = '\0';
+        if (n >= 2 && raw[1] == ':') {
+            return Path{String::from(raw, 2)};
         }
-        return path;
+        return Path{String::new()};
     }
     if (split == 0) {
-        path.length = 1;
-        path.data[1] = '\0';
-        return path;
+        return Path{String::from(raw, 1)};
     }
-    if (split == 2 && path.data[1] == ':') {
-        path.length = 3;
-        path.data[3] = '\0';
-        return path;
+    if (split == 2 && raw[1] == ':') {
+        return Path{String::from(raw, 3)};
     }
-    path.length = split;
-    path.data[split] = '\0';
-    return path;
+    return Path{String::from(raw, split as ulong)};
 }
 
 Path std::fs::parent_path(Path path) => parent_path(path);
@@ -136,25 +127,22 @@ Path parent(Path path) => parent_path(path);
 
 /// Collapse repeated separators and convert backslashes to forward slashes.
 Path normalize_path(Path path) {
-    int readIndex = 0;
-    int writeIndex = 0;
-    while (readIndex < path.length) {
-        char current = path.data[readIndex];
+    int n = path.data.size();
+    const char* raw = path.data.c_str();
+    StringBuilder sb = StringBuilder::with_capacity(n);
+    bool prevSlash = false;
+    for (int i = 0; i < n; i = i + 1) {
+        char current = raw[i];
         if (current == '\\') {
             current = '/';
         }
-        if (current == '/' && writeIndex > 0 &&
-            path.data[writeIndex - 1] == '/') {
-            readIndex = readIndex + 1;
+        if (current == '/' && prevSlash) {
             continue;
         }
-        path.data[writeIndex] = current;
-        writeIndex = writeIndex + 1;
-        readIndex = readIndex + 1;
+        sb.push(current);
+        prevSlash = current == '/';
     }
-    path.length = writeIndex;
-    path.data[writeIndex] = '\0';
-    return path;
+    return Path{sb.build()};
 }
 
 Path std::fs::normalize_path(Path path) => normalize_path(path);
@@ -162,13 +150,15 @@ Path normalize(Path path) => normalize_path(path);
 
 /// True for "/root", "\\server", or "C:..." style paths.
 bool path_is_absolute(Path path) {
-    if (path.length == 0) {
+    int n = path.data.size();
+    if (n == 0) {
         return false;
     }
-    if (path.data[0] == '/' || path.data[0] == '\\') {
+    const char* raw = path.data.c_str();
+    if (raw[0] == '/' || raw[0] == '\\') {
         return true;
     }
-    return path.length >= 2 && path.data[1] == ':';
+    return n >= 2 && raw[1] == ':';
 }
 
 bool std::fs::is_absolute(Path path) => path_is_absolute(path);
@@ -177,31 +167,33 @@ bool is_absolute(Path path) => path_is_absolute(path);
 /// Replace the extension of the final component. `extension` may include the
 /// leading dot or omit it; an empty extension removes the existing suffix.
 Path with_extension(Path path, const char* extension) {
-    int nameStart = path.length - 1;
-    while (nameStart >= 0 && path.data[nameStart] != '/' &&
-           path.data[nameStart] != '\\') {
+    int n = path.data.size();
+    const char* raw = path.data.c_str();
+    int nameStart = n - 1;
+    while (nameStart >= 0 && raw[nameStart] != '/' && raw[nameStart] != '\\') {
         nameStart = nameStart - 1;
     }
     nameStart = nameStart + 1;
 
     int dot = -1;
-    for (int index = nameStart; index < path.length; index = index + 1) {
-        if (path.data[index] == '.') {
+    for (int index = nameStart; index < n; index = index + 1) {
+        if (raw[index] == '.') {
             dot = index;
         }
     }
+    int baseLen = n;
     if (dot > nameStart) {
-        path.length = dot;
-        path.data[dot] = '\0';
+        baseLen = dot;
     }
 
-    if (extension == nullptr || extension[0] == '\0') {
-        return path;
+    String out = String::from(raw, baseLen as ulong);
+    if (extension != nullptr && extension[0] != '\0') {
+        if (extension[0] != '.') {
+            out.push('.');
+        }
+        out.push(extension);
     }
-    if (extension[0] != '.') {
-        path = append_path(path, ".");
-    }
-    return append_path(path, extension);
+    return Path{out};
 }
 
 Path std::fs::with_extension(Path path, const char* extension) =>
@@ -243,6 +235,14 @@ Path `+`(Path left, const char* suffix) => append_path(left, suffix);
 [[infix_operator]]
 Path `+`(Path left, Path suffix) =>
     append_path(left, path_c_str(&suffix));
+
+[[infix_operator]]
+bool `==`(Path left, Path right) =>
+    std::string::equals(left.data.c_str(), right.data.c_str());
+
+[[infix_operator]]
+bool `!=`(Path left, Path right) =>
+    !std::string::equals(left.data.c_str(), right.data.c_str());
 
 /// Final component of a path. The result points into `path`; it is not a
 /// newly allocated string.
@@ -292,4 +292,3 @@ const char* file_name(const char* path) => std::fs::file_name(path);
 const char* extension(const char* path) => std::fs::extension(path);
 bool has_extension(const char* path, const char* extension) =>
     std::fs::has_extension(path, extension);
-Path to_path(const char* text) => Path::new(text);
