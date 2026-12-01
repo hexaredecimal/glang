@@ -102,7 +102,8 @@ void String::detach(String* self) {
     Box<char> copy = Box<char>::array((self.capacity as ulong) + 1);
     const char* source = &(*self.buffer);
     char* destination = &(*copy);
-    std::memory::memcpy(destination, source, self.length);
+    std::memory::memcpy(destination, source, self.length as size_t);
+    destination[self.length as int] = '\0';
     self.buffer = copy;
 }
 
@@ -127,7 +128,6 @@ void String::reserve(String* self, int capacity) {
     if (capacity <= self.capacity as int) {
         return;
     }
-    // "Reserve".println();
     int next = self.capacity as int;
     if (next < 16) {
         next = 16;
@@ -142,14 +142,9 @@ void String::reserve(String* self, int capacity) {
     Box<char> nextStorage = Box<char>::array((next as ulong) + 1);
     const char* source = String::c_str(self);
     char* destination = &(*nextStorage);
-    uint index = 0;
-    /*while (index < self.length) {
-        destination[index] = source[index];
-        index = index + 1;
-    }*/
-    std::memory::memcpy(destination, source, self.length);
-    destination[self.length] = '\0';
-    std::memory::memset(self.sso, 0, self.sso.length);
+    std::memory::memcpy(destination, source, self.length as size_t);
+    destination[self.length as int] = '\0';
+    std::memory::memset(self.sso, 0, self.sso.length as size_t);
     self.buffer = nextStorage;
     self.capacity = next as uint;
 }
@@ -168,9 +163,9 @@ void String::push(String* self, char value) {
         String::reserve(self, next);
     }
     char* buffer = String::data(self);
-    buffer[self.length] = value;
-    self.length = self.length + 1;
-    buffer[self.length] = '\0';
+    buffer[self.length as int] = value;
+    self.length = ((self.length as int) + 1) as uint;
+    buffer[self.length as int] = '\0';
 }
 
 /// Append a NUL-terminated string.
@@ -197,18 +192,22 @@ void String::push(String* self, const char* value, ulong count) {
         self.capacity = std::string::SSO_CAPACITY as uint;
         self.sso[0] = '\0';
     }
-    uint required = self.length + (actual as uint);
+    uint required = ((self.length as int) + (actual as int)) as uint;
     if (required > self.capacity) {
         String::reserve(self, required as int);
     }
     char* buffer = String::data(self);
-    uint offset = 0;
-    while (offset < (actual as uint)) {
-        buffer[self.length + offset] = value[offset];
-        offset = offset + 1;
-    }
+    std::memory::memcpy(buffer + (self.length as int), value, actual as size_t);
     self.length = required;
-    buffer[self.length] = '\0';
+    buffer[self.length as int] = '\0';
+}
+
+/// Append another String.
+void String::push(String* self, String value) {
+    if (value.length == 0) {
+        return;
+    }
+    String::push(self, value.c_str(), value.length as ulong);
 }
 
 /// Alias for `push`.
@@ -217,6 +216,8 @@ void String::append(String* self, const char* value) =>
     String::push(self, value);
 void String::append(String* self, const char* value, ulong count) =>
     String::push(self, value, count);
+void String::append(String* self, String value) =>
+    String::push(self, value);
 
 /// Remove every character while keeping the current capacity.
 void String::clear(String* self) {
@@ -233,13 +234,40 @@ String String::clone(String* self) {
     String result = String::with_capacity(self.length as int);
     char* destination = result.data();
     const char* source = String::c_str(self);
-    uint index = 0;
-    while (index < self.length) {
-        destination[index] = source[index];
-        index = index + 1;
-    }
-    destination[self.length] = '\0';
+    std::memory::memcpy(destination, source, self.length as size_t);
+    destination[self.length as int] = '\0';
     result.length = self.length;
+    return result;
+}
+
+/// Extract a substring starting at `start` with up to `count` bytes.
+String String::substring(String* self, int start, int count) {
+    int total = self.length as int;
+    if (start < 0) {
+        start = 0;
+    }
+    if (start >= total || count <= 0) {
+        return String::new();
+    }
+    int avail = total - start;
+    int take = count;
+    if (take > avail) {
+        take = avail;
+    }
+    return String::from(String::c_str(self) + start, take as ulong);
+}
+
+/// Repeat this string `count` times into a new `String`.
+String String::repeat(String* self, int count) {
+    if (count <= 0 || self.length == 0) {
+        return String::new();
+    }
+    int unit = self.length as int;
+    String result = String::with_capacity(unit * count);
+    const char* src = String::c_str(self);
+    for (int i = 0; i < count; i = i + 1) {
+        result.push(src, unit as ulong);
+    }
     return result;
 }
 
@@ -254,7 +282,7 @@ bool String::equals(String* self, const char* other) {
         if (text[index] != other[index]) {
             return false;
         }
-        index = index + 1;
+        index = ((index as int) + 1) as uint;
     }
     return index == self.length && other[index] == '\0';
 }
@@ -276,7 +304,7 @@ int String::compare(String* self, const char* other) {
         if (text[index] > other[index]) {
             return 1;
         }
-        index = index + 1;
+        index = ((index as int) + 1) as uint;
     }
     if (index == self.length && other[index] == '\0') {
         return 0;
@@ -368,6 +396,9 @@ String `+`(const char* left, const char* right) {
     auto rhs = String::from(right);
     return lhs + rhs;
 }
+
+[[infix_operator]]
+bool `==`(String left, String right) => left.equals(right.c_str());
 
 [[infix_operator]]
 bool `==`(String left, const char* right) => left.equals(right);
