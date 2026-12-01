@@ -1,4 +1,3 @@
-
 import std.string.prelude;
 import std.string.len;
 import std.string.builder;
@@ -10,10 +9,14 @@ StringBuilder pad_left(const char* text, int width, char fill) {
         return result;
     }
     int length = text.length() as int;
-    for (int count = length; count < width; count = count + 1) {
-        result = builder_append_char(result, fill);
+    if (width > length) {
+        result.reserve(width);
+        for (int count = length; count < width; count = count + 1) {
+            result.push(fill);
+        }
     }
-    return builder_append_text(result, text);
+    result.push(text);
+    return result;
 }
 
 StringBuilder pad_start(const char* text, int width, char fill) =>
@@ -21,13 +24,18 @@ StringBuilder pad_start(const char* text, int width, char fill) =>
 
 /// Pad `text` on the right to `width` bytes with `fill`.
 StringBuilder pad_right(const char* text, int width, char fill) {
-    StringBuilder result = builder_from(text);
     if (text == nullptr) {
-        return result;
+        return StringBuilder::new();
     }
     int length = text.length() as int;
+    int cap = length;
+    if (width > cap) {
+        cap = width;
+    }
+    StringBuilder result = StringBuilder::with_capacity(cap);
+    result.push(text);
     for (int count = length; count < width; count = count + 1) {
-        result = builder_append_char(result, fill);
+        result.push(fill);
     }
     return result;
 }
@@ -46,14 +54,15 @@ StringBuilder pad_center(const char* text, int width, char fill) {
     if (length >= width) {
         return builder_from(text);
     }
+    result.reserve(width);
     int leftPadding = (width - length) / 2;
     int rightPadding = width - length - leftPadding;
     for (int count = 0; count < leftPadding; count = count + 1) {
-        result = builder_append_char(result, fill);
+        result.push(fill);
     }
-    result = builder_append_text(result, text);
+    result.push(text);
     for (int count = 0; count < rightPadding; count = count + 1) {
-        result = builder_append_char(result, fill);
+        result.push(fill);
     }
     return result;
 }
@@ -69,15 +78,13 @@ StringBuilder zfill(const char* text, int width) {
         return builder_from(text);
     }
     if (text[0] == '+' || text[0] == '-') {
-        StringBuilder result = StringBuilder::new();
-        result = builder_append_char(result, text[0]);
+        StringBuilder result = StringBuilder::with_capacity(width);
+        result.push(text[0]);
         int zeros = width - length;
         for (int count = 0; count < zeros; count = count + 1) {
-            result = builder_append_char(result, '0');
+            result.push('0');
         }
-        for (int count = 1; count < length; count = count + 1) {
-            result = builder_append_char(result, text[count]);
-        }
+        result.append_bytes(text + 1, (length - 1) as ulong);
         return result;
     }
     return pad_left(text, width, '0');
@@ -94,9 +101,7 @@ StringBuilder truncate_width(const char* text, int width) {
     if (width < limit) {
         limit = width;
     }
-    for (int index = 0; index < limit; index = index + 1) {
-        result = builder_append_char(result, text[index]);
-    }
+    result.append_bytes(text, limit as ulong);
     return result;
 }
 
@@ -106,8 +111,13 @@ StringBuilder repeat_text(const char* text, int count) {
     if (text == nullptr || count <= 0) {
         return result;
     }
+    int unit = text.length() as int;
+    if (unit == 0) {
+        return result;
+    }
+    result.reserve(unit * count);
     for (int index = 0; index < count; index = index + 1) {
-        result = builder_append_text(result, text);
+        result.push(text, unit as ulong);
     }
     return result;
 }
