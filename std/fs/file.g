@@ -1,5 +1,7 @@
 
 import std.fs.prelude;
+import std.memory.rc;
+import std.result;
 
 type File = FILE;
 
@@ -7,7 +9,8 @@ type Mode = const char*;
 
 Mode Mode::Write = "w";
 Mode Mode::Read = "r";
-Mode Mode::ReadAndWrite = "wr";
+Mode Mode::Append = "a";
+Mode Mode::ReadAndWrite = "r+";
 
 File File::new() => File{}
 
@@ -44,13 +47,57 @@ size_t fread(void* buffer, size_t elementSize, size_t elementCount,
 size_t fwrite(const void* buffer, size_t elementSize, size_t elementCount,
               File* fp);
 
-long get_size(const File* fp) {
-  fp.fseek(0, Seek::End);
-  defer fp.fseek(0, Seek::Reset);
-  return fp.ftell();
+[[extern, c_abi]]
+int fflush(File* fp);
+
+void close_boxed_file(File* fp) {
+  if (fp != nullptr) {
+    fclose(fp);
+  }
 }
 
-long std::file::get_Size(const File* fp) => fp.get_size();
+/// Adopt a raw `File*` into an RAII `Box<File>` that closes the file
+/// automatically when the last reference is dropped.
+Box<File> std::file::adopt_boxed(File* fp) {
+  if (fp == nullptr) {
+    return Box<File>{};
+  }
+  return Box<File>::adopt(fp, close_boxed_file);
+}
+
+/// Open a file wrapped in `Box<File>` so callers never have to call `fclose`
+/// manually.
+Result<Box<File>> std::file::open_boxed(const char* path, Mode mode) {
+  if (path == nullptr) {
+    return std::error("std::file::open_boxed: Path is null");
+  }
+  auto fp = fopen(path, mode);
+  if (fp == nullptr) {
+    return std::error("std::file::open_boxed: Failed to open file");
+  }
+  return std::ok(Box<File>::adopt(fp, close_boxed_file));
+}
+
+long get_size(File* fp) {
+  if (fp == nullptr) {
+    return -1;
+  }
+  long saved = fp.ftell();
+  fp.fseek(0, Seek::End);
+  long total = fp.ftell();
+  if (saved >= 0) {
+    fp.fseek(saved, Seek::Reset);
+  } else {
+    fp.fseek(0, Seek::Reset);
+  }
+  return total;
+}
+
+long get_size(Box<File> fp) => get_size(ptr(fp));
+
+long std::file::get_Size(File* fp) => fp.get_size();
+long std::file::get_size(File* fp) => fp.get_size();
+long std::file::get_size(Box<File> fp) => get_size(ptr(fp));
 
 bool std::fs::exists(const char* path) {
   if (path == nullptr) {
@@ -65,4 +112,3 @@ bool std::fs::exists(const char* path) {
 }
 
 bool file_exists(const char* path) => std::fs::exists(path);
-
