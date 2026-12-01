@@ -85,6 +85,6 @@ void reverse<T>(T[] elements) {
     }
 }
 
-List<T> to_mapped<T>(List<T> list, T (*fn)(T)) => std::algorithm::map(list, fn); 
-List<T> to_filtered<T>(List<T> list, bool (*fn)(T)) => std::algorithm::filter(list, fn); 
-List<T> to_reduced<T>(List<T> list, T (*fn)(T, T)) => std::algorithm::reduce<T>(list, fn); 
+List<T> map<T>(List<T> list, T (*fn)(T)) => std::algorithm::map(list, fn);
+List<T> filter<T>(List<T> list, bool (*fn)(T)) => std::algorithm::filter(list, fn);
+List<T> sreduce<T>(List<T> list, T (*fn)(T, T)) => std::algorithm::reduce<T>(list, fn); 
