@@ -1,6 +1,8 @@
-
 import std.encoding.prelude;
 import std.string.len;
+import std.string.string;
+import std.container.list;
+import std.result;
 
 /// Convert a value in 0..15 to a hexadecimal digit. Out-of-range values
 /// produce '0'. The input is clamped rather than rejected so callers can use
@@ -96,6 +98,55 @@ int hex_encode_impl(const char* text, char* output, int output_capacity,
     return needed;
 }
 
+/// Encode raw bytes as an owned `String` (lowercase or uppercase hex).
+String hex_encode_bytes_impl(const uchar* data, int length, bool uppercase) {
+    if (data == nullptr || length <= 0) {
+        return String::new();
+    }
+    int needed = length * 2;
+    String result = String::with_capacity(needed);
+    char* output = result.data();
+    int target = 0;
+    for (int i = 0; i < length; i = i + 1) {
+        int value = data[i] as int;
+        output[target] = hex_digit(value / 16, uppercase);
+        output[target + 1] = hex_digit(value % 16, uppercase);
+        target = target + 2;
+    }
+    output[needed] = '\0';
+    result.length = needed as uint;
+    return result;
+}
+
+String std::encoding::hex_encode_bytes(const uchar* data, int length) =>
+    hex_encode_bytes_impl(data, length, false);
+
+String std::encoding::hex_encode_bytes_upper(const uchar* data, int length) =>
+    hex_encode_bytes_impl(data, length, true);
+
+String std::encoding::hex_encode(const char* text) {
+    if (text == nullptr) {
+        return String::new();
+    }
+    return hex_encode_bytes_impl(text as const uchar*, text.length() as int, false);
+}
+
+String std::encoding::hex_encode_upper(const char* text) {
+    if (text == nullptr) {
+        return String::new();
+    }
+    return hex_encode_bytes_impl(text as const uchar*, text.length() as int, true);
+}
+
+String std::encoding::hex_encode(String text) =>
+    hex_encode_bytes_impl(text.c_str() as const uchar*, text.size(), false);
+
+String hex_encode(const char* text) => std::encoding::hex_encode(text);
+String hex_encode_upper(const char* text) => std::encoding::hex_encode_upper(text);
+String hex_encode(String text) => std::encoding::hex_encode(text);
+String hex_encode_bytes(const uchar* data, int length) =>
+    std::encoding::hex_encode_bytes(data, length);
+
 /// Encode the bytes of `text` as lowercase hexadecimal. The output buffer is
 /// NUL-terminated when it fits. Returns the number of characters written, or
 /// -1 when the buffer is too small or an argument is null.
@@ -148,3 +199,64 @@ int std::encoding::hex_decode(const char* text, char* output,
 
 int hex_decode(const char* text, char* output, int output_capacity) =>
     std::encoding::hex_decode(text, output, output_capacity);
+
+/// Decode hexadecimal text into an owned `String` (Box-managed).
+Result<String> std::encoding::hex_decode(const char* text) {
+    if (text == nullptr) {
+        return std::error("hex_decode: Input is null");
+    }
+    int length = text.length() as int;
+    if (length % 2 != 0) {
+        return std::error("hex_decode: Input length must be even");
+    }
+    int needed = length / 2;
+    String result = String::with_capacity(needed);
+    char* output = result.data();
+    int source = 0;
+    int target = 0;
+    while (source < length) {
+        int high = hex_digit_value(text[source]);
+        int low = hex_digit_value(text[source + 1]);
+        if (high < 0 || low < 0) {
+            return std::error("hex_decode: Invalid hex character");
+        }
+        output[target] = (high * 16 + low) as char;
+        source = source + 2;
+        target = target + 1;
+    }
+    output[needed] = '\0';
+    result.length = needed as uint;
+    return std::ok(result);
+}
+
+/// Decode hexadecimal text into an owned `List<uchar>` (Box-managed).
+Result<List<uchar>> std::encoding::hex_decode_bytes(const char* text) {
+    if (text == nullptr) {
+        return std::error("hex_decode_bytes: Input is null");
+    }
+    int length = text.length() as int;
+    if (length % 2 != 0) {
+        return std::error("hex_decode_bytes: Input length must be even");
+    }
+    int needed = length / 2;
+    List<uchar> bytes = List<uchar>::with_capacity(needed);
+    uchar* dst = bytes.data();
+    int source = 0;
+    int target = 0;
+    while (source < length) {
+        int high = hex_digit_value(text[source]);
+        int low = hex_digit_value(text[source + 1]);
+        if (high < 0 || low < 0) {
+            return std::error("hex_decode_bytes: Invalid hex character");
+        }
+        dst[target] = (high * 16 + low) as uchar;
+        source = source + 2;
+        target = target + 1;
+    }
+    bytes.length = needed;
+    return std::ok(bytes);
+}
+
+Result<String> hex_decode(const char* text) => std::encoding::hex_decode(text);
+Result<List<uchar>> hex_decode_bytes(const char* text) =>
+    std::encoding::hex_decode_bytes(text);
