@@ -2,79 +2,133 @@ import std.string.prelude;
 import std.string.string;
 import std.string.builder;
 
-StringBuilder format_append(StringBuilder sb, const char* val) {
+void format_push(StringBuilder* sb, const char* val) {
     if (val == nullptr) {
-        return sb.append("(null)");
+        sb.push("(null)");
+        return;
     }
-    return sb.append(val);
+    sb.push(val);
 }
 
-StringBuilder format_append(StringBuilder sb, String val) {
-    return sb.append(val.c_str());
+void format_push(StringBuilder* sb, String val) {
+    sb.push(val);
 }
 
-StringBuilder format_append(StringBuilder sb, int val) {
-    return sb.append(val);
+void format_push(StringBuilder* sb, int val) {
+    sb.push(val);
 }
 
-StringBuilder format_append(StringBuilder sb, long val) {
-    char[32] buf;
-    snprintf(&buf[0], 32, "%ld", val);
-    return sb.append(&buf[0]);
+void format_push(StringBuilder* sb, long val) {
+    sb.push(val);
 }
 
-StringBuilder format_append(StringBuilder sb, ulong val) {
-    char[32] buf;
-    snprintf(&buf[0], 32, "%lu", val);
-    return sb.append(&buf[0]);
+void format_push(StringBuilder* sb, ulong val) {
+    sb.push(val);
 }
 
-StringBuilder format_append(StringBuilder sb, uint val) {
+void format_push(StringBuilder* sb, uint val) {
     char[32] buf;
     snprintf(&buf[0], 32, "%u", val);
-    return sb.append(&buf[0]);
+    sb.push(&buf[0]);
 }
 
-StringBuilder format_append(StringBuilder sb, short val) {
-    return sb.append(val as int);
+void format_push(StringBuilder* sb, short val) {
+    sb.push(val as int);
 }
 
-StringBuilder format_append(StringBuilder sb, ushort val) {
+void format_push(StringBuilder* sb, ushort val) {
     char[32] buf;
     snprintf(&buf[0], 32, "%u", val as uint);
-    return sb.append(&buf[0]);
+    sb.push(&buf[0]);
 }
 
-StringBuilder format_append(StringBuilder sb, char val) {
-    return sb.append(val);
+void format_push(StringBuilder* sb, char val) {
+    sb.push(val);
 }
 
-StringBuilder format_append(StringBuilder sb, uchar val) {
+void format_push(StringBuilder* sb, uchar val) {
     char[32] buf;
     snprintf(&buf[0], 32, "%u", val as uint);
-    return sb.append(&buf[0]);
+    sb.push(&buf[0]);
 }
 
-StringBuilder format_append(StringBuilder sb, float val) {
-    return sb.append(val as double);
+void format_push(StringBuilder* sb, float val) {
+    sb.push(val as double);
 }
 
-StringBuilder format_append(StringBuilder sb, double val) {
-    return sb.append(val);
+void format_push(StringBuilder* sb, double val) {
+    sb.push(val);
 }
 
-StringBuilder format_append(StringBuilder sb, bool val) {
-    return sb.append(val);
+void format_push(StringBuilder* sb, bool val) {
+    sb.push(val);
 }
 
-StringBuilder format_append(StringBuilder sb, void* val) {
+void format_push(StringBuilder* sb, void* val) {
     char[32] buf;
     snprintf(&buf[0], 32, "%p", val);
-    return sb.append(&buf[0]);
+    sb.push(&buf[0]);
 }
 
-/// Format a string with positional `{}` placeholders.
-/// Escapes `{{` to `{` and `}}` to `}`.
+StringBuilder format_append(StringBuilder sb, const char* val) {
+    format_push(&sb, val);
+    return sb;
+}
+StringBuilder format_append(StringBuilder sb, String val) {
+    format_push(&sb, val);
+    return sb;
+}
+StringBuilder format_append(StringBuilder sb, int val) {
+    format_push(&sb, val);
+    return sb;
+}
+StringBuilder format_append(StringBuilder sb, long val) {
+    format_push(&sb, val);
+    return sb;
+}
+StringBuilder format_append(StringBuilder sb, ulong val) {
+    format_push(&sb, val);
+    return sb;
+}
+StringBuilder format_append(StringBuilder sb, uint val) {
+    format_push(&sb, val);
+    return sb;
+}
+StringBuilder format_append(StringBuilder sb, short val) {
+    format_push(&sb, val);
+    return sb;
+}
+StringBuilder format_append(StringBuilder sb, ushort val) {
+    format_push(&sb, val);
+    return sb;
+}
+StringBuilder format_append(StringBuilder sb, char val) {
+    format_push(&sb, val);
+    return sb;
+}
+StringBuilder format_append(StringBuilder sb, uchar val) {
+    format_push(&sb, val);
+    return sb;
+}
+StringBuilder format_append(StringBuilder sb, float val) {
+    format_push(&sb, val);
+    return sb;
+}
+StringBuilder format_append(StringBuilder sb, double val) {
+    format_push(&sb, val);
+    return sb;
+}
+StringBuilder format_append(StringBuilder sb, bool val) {
+    format_push(&sb, val);
+    return sb;
+}
+StringBuilder format_append(StringBuilder sb, void* val) {
+    format_push(&sb, val);
+    return sb;
+}
+
+/// Format a string with positional `{}` placeholders using in-place StringBuilder
+/// appends with no capacity limit. Escapes `{{` to `{` and `}}` to `}`.
 String format<T...>(const char* fmt, T... args) {
     if (fmt == nullptr) {
         return String::new();
@@ -84,34 +138,34 @@ String format<T...>(const char* fmt, T... args) {
     for (auto arg : args) {
         while (fmt[i] != '\0') {
             if (fmt[i] == '{' && fmt[i + 1] == '{') {
-                sb = sb.append('{');
+                sb.push('{');
                 i = i + 2;
             } else if (fmt[i] == '}' && fmt[i + 1] == '}') {
-                sb = sb.append('}');
+                sb.push('}');
                 i = i + 2;
             } else if (fmt[i] == '{' && fmt[i + 1] == '}') {
                 i = i + 2;
                 break;
             } else {
-                sb = sb.append(fmt[i]);
+                sb.push(fmt[i]);
                 i = i + 1;
             }
         }
-        sb = format_append(sb, arg);
+        format_push(&sb, arg);
     }
     while (fmt[i] != '\0') {
         if (fmt[i] == '{' && fmt[i + 1] == '{') {
-            sb = sb.append('{');
+            sb.push('{');
             i = i + 2;
         } else if (fmt[i] == '}' && fmt[i + 1] == '}') {
-            sb = sb.append('}');
+            sb.push('}');
             i = i + 2;
         } else {
-            sb = sb.append(fmt[i]);
+            sb.push(fmt[i]);
             i = i + 1;
         }
     }
-    return String::from(sb.c_str());
+    return sb.build();
 }
 
 String format<T...>(String fmt, T... args) => format(fmt.c_str(), args...);
