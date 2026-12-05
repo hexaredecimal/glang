@@ -13,7 +13,7 @@ Each compilation runs in four stages:
 1. **Lexing (`Lexer`)**: Tokenizes source text into tokens with source locations (`filename`, `line`, `column`) and collects doc comments.
 2. **Parsing (`Parser`)**: Builds an AST for imports, declarations, top-level statements, and type expressions.
 3. **Type Checking & Module Loading (`TypeChecker`)**: Recursively resolves `import`ed `.g` files, checks declarations and statements, specializes generics, resolves overloads/operators/UFCS, and collects `[[attribute]]` metadata.
-4. **C++ Code Generation (`CppCodeGen`) & Native Linking (`gcli`)**: Emits a single C++26 translation unit (with runtime helper templates for `defer`, `std::map` hashing/equality, `Box<T>`, slices, and reflection data) and invokes `g++` unless `--cpp` is passed.
+4. **C++ Code Generation (`CppCodeGen`) & Native Linking (`gcli`)**: Emits a single C++26 translation unit (with runtime helper templates for `defer`, `std::map` hashing/equality, `Ref<T>`/`Weak<T>`, const generics, and reflection data) and invokes `g++` unless `--cpp` is passed.
 
 ### 1.2 Modules and Imports
 Imports use dotted module paths mapped to filesystem paths relative to the entry file directory, the current working directory, and the repository `std/` tree (for example, `std.fs.read` resolves to `std/fs/read.g`, and `std.string` resolves to `std/string.g`).
@@ -24,7 +24,7 @@ Imports use dotted module paths mapped to filesystem paths relative to the entry
 
 Rules:
 - Circular imports are guarded against re-inclusion.
-- Selective imports restrict ordinary named symbols brought into the importer's scope, **except** operator declarations: `[prefix_operator]`, `[infix_operator]`, and `[postfix_operator]` declarations are imported wholesale and transitively across re-exports because operator tokens cannot appear in selective import lists.
+- Selective imports restrict ordinary named symbols brought into the importer's scope, **except** operator declarations: `[prefix_operator]`, `[infix_operator]`, `[postfix_operator]`, `[assign_operator]`, and `[index_operator]` declarations are imported wholesale and transitively across re-exports because operator tokens cannot appear in selective import lists.
 - Declarations marked `private` (attribute `[private]`) are restricted to their defining module.
 - Imports do not install external native libraries or discover C/C++ header include directories automatically; use `[[cpp_include("...")]]` for headers and `-I` / `-L` / `-l` flags on `gcli build`.
 
@@ -55,8 +55,8 @@ Rules:
 - **Delimiters**: `( ) { } [ ] , ; : :: . .. ... -> =>`
 - **Built-in operators**: `+ - * / % ++ -- == != < <= > >= && || ! ~ & | ^ << >> = += -= *= /= %= <<= >>= &= |= ^=`
 - **Special operator tokens**: `|>` (pipeline), `??`, `%%`, `^^`, `<=>`, `?` (postfix), and arbitrary user-defined symbol operators.
-- **Generic `>>` splitting**: When parsing nested generic type arguments such as `List<Box<int>>`, the parser splits a `>>` token into two `>` tokens as needed.
-- **Backtick-quoted operator names**: In operator *declarations*, symbol-named operators must be enclosed in backticks (e.g. `` `+` ``, `` `<=` ``, `` `|>` ``, `` `*` ``) to avoid ambiguity with return pointer `*` or generic `<...>` lists. At call/use sites, backticks are omitted (`a + b`, `a |> f`). Empty (```` `` ````), unterminated, or invalid quoted operator names are diagnosed by the lexer.
+- **Generic `>>` splitting**: When parsing nested generic type arguments such as `List<Ref<int>>`, the parser splits a `>>` token into two `>` tokens as needed.
+- **Backtick-quoted operator names**: In operator *declarations*, symbol-named operators must be enclosed in backticks (e.g. `` `+` ``, `` `<=` ``, `` `|>` ``, `` `+=` ``, `` `[]` ``, `` `[]=` ``, `` `&[]` ``, `` `*` ``) to avoid ambiguity with return pointer `*` or generic `<...>` lists. At call/use sites, backticks are omitted (`a + b`, `a |> f`, `arr[0]`, `arr[0] = v`). Empty (```` `` ````), unterminated, or invalid quoted operator names are diagnosed by the lexer.
 
 ---
 
@@ -87,7 +87,8 @@ attr_value          = [ identifier ( ":" | "=" ) ] expression ;
 
 qualified_name      = identifier { "::" identifier } ;
 type_parameters     = "<" type_param { "," type_param } ">" ;
-type_param          = identifier [ "..." ] ;
+type_param          = "const" identifier ":" type
+                    | identifier [ "..." ] ;
 
 struct_decl         = "struct" qualified_name [ type_parameters ] "{"
                         { field_decl | type_alias }
@@ -121,7 +122,8 @@ named_or_compound_type
                     = [ "const" ] ( tuple_type | qualified_name [ type_arguments ] )
                       { "*" | "[]" | "[" ( expression | type ) "]" } ;
 tuple_type          = "(" type { "," type } ")" ;
-type_arguments      = "<" type { "," type } ">" ;
+type_arguments      = "<" type_arg { "," type_arg } ">" ;
+type_arg            = type | [ "-" ] int_literal | "true" | "false" | char_literal ;
 
 top_level_stmt      = statement ;
 block               = "{" { statement } "}" ;
@@ -205,17 +207,18 @@ Notes on grammar disambiguation:
 ### 4.1 Primitive and Built-in Types
 - **Primitives**: `void`, `bool`, `char`, `uchar`, `short`, `ushort`, `int`, `uint`, `long`, `ulong`, `float`, `double`. Representations and widths follow the target C++26 toolchain. `size_t` is provided via `std.types.size`.
 - **`auto`**: Performs local variable type inference from a required initializer, or accepts `auto item : iterable` in range-`for` loops.
-- **Core Box type (`[[core]] Box<T>`)**: Reference-counted nullable heap wrapper lowered to `std::shared_ptr<T>`. Supports `Box<T>::new()`, `Box<T>::new(deleter)`, `Box<T>::adopt(ptr, deleter)`, `Box<T>::array(count)` (heap-allocates `new T[count]()` with `delete[]` deleter), `Box<T>::from(val)`, `to_box(val)`, `use_count(&box)`, `ptr()`, and `is_null()`.
+- **Core Ref & Weak types (`[[core]] Ref<T>`, `[[core]] Weak<T>`)**: Reference-counted nullable heap wrapper lowered to `std::shared_ptr<T>` and non-owning weak observer lowered to `std::weak_ptr<T>`. `Ref<T>` supports `Ref<T>::null()`, `Ref<T>::new()`, `Ref<T>::new(deleter)`, `Ref<T>::adopt(ptr, deleter)`, `Ref<T>::array(count)`, `Ref<T>::from(val)`, `Ref<T>::use_count(&r)`, `Ref<T>::is_null(&r)`, `Ref<T>::is_unique(&r)`, `Ref<T>::reset(&r)`, `Ref<T>::clone_value(r)`, `Ref<T>::downgrade(r)`, and free functions `to_ref`/`make_ref`/`ptr`/`use_count`/`downgrade`. `Weak<T>` supports `Weak<T>::null()`, `Weak<T>::new()`, `Weak<T>::from(r)`, `Weak<T>::lock(w)` (`lock(w)`), `Weak<T>::expired(w)`, `Weak<T>::use_count(w)`, and `Weak<T>::reset(&w)`.
 
 ### 4.2 Compound and Derived Types
-- **Pointers (`T*`)**: Raw, unchecked pointers. Dereferenced with `*p`, addressed with `&x`.
-- **Fixed-size arrays (`T[N]`)**: Lowered to native C++ arrays `T name[N]`. `.length` yields compile-time `N`. Value assignment emits element-wise copy; passing `T[N]` to `T*` follows C-style array-to-pointer decay.
-- **Runtime-sized local arrays (`T[expr]`)**: Lowered to vector-backed spans in local scope. Do not return spans backed by local runtime arrays.
-- **Slices (`T[]`)**: Non-owning `(pointer, length)` views lowered to `std::span<T>`. Support `.length`, indexing, sub-slicing (`s[1..4]`, `s[1:4]`, `s[..3]`, `s[2..]`, `s[:]`), and decay to `T*` via `.data()`.
-- **Hash maps (`Value[Key]`)**: Lowered to `std::unordered_map` with Glang recursive equality and hashing helpers (`std::string` hash/eq for `const char*`, field-wise for structs, byte-representation for unions). Empty map literal is `[:]`. Indexing `m[k]` reads without inserting and returns `(Value, bool)`; assignment `m[k] = v` inserts or updates; `&m[k]` yields `Value*` (inserting default if absent).
+- **Pointers (`T*`)**: Raw, unchecked pointers. Dereferenced with `*p`, addressed with `&x`. Indexing `p[i]` resolves through `std.index` (`[[index_operator]]` `` `&[]` ``).
+- **Fixed-size arrays (`T[N]`)**: Lowered to native C++ arrays `T name[N]` (supporting integer or `const` generic dimensions `N`). `.length` yields compile-time `N`. Value assignment emits element-wise copy; indexing resolves through `std.index`; passing `T[N]` to `T*` or `T[]` (`Slice<T>`) follows array decay / slice conversion.
+- **Generic fixed arrays (`Array<T, const N: ulong>`)**: Standard library container in `std.container.array` wrapping `T[N]` with `.new()`, `.filled(v)`, `.len()`, `.data()`, `.fill(v)`, `.get(i)`, `.set(i, v)`, `.iter()`, and mutable/`const` `` `&[]` `` indexing.
+- **Runtime-sized local arrays (`T[expr]`)**: Lowered to local storage wrapped as `Slice<T>`. Do not return slices backed by local runtime arrays.
+- **Slices (`T[]` / `Slice<T>`)**: Implemented in `std.container.slice` (re-exported via `std.prelude`) as `struct Slice<T> { T* data; int length; }`; `T[]` is syntax sugar for `Slice<T>`. Sub-slicing expressions (`s[a..b]`, `s[a:b]`, `s[..b]`, `s[a..]`, `s[..]`) construct `Slice<T>` values, and indexing resolves via `[[index_operator]]` `` `&[]` ``. `Slice<T>` also defines `==` and `!=` infix operators and decays/converts to `T*`.
+- **Hash maps (`Value[Key]`)**: Lowered to `std::unordered_map` with Glang recursive equality and hashing helpers (`std::string` hash/eq for `const char*`, field-wise for structs, byte-representation for unions, element-wise for `Slice<T>`). Empty map literal is `[:]`. Indexing `m[k]` reads without inserting and returns `(Value, bool)`; assignment `m[k] = v` inserts or updates; `&m[k]` yields `Value*` (inserting default if absent). Map and tuple indexing remain compiler built-ins.
 - **Tuples (`(T1, T2, ...)`)**: Fixed-length heterogeneous product types (`()` is the empty tuple). Fields are accessed positionally as `.0`, `.1`, etc., or destructured with structural binding.
-- **Structs (`struct Name`)**: Named product types with fields (optional default initializers) and associated type aliases (`type Alias = Type;`). Missing fields in `Name{...}` literals are value-initialized. Supports both positional `Name{a, b}` and named `Name{x: a, y: b}` initializers.
-- **Unions (`union Name`)**: Untagged C-style overlaid fields. No active-variant tag is tracked by the compiler; union equality/hashing operates on object bytes.
+- **Structs (`struct Name`)**: Named product types with fields (optional default initializers) and associated type aliases (`type Alias = Type;`). Missing fields in `Name{...}` literals are value-initialized. Supports both positional `Name{a, b}` and named `Name{x: a, y: b}` initializers. Pointer fields initialized with `nullptr` remain null pointers directly. Structs may declare explicit lifecycle and value-semantics hooks via associated methods: `[[destructor]] void Name::fn(Name* self)`, `[[copy_constructor]] void Name::fn(Name* self, const Name* other)`, `[[move_constructor]] void Name::fn(Name* self, Name* other)`, `[[eq]] bool Name::fn(const Name* self, const Name* other)`, and `[[hash]] size_t Name::fn(const Name* self)`.
+- **Unions (`union Name`)**: Untagged C-style overlaid fields. Trivial unions remain C++ aggregates supporting designated initializers; unions containing non-trivial C++ members (e.g., `Ref<T>`) emit default trivial construction/destruction so enclosing structs can construct/destroy active variants explicitly via `Ref<T>::placement_init`, `Ref<T>::placement_move`, and `Ref<T>::destroy_at`. No active-variant tag is tracked by the compiler; union equality/hashing operates on object bytes.
 - **Enums (`enum Name`)**: Scoped named constants accessed as `Name::Member` (with optional integer enumerator values).
 
 ### 4.3 Callable and Function Types
@@ -228,12 +231,12 @@ Glang provides two distinct callable type syntaxes:
 - `const` defines constant bindings/qualifiers; `static` defines static duration bindings.
 - `[private]` restricts declaration visibility to the module where it is defined.
 
-### 4.5 Generics, Implicit Generics, and Variadic Packs
-- Explicit generics use `<T, U>` on structs, unions, functions, and type aliases.
+### 4.5 Generics, Const Literal Generics, and Variadic Packs
+- Explicit generics use `<T, U>` or const literal parameters `<T, const N: Type>` on structs, unions, functions, methods, and type aliases. Literal arguments accept signed/unsigned integers (including `-N`), `true`/`false`, and character literals. Static array arguments (`int[N]`) deduce `const N`.
 - **Implicit single-letter generics**: If a signature uses an undeclared single uppercase ASCII letter (e.g., `T`, `U`, `K`, `V`), the type checker automatically binds it as an implicit generic type parameter. Explicit `<T>` is preferred for clarity.
 - **Type packs (`<T...>`, `T... args`)**: A type parameter written `T...` captures zero or more heterogeneous trailing argument types as a `std::tuple` pack. Forwarding `args...` expands the pack directly to a callee expecting a pack without re-wrapping.
-- **Homogeneous variadics (`T... vals`)**: Without `T...` in `<...>`, trailing arguments of type `T` are packed into a `T[]` slice/vector.
-- **Monomorphization**: Concrete specializations are instantiated on demand per binding set. Mutual and pointer-indirected recursive generics (e.g., `Node<T>*`, `Box<Node<T>>`) are supported; unbounded expansion with growing type arguments is diagnosed.
+- **Homogeneous variadics (`T... vals`)**: Without `T...` in `<...>`, trailing arguments of type `T` are packed into a `T[]` (`Slice<T>`).
+- **Monomorphization**: Concrete specializations are instantiated on demand per binding set. Mutual and pointer-indirected recursive generics (e.g., `Node<T>*`, `Ref<Node<T>>`, `Weak<Node<T>>`) are supported; unbounded expansion with growing type arguments is diagnosed.
 
 ---
 
@@ -281,15 +284,17 @@ Glang provides two distinct callable type syntaxes:
 Because custom infix operators sit **below `||`** and **above assignment**, parenthesize mixed expressions such as `(a ?? b) != 0` or `(1 to 2) == p`.
 
 ### 6.2 Custom Operators and `[no_custom_operators]`
-- Declared with `[infix_operator]` (arity 2), `[prefix_operator]` (arity 1), or `[postfix_operator]` (arity 1).
+- Declared with `[infix_operator]` (arity 2), `[prefix_operator]` (arity 1), `[postfix_operator]` (arity 1), `[assign_operator]` (arity 2), or `[index_operator]`.
+- `[assign_operator]` accepts symbol names `` `=` ``, `` `+=` ``, `` `-=` ``, `` `*=` ``, `` `/=` ``, `` `%=` ``, `` `<<=` ``, `` `>>=` ``, `` `&=` ``, `` `|=` ``, and `` `^=` `` taking `(Target* lhs, Rhs rhs)`.
+- `[index_operator]` accepts `` `[]` `` (arity 2, value read), `` `[]=` `` (arity 3, index assignment), and `` `&[]` `` (arity 2 returning `Elem*` or `const Elem*` for addressable read/write/compound-assign/`&x[i]`). Compound assignments on indexed expressions (`x[i] += v`) also work through `` `[]` `` + `` `[]=` `` when `` `&[]` `` is absent. General built-in pointer/array/string indexing was removed from the compiler in favor of `std.index`, `std.container.array`, `std.container.list`, `std.container.slice`, and `std.string.string`.
 - Symbol-named operators must be backtick-quoted in their declaration: ``bool `<`(A a, A b)``. Identifier-named operators remain unquoted: `Pair<A, B> to<A, B>(A a, B b)`.
-- Overloading built-in symbols (`+`, `<`, `==`, `%`, etc.) is tried before built-in operators, **except** null-literal pointer comparisons (`ptr == nullptr` / `ptr != nullptr`), which always use built-in pointer comparison.
+- Overloading built-in symbols (`+`, `<`, `==`, `%`, assignments, indexing) is tried before built-in operators, **except** null-literal pointer comparisons (`ptr == nullptr` / `ptr != nullptr`), which always use built-in pointer comparison.
 - Annotating a function `[no_custom_operators]` disables custom operator lookup inside its body (propagated to generic instantiations).
 
 ### 6.3 Member Access, UFCS, and Static Dispatch
-- `.member` and `->member` both auto-dereference raw pointers (`T*`) and `Box<T>` values. Accessing a field or method on `char*` / `uchar*` slices/pointers also participates in UFCS resolution.
+- `.member` and `->member` both auto-dereference raw pointers (`T*`) and `Ref<T>` values. Accessing a field or method on `char*` / `uchar*` slices/pointers also participates in UFCS resolution.
 - **UFCS**: `x.foo(y)` tries struct field/method `Owner::foo(&x, y)` (taking `&x` automatically for pointer `self` parameters when `x` is addressable) and free functions `foo(x, y)`.
-- **Static methods**: `Type::method(args)` dispatches to `Type`-scoped functions, including concrete generic types (`List<int>::new()`).
+- **Static methods**: `Type::method(args)` dispatches to `Type`-scoped functions, including concrete generic types (`List<int>::new()`, `Array<int, 4>::filled(1)`).
 
 ### 6.4 Lambdas and Closures
 Supported lambda forms:
@@ -322,7 +327,7 @@ struct Route {
 ```
 Compiler rules enforced by `TypeChecker`:
 - Target must be a `struct` (not `union`, `enum`, or `type` alias) with **no generic type parameters**.
-- Cannot shadow built-in attribute names (`attribute`, `extern`, `c_abi`, `core`, `private`, `user_literal`, `userLiteral`, `no_custom_operators`, `infix_operator`, `prefix_operator`, `postfix_operator`, `cpp_include`, `link_name`).
+- Cannot shadow built-in attribute names (`attribute`, `extern`, `c_abi`, `core`, `private`, `user_literal`, `userLiteral`, `no_custom_operators`, `infix_operator`, `prefix_operator`, `postfix_operator`, `assign_operator`, `index_operator`, `destructor`, `copy_constructor`, `move_constructor`, `eq`, `hash`, `cpp_include`, `link_name`).
 - Recursive/cyclic attribute struct fields are rejected.
 - Allowed field types: primitive scalar types (excluding `void` and `auto`), `const char*`, `enum` types, and other non-generic `[[attribute]]` structs.
 
@@ -340,10 +345,10 @@ Importing `std.reflect.attributes` exposes `__reflect_all_attributes()` wrapped 
 ## 8. Memory Model, C/C++ Interop, and Standard Library Overview
 
 ### 8.1 Memory Management Options
-1. **Stack / Value Types**: Structs, fixed arrays, `Path`, `StringBuilder`, `Rng`, `Vec2`/`Vec3`, `Rect`.
-2. **Reference-Counted (`Box<T>`)**: Nullable `std::shared_ptr<T>` with optional custom deleters (`Box<T>::new(deleter)`, `Box<T>::adopt(ptr, deleter)`, `Box<T>::array(n)`).
+1. **Stack / Value Types**: Structs, fixed arrays, `Array<T, const N>`, `Path`, `StringBuilder`, `Rng`, `Vec2`/`Vec3`, `Rect`.
+2. **Reference-Counted (`Ref<T>` & `Weak<T>`, `std.memory.rc`)**: Nullable `std::shared_ptr<T>` (`Ref<T>`) with optional custom deleters (`Ref<T>::new(deleter)`, `Ref<T>::adopt(ptr, deleter)`, `Ref<T>::array(n)`) paired with non-owning `Weak<T>` (`std::weak_ptr<T>`) offering `downgrade(r)`, `lock(w)`, `expired(w)`, `use_count(w)`, and `reset(&w)`.
 3. **Explicit Manual Ownership (`std.memory.owned`)**: `Owned<T>` (`ptr`, `count`) released via `.release()`, `.take()`, or `std::memory::release(&owned)`.
-4. **Raw Pointers & Slices (`T*`, `T[]`)**: Zero runtime checks; lifetime and bounds safety are programmer responsibilities.
+4. **Raw Pointers & Slices (`T*`, `T[]` / `Slice<T>`)**: Zero runtime bounds checks; lifetime and bounds safety are programmer responsibilities.
 
 ### 8.2 C and C++ Interoperability
 - `[[extern]]` declares external symbols; add `c_abi` (`[[extern, c_abi]]`) for `extern "C"` linkage.
@@ -352,9 +357,10 @@ Importing `std.reflect.attributes` exposes `__reflect_all_attributes()` wrapped 
 - Native C callbacks can be passed via `R (*)(Args)` function pointer types and `c_abi` wrappers.
 
 ### 8.3 Standard Library Modules (`std/`)
+- **`std.prelude` & `std.index`**: Automatically imported indexing overloads (`[[index_operator]]` `` `&[]` `` for `T*` and `T[N]`), `Slice<T>`, and `Iterator<T>`.
 - **`std.io.print`, `std.io.error`**: `print` / `println` (type-safe `<T...>` format strings + `String`/`const char*`/`T` overloads), `eprint`/`eprintln`, `printf`, `puts`.
-- **`std.string` / `std.string.string` / `std.string.format`**: SSO + Copy-On-Write `String` (`+`, `==`, `!=`, `format<T...>`, `StringIterator`), `StringBuilder` (fixed `char[2048]` buffer), `trim`, `split`/`SplitView`/`join`, `pad`, `replace`, `parse`, `search`, `count`.
-- **`std.container`**: `List<T>` (`Box<T>`-backed dynamic array; copies share storage unless `.clone()` is called), `Set<T>`, `Stack<T>`, `Queue<T>`, `Pair<T, U>`, `BitSet`, `Heap<T>`.
+- **`std.string` / `std.string.string` / `std.string.format`**: Union-backed SSO + Copy-On-Write `String` (`StringStorage` union overlaying `char[40]` and `Ref<char>` so `sizeof(String) == 48`; `SSO_CAPACITY = 39`, `+`, `==`, `!=`, `[i]` via `[]`/`[]=`, struct `[[destructor]]`/`[[copy_constructor]]`/`[[move_constructor]]`/`[[eq]]`/`[[hash]]` hooks, `format<T...>`, `StringIterator`), `StringBuilder` (fixed `char[2048]` buffer), `trim`, `split`/`SplitView`/`join`, `pad`, `replace`, `parse`, `search`, `count`.
+- **`std.container`**: `Array<T, const N: ulong>`, `Slice<T>` (`T[]`), `List<T>` (`Ref<T>`-backed dynamic array; copies share storage unless `.clone()` is called; indexed via `` `&[]` ``), `Set<T>`, `Stack<T>`, `Queue<T>`, `Pair<T, U>`, `BitSet`, `Heap<T>`.
 - **`std.algo` & `std.iter`**: `Iterator<T>`, `range`, `zip`, `sort`, `search`, `aggregate`, and `std.algo.lazy.seq` (`Lazy<T>` pull-based pipelines: `map`, `filter`, `take`, `drop`, `flat_map`, `enumerate`, `fold`, `reduce`, `to_list`).
 - **`std.option` & `std.result`**: `std::Option<T>` (`std::some`, `std::none`) and `Result<T>` (`std::ok`, `std::error`, `is_ok`, `is_error`, `?`, `??`, `unwrap`, `unwrap_or`, `unwrap_safe`).
 - **`std.fs`**: `Path` (`/` and `+` operators, `char[1024]`), `std.fs.read`, `std.fs.write`.
