@@ -7,6 +7,7 @@
 #include <vector>
 #include <memory>
 #include <utility>
+#include <map>
 
 namespace Glang {
 
@@ -41,6 +42,10 @@ class TypeASTNode : public ASTNode {
   bool isTuple{false};
   bool isFunctionType{false};
   bool isFunctionPointer{false};
+  bool isConstValue{false};
+  long long constIntValue{0};
+  std::string constValueLiteral;
+  std::string constValueTypeName;
   std::string
       declName;  // Note:  Name declared in C-style function pointer e.g. fn
   int arraySize{0};
@@ -96,6 +101,12 @@ class IndexExprAST : public ExprAST {
 public:
     ExprPtr target;
     ExprPtr index;
+    std::string targetMangledName;
+    std::vector<TypePtr> targetParamTypes;
+    TypePtr targetReturnType{nullptr};
+    bool isOverloadedOperator{false};
+    bool returnsElementPointer{false};
+    bool targetPassByAddress{false};
     IndexExprAST(Location l, ExprPtr tgt, ExprPtr idx)
         : ExprAST(std::move(l)), target(std::move(tgt)), index(std::move(idx)) {}
     std::string toTreeString(int indent = 0) const override;
@@ -340,6 +351,12 @@ public:
     std::string op{"="};
     ExprPtr target;
     ExprPtr value;
+    std::string targetMangledName;
+    std::vector<TypePtr> targetParamTypes;
+    TypePtr targetReturnType{nullptr};
+    bool isOverloadedOperator{false};
+    bool isIndexAssignOperator{false};
+    bool targetPassByAddress{false};
     AssignExprAST(Location l, ExprPtr tgt, ExprPtr val, std::string o = "=")
         : ExprAST(std::move(l)), op(std::move(o)), target(std::move(tgt)), value(std::move(val)) {}
     std::string toTreeString(int indent = 0) const override;
@@ -538,6 +555,7 @@ class StructDeclAST : public DeclAST {
 public:
     std::string name;
     std::vector<std::string> typeParams;  // Note:  Generics e.g. <T>
+    std::map<std::string, TypeASTPtr> constParamTypes;
     std::vector<StructField> fields;
     std::vector<std::shared_ptr<TypeAliasDeclAST>> typeAliases;
     StructDeclAST(Location l, std::string n, std::vector<std::string> tParams,
@@ -553,6 +571,7 @@ class UnionDeclAST : public DeclAST {
 public:
     std::string name;
     std::vector<std::string> typeParams;
+    std::map<std::string, TypeASTPtr> constParamTypes;
     std::vector<StructField> fields;
     UnionDeclAST(Location l, std::string n, std::vector<std::string> tParams, std::vector<StructField> f)
         : DeclAST(std::move(l)), name(std::move(n)), typeParams(std::move(tParams)), fields(std::move(f)) {}
@@ -591,6 +610,7 @@ public:
     std::string mangledName;
     std::string ownerTypeName;            // Note:  e.g., "List" for List::new
     std::vector<std::string> typeParams;  // Note:  Generics e.g. <T>
+    std::map<std::string, TypeASTPtr> constParamTypes;
     std::vector<ParamDecl> parameters;
     TypeASTPtr returnTypeAst;
     ExprPtr body;  // Note:  Either BlockExpr or shorthand expression
@@ -609,6 +629,7 @@ class TypeAliasDeclAST : public DeclAST {
 public:
     std::string aliasName;
     std::vector<std::string> typeParams;
+    std::map<std::string, TypeASTPtr> constParamTypes;
     TypeASTPtr targetTypeAst;
 
     TypeAliasDeclAST(Location l, std::string name, std::vector<std::string> params, TypeASTPtr target)

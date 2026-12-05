@@ -7,6 +7,7 @@
 #include <vector>
 #include <string>
 #include <set>
+#include <map>
 
 namespace Glang {
 
@@ -36,6 +37,10 @@ private:
 
     // Note:  Type AST parsing
     TypeASTPtr parseType();
+    TypeASTPtr parseTemplateArgument();
+    bool parseGenericParamItem(std::vector<std::string>& typeParams,
+                               std::map<std::string, TypeASTPtr>& constParamTypes,
+                               bool allowPack = false);
 
     // Note:  Attributes
     std::vector<Attribute> parseAttributes();

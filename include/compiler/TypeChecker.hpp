@@ -63,6 +63,7 @@ private:
 
     TypePtr resolveTypeAST(TypeASTPtr ast);
 
+    void importPreludeIfAvailable(std::shared_ptr<ProgramAST> program);
     void processImports(std::shared_ptr<ProgramAST> program);
     void registerTypes(std::shared_ptr<ProgramAST> program);
     void registerFunctions(std::shared_ptr<ProgramAST> program);
@@ -78,9 +79,10 @@ private:
     void checkForEachStmt(std::shared_ptr<ForEachStmtAST> stmt);
 
     void instantiateType(TypePtr type, const Location& loc);
+    TypePtr makeSliceStructType(TypePtr elemType, const Location& loc);
     std::string instantiateFunction(std::shared_ptr<FunctionDeclAST> fDecl, const std::map<std::string, TypePtr>& bindings, const Location& loc);
     void substituteGenericExpressionTypes(
-        ExprPtr expr, const std::map<std::string, TypePtr>& bindings);
+        ExprPtr& expr, const std::map<std::string, TypePtr>& bindings);
 
     TypePtr checkArrayLiteralExpr(std::shared_ptr<ArrayLiteralExprAST> expr, TypePtr expectedType = nullptr);
     TypePtr checkMapLiteralExpr(std::shared_ptr<MapLiteralExprAST> expr, TypePtr expectedType = nullptr);
@@ -101,6 +103,12 @@ private:
                                  TypePtr& resultType,
                                  std::shared_ptr<CallExprAST>& resolvedCall,
                                  bool& customOperatorDisabled);
+    bool resolveReceiverOperatorOverload(
+        const std::string& symbol, const std::string& kind,
+        ExprPtr receiverExpr, const std::vector<ExprPtr>& trailingArgs,
+        const Location& loc, bool reportMismatch, TypePtr& resultType,
+        std::shared_ptr<CallExprAST>& resolvedCall, bool& passByAddress,
+        bool& customOperatorDisabled);
     TypePtr checkCallExpr(std::shared_ptr<CallExprAST> expr,
                           TypePtr expectedType = nullptr);
     TypePtr checkUserLiteralCall(std::shared_ptr<CallExprAST> expr,
@@ -209,6 +217,7 @@ private:
     bool isCoreManagedType(TypePtr type) const;
     bool isStdListType(TypePtr type) const;
     bool isCoreLazyType(TypePtr type) const;
+    bool isCoreWeakType(TypePtr type) const;
     std::string qualifyImportedFunctionName(const FunctionDeclAST& function,
                                             const std::string& name) const;
 

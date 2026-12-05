@@ -13,9 +13,9 @@ enum class TypeKind {
     Null,
     Pointer,
     Array,
-    Slice,
     HashMap,
     GenericParam,
+    ConstValue,
     Struct,
     Union,
     Enum,
@@ -36,6 +36,7 @@ public:
     std::string name;  // Note:  Primitive name, generic param name, or
                        // struct/union/enum name
     bool isConst{false};
+    bool isConstGeneric{false};
     bool isFunctionPointer{false};
 
     // Note:  Pointer type details
@@ -46,6 +47,11 @@ public:
                                    // Value type for HashMap
     TypePtr keyType{nullptr};      // Key type for HashMap
     int arraySize{0};              // Size for Sized Array
+    TypePtr arraySizeType{nullptr};  // Generic const param or const value for array size
+
+    // Note:  ConstValue details
+    long long constIntValue{0};
+    TypePtr constValueType{nullptr};
 
     // Note:  Generic type arguments
     // e.g. List<int>
@@ -77,9 +83,11 @@ public:
     static TypePtr makeNull();
     static TypePtr makePointer(TypePtr base, bool isConst = false);
     static TypePtr makeArray(TypePtr elemType, int size);
-    static TypePtr makeSlice(TypePtr elemType);
+    static TypePtr makeArray(TypePtr elemType, TypePtr sizeType);
     static TypePtr makeHashMap(TypePtr keyType, TypePtr valueType);
     static TypePtr makeGenericParam(std::string name);
+    static TypePtr makeConstGenericParam(std::string name, TypePtr valueType = nullptr);
+    static TypePtr makeConstValue(std::string literal, long long intVal, TypePtr valueType = nullptr);
     static TypePtr makeStruct(std::string name, std::vector<TypePtr> typeArgs = {});
     static TypePtr makeUnion(std::string name, std::vector<TypePtr> typeArgs = {});
     static TypePtr makeEnum(std::string name, std::vector<std::string> enums = {});
@@ -95,12 +103,12 @@ public:
     bool isPrimitive() const { return kind == TypeKind::Primitive || (kind == TypeKind::Alias && aliasTarget && aliasTarget->isPrimitive()); }
     bool isVoid() const { return (kind == TypeKind::Primitive && name == "void") || (kind == TypeKind::Alias && aliasTarget && aliasTarget->isVoid()); }
     bool isArray() const { return kind == TypeKind::Array || (kind == TypeKind::Alias && aliasTarget && aliasTarget->isArray()); }
-    bool isSlice() const { return kind == TypeKind::Slice || (kind == TypeKind::Alias && aliasTarget && aliasTarget->isSlice()); }
     bool isHashMap() const { return kind == TypeKind::HashMap || (kind == TypeKind::Alias && aliasTarget && aliasTarget->isHashMap()); }
     bool isStruct() const { return kind == TypeKind::Struct || (kind == TypeKind::Alias && aliasTarget && aliasTarget->isStruct()); }
     bool isUnion() const { return kind == TypeKind::Union || (kind == TypeKind::Alias && aliasTarget && aliasTarget->isUnion()); }
     bool isEnum() const { return kind == TypeKind::Enum || (kind == TypeKind::Alias && aliasTarget && aliasTarget->isEnum()); }
     bool isGenericParam() const { return kind == TypeKind::GenericParam || (kind == TypeKind::Alias && aliasTarget && aliasTarget->isGenericParam()); }
+    bool isConstValue() const { return kind == TypeKind::ConstValue || (kind == TypeKind::Alias && aliasTarget && aliasTarget->isConstValue()); }
     bool isFunction() const { return kind == TypeKind::Function || (kind == TypeKind::Alias && aliasTarget && aliasTarget->isFunction()); }
     bool isClosure() const { return kind == TypeKind::Closure || (kind == TypeKind::Alias && aliasTarget && aliasTarget->isClosure()); }
     bool isTuple() const { return kind == TypeKind::Tuple || (kind == TypeKind::Alias && aliasTarget && aliasTarget->isTuple()); }

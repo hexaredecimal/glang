@@ -47,7 +47,21 @@ class CppCodeGen {
                            CallTemporaries& temporaries);
   std::string wrapCall(const std::string& invocation,
                        const CallTemporaries& temporaries);
+  std::string convertValue(ExprPtr exprNode, const std::string& value,
+                           TypePtr source, TypePtr target) const;
+  std::string convertValue(ExprPtr exprNode, const std::string& value,
+                           TypePtr source, TypeASTPtr target) const;
   std::string lambdaCapture() const;
+
+  struct StructHooks {
+    std::shared_ptr<FunctionDeclAST> destructor;
+    std::shared_ptr<FunctionDeclAST> copyConstructor;
+    std::shared_ptr<FunctionDeclAST> moveConstructor;
+    std::shared_ptr<FunctionDeclAST> eq;
+    std::shared_ptr<FunctionDeclAST> hash;
+  };
+  bool hasNonTrivialMember(TypeASTPtr ast, std::set<std::string>& visiting) const;
+  bool unionHasNonTrivialMember(std::shared_ptr<UnionDeclAST> decl) const;
 
   std::vector<Error> m_errors;
   size_t m_nextDeferId{0};
@@ -60,8 +74,14 @@ class CppCodeGen {
   TypeASTPtr m_currentReturnTypeAst{nullptr};
   std::set<std::string> m_coreTypes;
   std::set<std::string> m_lazyTypes;
+  std::set<std::string> m_weakTypes;
   std::map<std::string, std::vector<std::pair<std::string, TypePtr>>>
       m_functionNames;
+  std::unordered_map<std::string, StructHooks> m_structHooks;
+  std::unordered_map<std::string, std::shared_ptr<StructDeclAST>>
+      m_structDeclByCppName;
+  std::unordered_map<std::string, std::shared_ptr<UnionDeclAST>>
+      m_unionDeclByCppName;
   std::unordered_map<const ExprAST*, std::string> m_addressOfTemporaries;
 };
 
