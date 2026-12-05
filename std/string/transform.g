@@ -9,7 +9,7 @@ String std::string::to_upper(const char* s) {
     char* text = result.data();
     int len = result.size();
     for (int i = 0; i < len; ++i) {
-        text[i] = (text[i] as uchar).to_upper();
+        text[i] = text[i].to_upper();
     }
     return result;
 }
@@ -21,7 +21,7 @@ String std::string::to_lower(const char* s) {
     char* text = result.data();
     int len = result.size();
     for (int i = 0; i < len; ++i) {
-        text[i] = (text[i] as uchar).to_lower();
+        text[i] = text[i].to_lower();
     }
     return result;
 }
