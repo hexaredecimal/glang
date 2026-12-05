@@ -10,6 +10,19 @@
 
 namespace Glang {
 
+static bool isSliceStructType(TypePtr type) {
+  TypePtr u = type ? type->underlyingType() : nullptr;
+  return u && u->isStruct() && u->name == "Slice" && u->typeArgs.size() == 1;
+}
+
+static TypePtr sliceElementType(TypePtr type) {
+  TypePtr u = type ? type->underlyingType() : nullptr;
+  if (u && u->isStruct() && u->name == "Slice" && u->typeArgs.size() == 1) {
+    return u->typeArgs[0];
+  }
+  return nullptr;
+}
+
 static TypeASTPtr makeTypeASTFromType(TypePtr type, const Location& loc) {
   if (!type) return std::make_shared<TypeASTNode>(loc, "void");
 
@@ -22,15 +35,25 @@ static TypeASTPtr makeTypeASTFromType(TypePtr type, const Location& loc) {
   auto node = std::make_shared<TypeASTNode>(loc, type->name);
   node->isConst = type->isConst;
 
+  if (type->isConstValue()) {
+    node->isConstValue = true;
+    node->constIntValue = type->constIntValue;
+    node->constValueLiteral = type->name;
+    node->constValueTypeName =
+        type->constValueType ? type->constValueType->name : "int";
+    return node;
+  }
+
   if (type->isPointer()) {
     node->isPointer = true;
     node->pointerBase = makeTypeASTFromType(type->pointerBase, loc);
   } else if (type->isArray()) {
     node->isArray = true;
     node->arraySize = type->arraySize;
-    node->elementType = makeTypeASTFromType(type->elementType, loc);
-  } else if (type->isSlice()) {
-    node->isSlice = true;
+    if (type->arraySizeType) {
+      node->arraySizeExpr =
+          std::make_shared<IdentifierExprAST>(loc, type->arraySizeType->name);
+    }
     node->elementType = makeTypeASTFromType(type->elementType, loc);
   } else if (type->isHashMap()) {
     node->isMap = true;
@@ -92,6 +115,10 @@ static TypeASTPtr cloneTypeAST(const TypeASTPtr& type) {
   copy->isTuple = type->isTuple;
   copy->isFunctionType = type->isFunctionType;
   copy->isFunctionPointer = type->isFunctionPointer;
+  copy->isConstValue = type->isConstValue;
+  copy->constIntValue = type->constIntValue;
+  copy->constValueLiteral = type->constValueLiteral;
+  copy->constValueTypeName = type->constValueTypeName;
   copy->declName = type->declName;
   copy->arraySize = type->arraySize;
   copy->pointerBase = cloneTypeAST(type->pointerBase);
@@ -125,8 +152,15 @@ static ExprPtr cloneExpr(const ExprPtr& expr) {
       entries.emplace_back(cloneExpr(entry.first), cloneExpr(entry.second));
     copy = std::make_shared<MapLiteralExprAST>(node->loc, std::move(entries));
   } else if (auto node = std::dynamic_pointer_cast<IndexExprAST>(expr)) {
-    copy = std::make_shared<IndexExprAST>(node->loc, cloneExpr(node->target),
-                                          cloneExpr(node->index));
+    auto cloned = std::make_shared<IndexExprAST>(
+        node->loc, cloneExpr(node->target), cloneExpr(node->index));
+    cloned->targetMangledName = node->targetMangledName;
+    cloned->targetParamTypes = node->targetParamTypes;
+    cloned->targetReturnType = node->targetReturnType;
+    cloned->isOverloadedOperator = node->isOverloadedOperator;
+    cloned->returnsElementPointer = node->returnsElementPointer;
+    cloned->targetPassByAddress = node->targetPassByAddress;
+    copy = std::move(cloned);
   } else if (auto node = std::dynamic_pointer_cast<SliceExprAST>(expr)) {
     copy = std::make_shared<SliceExprAST>(
         node->loc, cloneExpr(node->target), cloneExpr(node->startExpr),
@@ -252,8 +286,15 @@ static ExprPtr cloneExpr(const ExprPtr& expr) {
         node->loc, std::move(params), cloneTypeAST(node->returnTypeAst),
         cloneExpr(node->body));
   } else if (auto node = std::dynamic_pointer_cast<AssignExprAST>(expr)) {
-    copy = std::make_shared<AssignExprAST>(
+    auto cloned = std::make_shared<AssignExprAST>(
         node->loc, cloneExpr(node->target), cloneExpr(node->value), node->op);
+    cloned->targetMangledName = node->targetMangledName;
+    cloned->targetParamTypes = node->targetParamTypes;
+    cloned->targetReturnType = node->targetReturnType;
+    cloned->isOverloadedOperator = node->isOverloadedOperator;
+    cloned->isIndexAssignOperator = node->isIndexAssignOperator;
+    cloned->targetPassByAddress = node->targetPassByAddress;
+    copy = std::move(cloned);
   } else if (auto node = std::dynamic_pointer_cast<CastExprAST>(expr)) {
     copy = std::make_shared<CastExprAST>(
         node->loc, cloneExpr(node->expr), cloneTypeAST(node->targetTypeAst));
@@ -337,10 +378,11 @@ static bool hasAttribute(const std::vector<Attribute>& attrs, const std::string&
 
 static TypePtr normalizeVariadicParameterType(TypePtr type) {
   if (!type) return nullptr;
-  if (type->isArray() || type->isSlice()) {
-    return Type::makeSlice(type->elementType);
+  if (type->isArray() || isSliceStructType(type)) {
+    TypePtr elem = type->isArray() ? type->elementType : sliceElementType(type);
+    return Type::makeStruct("Slice", {elem});
   }
-  return Type::makeSlice(type);
+  return Type::makeStruct("Slice", {type});
 }
 
 static bool isExternFunction(const FunctionDeclAST* function) {
@@ -430,18 +472,54 @@ void TypeChecker::warning(const Location& loc, const std::string& code,
 TypePtr TypeChecker::resolveTypeAST(TypeASTPtr ast) {
   if (!ast) return Type::makeUnknown();
 
+  if (ast->isConstValue) {
+    TypePtr valType = Type::makePrimitive(
+        ast->constValueTypeName.empty() ? "int" : ast->constValueTypeName);
+    return Type::makeConstValue(ast->constValueLiteral, ast->constIntValue,
+                                valType);
+  }
+
   if (ast->isAmbiguousArrayOrMap && ast->keyType) {
+    Symbol* constSizeSym = m_symbolTable.lookupType(ast->keyType->name);
+    if (constSizeSym && constSizeSym->type &&
+        (constSizeSym->type->kind == TypeKind::ConstValue ||
+         (constSizeSym->type->isGenericParam() &&
+          constSizeSym->type->isConstGeneric))) {
+      ast->isAmbiguousArrayOrMap = false;
+      ast->isRuntimeSizedArray = false;
+      ast->isArray = true;
+      auto elemType = resolveTypeAST(ast->elementType);
+      if (ast->isConst && elemType && !elemType->isPointer() &&
+          !elemType->isConst) {
+        auto copy = std::make_shared<Type>(*elemType);
+        copy->isConst = true;
+        elemType = copy;
+      }
+      auto arr = (constSizeSym->type->kind == TypeKind::ConstValue)
+                     ? Type::makeArray(
+                           elemType,
+                           static_cast<int>(constSizeSym->type->constIntValue))
+                     : Type::makeArray(elemType, constSizeSym->type);
+      arr->isConst = ast->isConst || (elemType && elemType->isConst);
+      return arr;
+    }
+
     auto isKnownMapKeyType = [&](const std::string& typeName) -> bool {
-      if (m_symbolTable.lookupType(typeName)) return true;
+      if (Symbol* s = m_symbolTable.lookupType(typeName); s && s->isType) {
+        return true;
+      }
       size_t pos = typeName.rfind("::");
       if (pos != std::string::npos) {
         std::string prefix = typeName.substr(0, pos);
         std::string member = typeName.substr(pos + 2);
         Symbol* pSym = m_symbolTable.lookupType(prefix);
-        if (pSym && pSym->type) {
+        if (pSym && pSym->isType && pSym->type) {
           TypePtr pType = pSym->type->underlyingType();
           if (pType) {
-            if (m_symbolTable.lookupType(pType->name + "::" + member)) return true;
+            if (Symbol* ms = m_symbolTable.lookupType(pType->name + "::" + member);
+                ms && ms->isType) {
+              return true;
+            }
             auto ownerDecl = m_allStructDecls.find(pType->name);
             if (ownerDecl != m_allStructDecls.end() && ownerDecl->second) {
               for (const auto& alias : ownerDecl->second->typeAliases) {
@@ -464,7 +542,7 @@ TypePtr TypeChecker::resolveTypeAST(TypeASTPtr ast) {
     ast->isAmbiguousArrayOrMap = false;
   }
   if (ast->isRuntimeSizedArray) {
-    auto s = Type::makeSlice(resolveTypeAST(ast->elementType));
+    TypePtr s = makeSliceStructType(resolveTypeAST(ast->elementType), ast->loc);
     s->isConst = ast->isConst;
     return s;
   }
@@ -479,13 +557,27 @@ TypePtr TypeChecker::resolveTypeAST(TypeASTPtr ast) {
       copy->isConst = true;
       elemType = copy;
     }
-    auto arr = Type::makeArray(elemType, ast->arraySize);
+    TypePtr arr = nullptr;
+    if (auto id = std::dynamic_pointer_cast<IdentifierExprAST>(ast->arraySizeExpr)) {
+      Symbol* constSizeSym = m_symbolTable.lookupType(id->name);
+      if (constSizeSym && constSizeSym->type) {
+        if (constSizeSym->type->kind == TypeKind::ConstValue) {
+          arr = Type::makeArray(elemType, static_cast<int>(constSizeSym->type->constIntValue));
+        } else if (constSizeSym->type->isGenericParam() &&
+                   constSizeSym->type->isConstGeneric) {
+          arr = Type::makeArray(elemType, constSizeSym->type);
+        }
+      }
+    }
+    if (!arr) {
+      arr = Type::makeArray(elemType, ast->arraySize);
+    }
     arr->isConst = ast->isConst || (elemType && elemType->isConst);
     return arr;
   }
   if (ast->isSlice) {
     auto elemType = resolveTypeAST(ast->elementType);
-    auto sl = Type::makeSlice(elemType);
+    auto sl = makeSliceStructType(elemType, ast->loc);
     sl->isConst = ast->isConst;
     return sl;
   }
@@ -640,7 +732,22 @@ TypePtr TypeChecker::resolveTypeAST(TypeASTPtr ast) {
     std::vector<TypePtr> argTypes;
     for (size_t i = 0;
          i < aliasAST->typeParams.size() && i < ast->templateArgs.size(); ++i) {
-      argTypes.push_back(resolveTypeAST(ast->templateArgs[i]));
+      TypePtr resolvedArg = resolveTypeAST(ast->templateArgs[i]);
+      const std::string& tp = aliasAST->typeParams[i];
+      auto cpIt = aliasAST->constParamTypes.find(tp);
+      if (cpIt != aliasAST->constParamTypes.end() && resolvedArg &&
+          resolvedArg->kind == TypeKind::ConstValue) {
+        TypePtr valType = cpIt->second ? resolveTypeAST(cpIt->second)
+                                       : Type::makePrimitive("int");
+        const bool argBool =
+            resolvedArg->constValueType && resolvedArg->constValueType->name == "bool";
+        const bool expectedBool = valType && valType->name == "bool";
+        if (argBool == expectedBool) {
+          resolvedArg = Type::makeConstValue(
+              resolvedArg->name, resolvedArg->constIntValue, valType);
+        }
+      }
+      argTypes.push_back(resolvedArg);
     }
     m_symbolTable.enterScope();
     for (size_t i = 0; i < aliasAST->typeParams.size() && i < argTypes.size();
@@ -677,13 +784,13 @@ TypePtr TypeChecker::resolveTypeAST(TypeASTPtr ast) {
                             ? Type::makeStruct(type->name, resolvedArgs)
                             : Type::makeUnion(type->name, resolvedArgs);
     instantiated->fields = type->fields;
-    instantiated->isConst = ast->isConst;
+    instantiated->isConst = (type && type->isConst) || ast->isConst;
     instantiateType(instantiated, ast->loc);
     return instantiated;
   }
 
   auto res = std::make_shared<Type>(*type);
-  res->isConst = ast->isConst;
+  res->isConst = (type && type->isConst) || ast->isConst;
   return res;
 }
 
@@ -693,6 +800,7 @@ static bool containsGenericParam(TypePtr type) {
   if (type->pointerBase && containsGenericParam(type->pointerBase)) return true;
   if (type->elementType && containsGenericParam(type->elementType)) return true;
   if (type->keyType && containsGenericParam(type->keyType)) return true;
+  if (type->arraySizeType && containsGenericParam(type->arraySizeType)) return true;
   if (type->aliasTarget && containsGenericParam(type->aliasTarget)) return true;
   for (const auto& arg : type->typeArgs) {
     if (containsGenericParam(arg)) return true;
@@ -843,7 +951,7 @@ void TypeChecker::instantiateType(TypePtr type, const Location& loc) {
     }
   } guard{m_instantiatingTypeKeys, m_typeInstantiationStack, key};
 
-  if (type->isStruct()) {
+    if (type->isStruct()) {
     auto it = m_genericStructDecls.find(type->name);
     if (it != m_genericStructDecls.end()) {
       auto templateDecl = it->second;
@@ -851,7 +959,32 @@ void TypeChecker::instantiateType(TypePtr type, const Location& loc) {
       for (size_t i = 0;
            i < templateDecl->typeParams.size() && i < type->typeArgs.size();
            ++i) {
-        bindings[templateDecl->typeParams[i]] = type->typeArgs[i];
+        const std::string& tp = templateDecl->typeParams[i];
+        TypePtr arg = type->typeArgs[i];
+        auto cpIt = templateDecl->constParamTypes.find(tp);
+        if (cpIt != templateDecl->constParamTypes.end()) {
+          if (!arg || arg->kind != TypeKind::ConstValue) {
+            error(loc, "Expected const literal generic argument for parameter '" +
+                           tp + "' of '" + templateDecl->name + "'");
+            return;
+          }
+          TypePtr valType = cpIt->second ? resolveTypeAST(cpIt->second)
+                                         : Type::makePrimitive("int");
+          const bool argBool =
+              arg->constValueType && arg->constValueType->name == "bool";
+          const bool expectedBool = valType && valType->name == "bool";
+          if (argBool != expectedBool) {
+            error(loc, "Const generic argument type mismatch for parameter '" +
+                           tp + "' of '" + templateDecl->name + "'");
+            return;
+          }
+          arg = Type::makeConstValue(arg->name, arg->constIntValue, valType);
+        } else if (arg && arg->kind == TypeKind::ConstValue) {
+          error(loc, "Expected type argument for generic parameter '" + tp +
+                         "' of '" + templateDecl->name + "'");
+          return;
+        }
+        bindings[tp] = arg;
       }
 
       m_symbolTable.enterScope();
@@ -859,6 +992,11 @@ void TypeChecker::instantiateType(TypePtr type, const Location& loc) {
         auto bIt = bindings.find(tp);
         if (bIt != bindings.end() && bIt->second) {
           m_symbolTable.defineType(tp, bIt->second);
+        } else if (auto cpIt = templateDecl->constParamTypes.find(tp);
+                   cpIt != templateDecl->constParamTypes.end()) {
+          TypePtr valType = cpIt->second ? resolveTypeAST(cpIt->second)
+                                         : Type::makePrimitive("int");
+          m_symbolTable.defineType(tp, Type::makeConstGenericParam(tp, valType));
         } else {
           m_symbolTable.defineType(tp, Type::makeGenericParam(tp));
         }
@@ -910,6 +1048,11 @@ void TypeChecker::instantiateType(TypePtr type, const Location& loc) {
         auto bIt = bindings.find(tp);
         if (bIt != bindings.end() && bIt->second) {
           m_symbolTable.defineType(tp, bIt->second);
+        } else if (auto cpIt = templateDecl->constParamTypes.find(tp);
+                   cpIt != templateDecl->constParamTypes.end()) {
+          TypePtr valType = cpIt->second ? resolveTypeAST(cpIt->second)
+                                         : Type::makePrimitive("int");
+          m_symbolTable.defineType(tp, Type::makeConstGenericParam(tp, valType));
         } else {
           m_symbolTable.defineType(tp, Type::makeGenericParam(tp));
         }
@@ -941,6 +1084,17 @@ void TypeChecker::instantiateType(TypePtr type, const Location& loc) {
   }
 }
 
+TypePtr TypeChecker::makeSliceStructType(TypePtr elemType,
+                                           const Location& loc) {
+  TypePtr sliceType =
+      Type::makeStruct("Slice", {elemType ? elemType : Type::makeUnknown()});
+  if (elemType && !containsGenericParam(elemType) &&
+      !containsUnknownType(elemType)) {
+    instantiateType(sliceType, loc);
+  }
+  return sliceType;
+}
+
 static TypePtr canonicalizeTypeAliases(TypePtr type) {
   if (!type) return nullptr;
   if (type->kind == TypeKind::Alias && type->aliasTarget) {
@@ -961,6 +1115,12 @@ static TypePtr canonicalizeTypeAliases(TypePtr type) {
   }
   if (type->keyType) {
     result->keyType = canonicalizeTypeAliases(type->keyType);
+  }
+  if (type->arraySizeType) {
+    result->arraySizeType = canonicalizeTypeAliases(type->arraySizeType);
+  }
+  if (type->constValueType) {
+    result->constValueType = canonicalizeTypeAliases(type->constValueType);
   }
   if (type->returnType) {
     result->returnType = canonicalizeTypeAliases(type->returnType);
@@ -984,17 +1144,35 @@ std::string TypeChecker::instantiateFunction(std::shared_ptr<FunctionDeclAST> fD
     return fDecl->mangledName.empty() ? fDecl->name : fDecl->mangledName;
   }
 
+  std::map<std::string, TypePtr> normalizedBindings = bindings;
   for (const auto& tp : fDecl->typeParams) {
-    auto it = bindings.find(tp);
-    if (it == bindings.end() || !it->second || containsGenericParam(it->second)) {
+    auto it = normalizedBindings.find(tp);
+    if (it == normalizedBindings.end() || !it->second || containsGenericParam(it->second)) {
+      return "";
+    }
+    auto cpIt = fDecl->constParamTypes.find(tp);
+    if (cpIt != fDecl->constParamTypes.end()) {
+      if (it->second->kind != TypeKind::ConstValue) {
+        return "";
+      }
+      TypePtr valType = cpIt->second ? resolveTypeAST(cpIt->second)
+                                     : Type::makePrimitive("int");
+      const bool argBool =
+          it->second->constValueType && it->second->constValueType->name == "bool";
+      const bool expectedBool = valType && valType->name == "bool";
+      if (argBool != expectedBool) {
+        return "";
+      }
+      it->second = Type::makeConstValue(it->second->name, it->second->constIntValue, valType);
+    } else if (it->second->kind == TypeKind::ConstValue) {
       return "";
     }
   }
 
   m_symbolTable.enterScope();
   for (const auto& tp : fDecl->typeParams) {
-    auto bIt = bindings.find(tp);
-    if (bIt != bindings.end()) {
+    auto bIt = normalizedBindings.find(tp);
+    if (bIt != normalizedBindings.end()) {
       m_symbolTable.defineType(tp, bIt->second);
     } else {
       m_symbolTable.defineType(tp, Type::makeGenericParam(tp));
@@ -1006,7 +1184,7 @@ std::string TypeChecker::instantiateFunction(std::shared_ptr<FunctionDeclAST> fD
   for (const auto& p : fDecl->parameters) {
     TypePtr pType = resolveTypeAST(p.typeAst);
     if (p.isVariadic) pType = normalizeVariadicParameterType(pType);
-    TypePtr subPType = pType ? pType->substitute(bindings) : nullptr;
+    TypePtr subPType = pType ? pType->substitute(normalizedBindings) : nullptr;
     pTypes.push_back(subPType);
     instParams.push_back(
         {p.name, makeTypeASTFromType(subPType, loc), p.isVariadic, p.isPack});
@@ -1019,8 +1197,8 @@ std::string TypeChecker::instantiateFunction(std::shared_ptr<FunctionDeclAST> fD
     if (sym && sym->type) {
       std::vector<TypePtr> tArgs;
       for (const auto& tp : fDecl->typeParams) {
-        auto bIt = bindings.find(tp);
-        if (bIt != bindings.end()) tArgs.push_back(bIt->second);
+        auto bIt = normalizedBindings.find(tp);
+        if (bIt != normalizedBindings.end()) tArgs.push_back(bIt->second);
       }
       if (!tArgs.empty()) {
         auto instType = Type::makeStruct(scopedOwner, tArgs);
@@ -1034,8 +1212,8 @@ std::string TypeChecker::instantiateFunction(std::shared_ptr<FunctionDeclAST> fD
   if (!fDecl->typeParams.empty()) {
     instMangled += "_G";
     for (const auto& tp : fDecl->typeParams) {
-      auto binding = bindings.find(tp);
-      if (binding != bindings.end()) {
+      auto binding = normalizedBindings.find(tp);
+      if (binding != normalizedBindings.end()) {
         instMangled += mangleType(binding->second, true);
       }
     }
@@ -1050,11 +1228,15 @@ std::string TypeChecker::instantiateFunction(std::shared_ptr<FunctionDeclAST> fD
   m_instantiatedFuncKeys.insert(instMangled);
 
   TypePtr retType = resolveTypeAST(fDecl->returnTypeAst);
-  TypePtr subRetType =
-      retType ? retType->substitute(bindings) : Type::makePrimitive("void");
+  TypePtr subRetType = retType ? retType->substitute(normalizedBindings)
+                               : Type::makePrimitive("void");
   TypeASTPtr instRetAst = makeTypeASTFromType(subRetType, loc);
   ExprPtr instBody = cloneExpr(fDecl->body);
-  substituteGenericExpressionTypes(instBody, bindings);
+  std::map<std::string, TypePtr> bodyBindings = normalizedBindings;
+  for (const auto& p : fDecl->parameters) {
+    bodyBindings.erase(p.name);
+  }
+  substituteGenericExpressionTypes(instBody, bodyBindings);
 
   auto instFunc = std::make_shared<FunctionDeclAST>(
       loc, fDecl->name, scopedOwner,
@@ -1071,7 +1253,10 @@ std::string TypeChecker::instantiateFunction(std::shared_ptr<FunctionDeclAST> fD
   m_symbolTable.defineFunction(instFunc->name, instFunc->ownerTypeName,
                                instFunc->inferredType, instFunc, instMangled);
 
+  bool savedDisallowCustomOperators = m_disallowCustomOperators;
+  m_disallowCustomOperators = false;
   checkDeclaration(instFunc);
+  m_disallowCustomOperators = savedDisallowCustomOperators;
 
   m_symbolTable.exitScope();
 
@@ -1082,9 +1267,45 @@ std::string TypeChecker::instantiateFunction(std::shared_ptr<FunctionDeclAST> fD
 }
 
 void TypeChecker::substituteGenericExpressionTypes(
-    ExprPtr expr, const std::map<std::string, TypePtr>& bindings) {
-  std::function<void(ExprPtr)> visitExpression;
-  std::function<void(StmtPtr)> visitStatement;
+    ExprPtr& expr, const std::map<std::string, TypePtr>& bindings) {
+  std::function<void(ExprPtr&, std::unordered_set<std::string>&)> visitExpression;
+  std::function<void(StmtPtr, std::unordered_set<std::string>&)> visitStatement;
+
+  auto makeConstValueExpr = [&](TypePtr valType, const Location& loc) -> ExprPtr {
+    if (!valType || valType->kind != TypeKind::ConstValue) return nullptr;
+    TypePtr elemType = valType->constValueType;
+    if (elemType && elemType->name == "bool") {
+      auto b = std::make_shared<BoolLiteralExprAST>(loc, valType->constIntValue != 0);
+      b->inferredType = elemType;
+      return b;
+    }
+    if (elemType && elemType->name == "char") {
+      auto c = std::make_shared<CharLiteralExprAST>(
+          loc, std::string(1, static_cast<char>(valType->constIntValue)));
+      c->inferredType = elemType;
+      return c;
+    }
+    long long v = valType->constIntValue;
+    ExprPtr numLit = nullptr;
+    if (v < 0) {
+      auto pos = std::make_shared<IntegerLiteralExprAST>(loc, std::to_string(-v));
+      pos->inferredType = Type::makePrimitive("int");
+      auto neg = std::make_shared<UnaryExprAST>(loc, "-", pos);
+      neg->inferredType = Type::makePrimitive("int");
+      numLit = neg;
+    } else {
+      auto lit = std::make_shared<IntegerLiteralExprAST>(loc, std::to_string(v));
+      lit->inferredType = Type::makePrimitive("int");
+      numLit = lit;
+    }
+    if (elemType && elemType->name != "int") {
+      auto castExpr = std::make_shared<CastExprAST>(
+          loc, numLit, makeTypeASTFromType(elemType, loc));
+      castExpr->inferredType = elemType;
+      return castExpr;
+    }
+    return numLit;
+  };
 
   auto substituteAnnotation = [&](TypeASTPtr& annotation) {
     if (!annotation) return;
@@ -1095,85 +1316,102 @@ void TypeChecker::substituteGenericExpressionTypes(
     }
   };
 
-  visitStatement = [&](StmtPtr stmt) {
+  visitStatement = [&](StmtPtr stmt, std::unordered_set<std::string>& shadowed) {
     if (!stmt) return;
     if (stmt->inferredType) {
       stmt->inferredType = stmt->inferredType->substitute(bindings);
     }
     if (auto variable = std::dynamic_pointer_cast<VarDeclStmtAST>(stmt)) {
       substituteAnnotation(variable->typeAst);
-      visitExpression(variable->initializer);
+      visitExpression(variable->initializer, shadowed);
+      shadowed.insert(variable->name);
     } else if (auto binding =
                    std::dynamic_pointer_cast<StructuralBindingStmtAST>(stmt)) {
       substituteAnnotation(binding->typeAst);
-      visitExpression(binding->initializer);
+      visitExpression(binding->initializer, shadowed);
+      for (const auto& sym : binding->symbols) shadowed.insert(sym);
     } else if (auto expression =
                    std::dynamic_pointer_cast<ExprStmtAST>(stmt)) {
-      visitExpression(expression->expr);
+      visitExpression(expression->expr, shadowed);
     } else if (auto returned =
                    std::dynamic_pointer_cast<ReturnStmtAST>(stmt)) {
-      visitExpression(returned->value);
+      visitExpression(returned->value, shadowed);
     } else if (auto yielded =
                    std::dynamic_pointer_cast<YieldStmtAST>(stmt)) {
-      visitExpression(yielded->value);
+      visitExpression(yielded->value, shadowed);
     } else if (auto deferred =
                    std::dynamic_pointer_cast<DeferStmtAST>(stmt)) {
-      visitStatement(deferred->deferredStmt);
+      visitStatement(deferred->deferredStmt, shadowed);
     } else if (auto loop = std::dynamic_pointer_cast<WhileStmtAST>(stmt)) {
-      visitExpression(loop->condition);
-      visitStatement(loop->body);
+      visitExpression(loop->condition, shadowed);
+      visitStatement(loop->body, shadowed);
     } else if (auto loop = std::dynamic_pointer_cast<DoWhileStmtAST>(stmt)) {
-      visitStatement(loop->body);
-      visitExpression(loop->condition);
+      visitStatement(loop->body, shadowed);
+      visitExpression(loop->condition, shadowed);
     } else if (auto loop = std::dynamic_pointer_cast<ForStmtAST>(stmt)) {
-      visitStatement(loop->init);
-      visitExpression(loop->condition);
-      visitExpression(loop->post);
-      visitStatement(loop->body);
+      auto loopShadowed = shadowed;
+      visitStatement(loop->init, loopShadowed);
+      visitExpression(loop->condition, loopShadowed);
+      visitExpression(loop->post, loopShadowed);
+      visitStatement(loop->body, loopShadowed);
     } else if (auto loop = std::dynamic_pointer_cast<ForEachStmtAST>(stmt)) {
-      visitExpression(loop->iterable);
-      visitStatement(loop->body);
-      if (loop->loweredLoop) visitStatement(loop->loweredLoop);
+      visitExpression(loop->iterable, shadowed);
+      auto loopShadowed = shadowed;
+      loopShadowed.insert(loop->elementName);
+      visitStatement(loop->body, loopShadowed);
+      if (loop->loweredLoop) visitStatement(loop->loweredLoop, shadowed);
       for (const auto& expanded : loop->expandedBodies) {
-        visitStatement(expanded);
+        visitStatement(expanded, loopShadowed);
       }
     }
   };
 
-  visitExpression = [&](ExprPtr current) {
+  visitExpression = [&](ExprPtr& current, std::unordered_set<std::string>& shadowed) {
     if (!current) return;
+    if (auto id = std::dynamic_pointer_cast<IdentifierExprAST>(current)) {
+      if (!shadowed.count(id->name)) {
+        auto bIt = bindings.find(id->name);
+        if (bIt != bindings.end() && bIt->second &&
+            bIt->second->kind == TypeKind::ConstValue) {
+          if (ExprPtr rep = makeConstValueExpr(bIt->second, id->loc)) {
+            current = rep;
+            return;
+          }
+        }
+      }
+    }
     if (current->inferredType) {
       current->inferredType = current->inferredType->substitute(bindings);
     }
     if (auto node = std::dynamic_pointer_cast<TupleLiteralExprAST>(current)) {
-      for (const auto& element : node->elements) visitExpression(element);
+      for (auto& element : node->elements) visitExpression(element, shadowed);
     } else if (auto node =
                    std::dynamic_pointer_cast<ArrayLiteralExprAST>(current)) {
-      for (const auto& element : node->elements) visitExpression(element);
+      for (auto& element : node->elements) visitExpression(element, shadowed);
     } else if (auto node =
                    std::dynamic_pointer_cast<MapLiteralExprAST>(current)) {
-      for (const auto& entry : node->entries) {
-        visitExpression(entry.first);
-        visitExpression(entry.second);
+      for (auto& entry : node->entries) {
+        visitExpression(entry.first, shadowed);
+        visitExpression(entry.second, shadowed);
       }
     } else if (auto node = std::dynamic_pointer_cast<IndexExprAST>(current)) {
-      visitExpression(node->target);
-      visitExpression(node->index);
+      visitExpression(node->target, shadowed);
+      visitExpression(node->index, shadowed);
     } else if (auto node = std::dynamic_pointer_cast<SliceExprAST>(current)) {
-      visitExpression(node->target);
-      visitExpression(node->startExpr);
-      visitExpression(node->endExpr);
+      visitExpression(node->target, shadowed);
+      visitExpression(node->startExpr, shadowed);
+      visitExpression(node->endExpr, shadowed);
     } else if (auto node = std::dynamic_pointer_cast<BinaryExprAST>(current)) {
-      visitExpression(node->left);
-      visitExpression(node->right);
+      visitExpression(node->left, shadowed);
+      visitExpression(node->right, shadowed);
     } else if (auto node = std::dynamic_pointer_cast<UnaryExprAST>(current)) {
-      visitExpression(node->operand);
+      visitExpression(node->operand, shadowed);
     } else if (auto node =
                    std::dynamic_pointer_cast<PostfixUnaryExprAST>(current)) {
-      visitExpression(node->operand);
+      visitExpression(node->operand, shadowed);
     } else if (auto node =
                    std::dynamic_pointer_cast<MemberAccessExprAST>(current)) {
-      visitExpression(node->object);
+      visitExpression(node->object, shadowed);
     } else if (auto node = std::dynamic_pointer_cast<CallExprAST>(current)) {
       for (auto& typeArg : node->templateArgs) {
         substituteAnnotation(typeArg);
@@ -1185,9 +1423,9 @@ void TypeChecker::substituteGenericExpressionTypes(
         node->targetReturnType =
             node->targetReturnType->substitute(bindings);
       }
-      visitExpression(node->callee);
-      for (const auto& argument : node->arguments)
-        visitExpression(argument);
+      visitExpression(node->callee, shadowed);
+      for (auto& argument : node->arguments)
+        visitExpression(argument, shadowed);
     } else if (auto node =
                    std::dynamic_pointer_cast<StaticMethodCallExprAST>(current)) {
       for (auto& typeArg : node->templateArgs) {
@@ -1200,46 +1438,51 @@ void TypeChecker::substituteGenericExpressionTypes(
         node->targetReturnType =
             node->targetReturnType->substitute(bindings);
       }
-      for (const auto& argument : node->arguments)
-        visitExpression(argument);
+      for (auto& argument : node->arguments)
+        visitExpression(argument, shadowed);
     } else if (auto node =
                    std::dynamic_pointer_cast<StructInitExprAST>(current)) {
       substituteAnnotation(node->structType);
-      for (const auto& field : node->fieldInits)
-        visitExpression(field.second);
+      for (auto& field : node->fieldInits)
+        visitExpression(field.second, shadowed);
     } else if (auto node = std::dynamic_pointer_cast<YieldExprAST>(current)) {
-      visitExpression(node->yieldedExpr);
+      visitExpression(node->yieldedExpr, shadowed);
     } else if (auto node = std::dynamic_pointer_cast<BlockExprAST>(current)) {
+      auto blockShadowed = shadowed;
       for (const auto& statement : node->statements)
-        visitStatement(statement);
-      visitExpression(node->yieldExpr);
+        visitStatement(statement, blockShadowed);
+      visitExpression(node->yieldExpr, blockShadowed);
     } else if (auto node = std::dynamic_pointer_cast<IfExprAST>(current)) {
-      visitExpression(node->condition);
-      visitExpression(node->thenBranch);
-      visitExpression(node->elseBranch);
+      visitExpression(node->condition, shadowed);
+      visitExpression(node->thenBranch, shadowed);
+      visitExpression(node->elseBranch, shadowed);
     } else if (auto node = std::dynamic_pointer_cast<SwitchExprAST>(current)) {
-      visitExpression(node->targetExpr);
-      for (const auto& item : node->cases) {
-        visitExpression(item.pattern);
-        visitExpression(item.rangeEnd);
-        visitExpression(item.body);
+      visitExpression(node->targetExpr, shadowed);
+      for (auto& item : node->cases) {
+        visitExpression(item.pattern, shadowed);
+        visitExpression(item.rangeEnd, shadowed);
+        visitExpression(item.body, shadowed);
       }
     } else if (auto node =
                    std::dynamic_pointer_cast<ClosureExprAST>(current)) {
-      for (auto& param : node->params)
+      auto closureShadowed = shadowed;
+      for (auto& param : node->params) {
         substituteAnnotation(param.typeAst);
+        closureShadowed.insert(param.name);
+      }
       substituteAnnotation(node->returnTypeAst);
-      visitExpression(node->body);
+      visitExpression(node->body, closureShadowed);
     } else if (auto node = std::dynamic_pointer_cast<AssignExprAST>(current)) {
-      visitExpression(node->target);
-      visitExpression(node->value);
+      visitExpression(node->target, shadowed);
+      visitExpression(node->value, shadowed);
     } else if (auto node = std::dynamic_pointer_cast<CastExprAST>(current)) {
       substituteAnnotation(node->targetTypeAst);
-      visitExpression(node->expr);
+      visitExpression(node->expr, shadowed);
     }
   };
 
-  visitExpression(expr);
+  std::unordered_set<std::string> initialShadowed;
+  visitExpression(expr, initialShadowed);
 }
 
 void TypeChecker::registerTypes(std::shared_ptr<ProgramAST> program) {
@@ -1248,7 +1491,14 @@ void TypeChecker::registerTypes(std::shared_ptr<ProgramAST> program) {
       m_allStructDecls[sDecl->name] = sDecl;
       std::vector<TypePtr> typeParams;
       for (const auto& tp : sDecl->typeParams) {
-        typeParams.push_back(Type::makeGenericParam(tp));
+        auto cpIt = sDecl->constParamTypes.find(tp);
+        if (cpIt != sDecl->constParamTypes.end()) {
+          TypePtr valType = cpIt->second ? resolveTypeAST(cpIt->second)
+                                         : Type::makePrimitive("int");
+          typeParams.push_back(Type::makeConstGenericParam(tp, valType));
+        } else {
+          typeParams.push_back(Type::makeGenericParam(tp));
+        }
       }
       auto stType = Type::makeStruct(sDecl->name, typeParams);
       m_symbolTable.defineType(sDecl->name, stType);
@@ -1266,7 +1516,14 @@ void TypeChecker::registerTypes(std::shared_ptr<ProgramAST> program) {
     } else if (auto uDecl = std::dynamic_pointer_cast<UnionDeclAST>(decl)) {
       std::vector<TypePtr> typeParams;
       for (const auto& tp : uDecl->typeParams) {
-        typeParams.push_back(Type::makeGenericParam(tp));
+        auto cpIt = uDecl->constParamTypes.find(tp);
+        if (cpIt != uDecl->constParamTypes.end()) {
+          TypePtr valType = cpIt->second ? resolveTypeAST(cpIt->second)
+                                         : Type::makePrimitive("int");
+          typeParams.push_back(Type::makeConstGenericParam(tp, valType));
+        } else {
+          typeParams.push_back(Type::makeGenericParam(tp));
+        }
       }
       auto unType = Type::makeUnion(uDecl->name, typeParams);
       m_symbolTable.defineType(uDecl->name, unType);
@@ -1295,7 +1552,14 @@ void TypeChecker::registerTypes(std::shared_ptr<ProgramAST> program) {
       if (sym && sym->type) {
         m_symbolTable.enterScope();
         for (const auto& tp : sDecl->typeParams) {
-          m_symbolTable.defineType(tp, Type::makeGenericParam(tp));
+          auto cpIt = sDecl->constParamTypes.find(tp);
+          if (cpIt != sDecl->constParamTypes.end()) {
+            TypePtr valType = cpIt->second ? resolveTypeAST(cpIt->second)
+                                           : Type::makePrimitive("int");
+            m_symbolTable.defineType(tp, Type::makeConstGenericParam(tp, valType));
+          } else {
+            m_symbolTable.defineType(tp, Type::makeGenericParam(tp));
+          }
         }
         for (const auto& alias : sDecl->typeAliases) {
           if (alias) {
@@ -1320,7 +1584,14 @@ void TypeChecker::registerTypes(std::shared_ptr<ProgramAST> program) {
       if (sym && sym->type) {
         m_symbolTable.enterScope();
         for (const auto& tp : uDecl->typeParams) {
-          m_symbolTable.defineType(tp, Type::makeGenericParam(tp));
+          auto cpIt = uDecl->constParamTypes.find(tp);
+          if (cpIt != uDecl->constParamTypes.end()) {
+            TypePtr valType = cpIt->second ? resolveTypeAST(cpIt->second)
+                                           : Type::makePrimitive("int");
+            m_symbolTable.defineType(tp, Type::makeConstGenericParam(tp, valType));
+          } else {
+            m_symbolTable.defineType(tp, Type::makeGenericParam(tp));
+          }
         }
         sym->type->fields.clear();
         for (auto& f : uDecl->fields) {
@@ -1428,9 +1699,43 @@ void TypeChecker::registerFunctions(std::shared_ptr<ProgramAST> program) {
         }
       }
 
+      if (!fDecl->ownerTypeName.empty()) {
+        const std::vector<std::string>* ownerParams = nullptr;
+        const std::map<std::string, TypeASTPtr>* ownerConstParams = nullptr;
+        if (auto sIt = m_genericStructDecls.find(fDecl->ownerTypeName);
+            sIt != m_genericStructDecls.end() && sIt->second) {
+          ownerParams = &sIt->second->typeParams;
+          ownerConstParams = &sIt->second->constParamTypes;
+        } else if (auto uIt = m_genericUnionDecls.find(fDecl->ownerTypeName);
+                   uIt != m_genericUnionDecls.end() && uIt->second) {
+          ownerParams = &uIt->second->typeParams;
+          ownerConstParams = &uIt->second->constParamTypes;
+        }
+        if (ownerParams && ownerConstParams && !ownerConstParams->empty()) {
+          for (size_t i = 0;
+               i < fDecl->typeParams.size() && i < ownerParams->size(); ++i) {
+            const std::string& tp = fDecl->typeParams[i];
+            const std::string& ownerTp = (*ownerParams)[i];
+            if (fDecl->constParamTypes.find(tp) == fDecl->constParamTypes.end()) {
+              auto ocp = ownerConstParams->find(ownerTp);
+              if (ocp != ownerConstParams->end()) {
+                fDecl->constParamTypes[tp] = ocp->second;
+              }
+            }
+          }
+        }
+      }
+
       m_symbolTable.enterScope();
       for (const auto& tp : fDecl->typeParams) {
-        m_symbolTable.defineType(tp, Type::makeGenericParam(tp));
+        auto cpIt = fDecl->constParamTypes.find(tp);
+        if (cpIt != fDecl->constParamTypes.end()) {
+          TypePtr valType = cpIt->second ? resolveTypeAST(cpIt->second)
+                                         : Type::makePrimitive("int");
+          m_symbolTable.defineType(tp, Type::makeConstGenericParam(tp, valType));
+        } else {
+          m_symbolTable.defineType(tp, Type::makeGenericParam(tp));
+        }
       }
       std::vector<TypePtr> pTypes;
       for (const auto& p : fDecl->parameters) {
@@ -1771,6 +2076,38 @@ void TypeChecker::processImports(std::shared_ptr<ProgramAST> program) {
   }
 }
 
+void TypeChecker::importPreludeIfAvailable(std::shared_ptr<ProgramAST> program) {
+  if (!program) return;
+  std::string fname = program->loc.filename;
+  std::replace(fname.begin(), fname.end(), '\\', '/');
+  auto endsWith = [&](const std::string& suffix) {
+    return fname.size() >= suffix.size() &&
+           fname.compare(fname.size() - suffix.size(), suffix.size(), suffix) == 0;
+  };
+  if (endsWith("std/prelude.g") || endsWith("std/index.g") ||
+      endsWith("std/iter.g") || endsWith("std/container/slice.g")) {
+    return;
+  }
+  const std::vector<std::string> searchPaths = {
+      "std/prelude.g", "prelude.g", "../std/prelude.g",
+      "/app/applet/cpp/std/prelude.g"};
+  bool found = m_virtualModuleSources.count("std.prelude") > 0;
+  if (!found) {
+    for (const auto& sp : searchPaths) {
+      std::ifstream f(sp);
+      if (f.is_open()) {
+        found = true;
+        break;
+      }
+    }
+  }
+  if (!found) return;
+  auto synthetic = std::make_shared<ProgramAST>(program->loc);
+  synthetic->imports.push_back(
+      ImportStmtAST(program->loc, {ImportItem{"std.prelude", {}}}));
+  processImports(synthetic);
+}
+
 TypeCheckResult TypeChecker::check(std::shared_ptr<ProgramAST> program) {
   m_result = TypeCheckResult();
   m_disallowCustomOperators = false;
@@ -1788,6 +2125,7 @@ TypeCheckResult TypeChecker::check(std::shared_ptr<ProgramAST> program) {
 
   if (!program) return m_result;
 
+  importPreludeIfAvailable(program);
   processImports(program);
 
   registerTypes(program);
@@ -2018,8 +2356,9 @@ static bool canCastDiscardConstCheck(TypePtr src, TypePtr target) {
   TypePtr t = target->underlyingType();
   if (!s || !t) return true;
 
-  if ((s->isArray() || s->isSlice()) && t->isPointer()) {
-    TypePtr elem = s->elementType ? s->elementType->underlyingType() : nullptr;
+  if ((s->isArray() || isSliceStructType(s)) && t->isPointer()) {
+    TypePtr rawElem = s->isArray() ? s->elementType : sliceElementType(s);
+    TypePtr elem = rawElem ? rawElem->underlyingType() : nullptr;
     TypePtr tb = t->pointerBase ? t->pointerBase->underlyingType() : nullptr;
     if (elem && tb && elem->isConst && !tb->isConst) return false;
     if (elem && tb && elem->isPointer() && tb->isPointer()) {
@@ -2120,13 +2459,49 @@ static bool isAssignable(TypePtr src, TypePtr target) {
     return canQualConvert(effSrc, effTarget);
   }
 
-  // C-style array/slice decay: T[N] or T[] -> U* only if T* qualifies as U*
+  // C-style array/slice decay: T[N] or Slice<T> -> U* only if T* qualifies as U*
   if (effTarget->isPointer() &&
-      (effSrc->isArray() || effSrc->isSlice())) {
-    if (!effSrc->elementType) return false;
-    if (effSrc->elementType->isUnknown()) return true;
-    TypePtr virtualPtr = Type::makePointer(effSrc->elementType, false);
+      (effSrc->isArray() || isSliceStructType(effSrc))) {
+    TypePtr sElem = effSrc->isArray() ? effSrc->elementType : sliceElementType(effSrc);
+    if (!sElem) return false;
+    if (sElem->isUnknown()) return true;
+    TypePtr virtualPtr = Type::makePointer(sElem, false);
     return canQualConvert(virtualPtr, effTarget);
+  }
+
+  if ((effTarget->isArray() || isSliceStructType(effTarget)) &&
+      (effSrc->isArray() || isSliceStructType(effSrc))) {
+    if (effTarget->isArray() && effSrc->isArray()) {
+      if (effTarget->arraySizeType || effSrc->arraySizeType) {
+        const bool targetGeneric =
+            effTarget->arraySizeType && effTarget->arraySizeType->isGenericParam();
+        const bool srcGeneric =
+            effSrc->arraySizeType && effSrc->arraySizeType->isGenericParam();
+        if (!targetGeneric && !srcGeneric) {
+          if (!effTarget->arraySizeType || !effSrc->arraySizeType ||
+              !effTarget->arraySizeType->equals(effSrc->arraySizeType, false)) {
+            return false;
+          }
+        }
+      } else if (effTarget->arraySize != effSrc->arraySize) {
+        return false;
+      }
+    }
+    TypePtr rawSrcElem = effSrc->isArray() ? effSrc->elementType : sliceElementType(effSrc);
+    TypePtr rawTgtElem = effTarget->isArray() ? effTarget->elementType : sliceElementType(effTarget);
+    if (rawTgtElem && rawSrcElem) {
+      TypePtr sElem = rawSrcElem->underlyingType();
+      TypePtr tElem = rawTgtElem->underlyingType();
+      if (sElem && tElem) {
+        if (sElem->isConst && !tElem->isConst) return false;
+        if (sElem->equals(tElem, false)) return true;
+        if (isSliceStructType(effTarget) && sElem->isPointer() && tElem->isPointer()) {
+          return canQualConvert(sElem, tElem);
+        }
+      }
+      return isAssignable(rawSrcElem, rawTgtElem);
+    }
+    return true;
   }
 
   if ((effTarget->isStruct() || effTarget->isUnion()) &&
@@ -2146,27 +2521,6 @@ static bool isAssignable(TypePtr src, TypePtr target) {
       if (allOk) return true;
     }
     return false;
-  }
-
-  if ((effTarget->isArray() || effTarget->isSlice()) &&
-      (effSrc->isArray() || effSrc->isSlice())) {
-    if (effTarget->isArray() && effSrc->isArray() &&
-        effTarget->arraySize != effSrc->arraySize) {
-      return false;
-    }
-    if (effTarget->elementType && effSrc->elementType) {
-      TypePtr sElem = effSrc->elementType->underlyingType();
-      TypePtr tElem = effTarget->elementType->underlyingType();
-      if (sElem && tElem) {
-        if (sElem->isConst && !tElem->isConst) return false;
-        if (sElem->equals(tElem, false)) return true;
-        if (effTarget->isSlice() && sElem->isPointer() && tElem->isPointer()) {
-          return canQualConvert(sElem, tElem);
-        }
-      }
-      return isAssignable(effSrc->elementType, effTarget->elementType);
-    }
-    return true;
   }
 
   if (effTarget->isHashMap() && effSrc->isHashMap()) {
@@ -2224,10 +2578,12 @@ static bool isVariadicArgAssignable(TypePtr src, TypePtr target) {
   if (target->kind == TypeKind::Unknown || src->kind == TypeKind::Unknown)
     return true;
 
-  if ((target->isArray() || target->isSlice()) &&
-      (src->isArray() || src->isSlice())) {
-    if (target->elementType && src->elementType) {
-      return isVariadicArgAssignable(src->elementType, target->elementType);
+  if ((target->isArray() || isSliceStructType(target)) &&
+      (src->isArray() || isSliceStructType(src))) {
+    TypePtr tElem = target->isArray() ? target->elementType : sliceElementType(target);
+    TypePtr sElem = src->isArray() ? src->elementType : sliceElementType(src);
+    if (tElem && sElem) {
+      return isVariadicArgAssignable(sElem, tElem);
     }
   }
   return isAssignable(src, target);
@@ -2279,7 +2635,7 @@ static std::string describeAssignableFailure(TypePtr src, TypePtr target) {
   if (!t) t = target;
 
   if (s->isNull() && !t->isPointer() && !t->isNull()) {
-    return "'nullptr' can only convert to pointer or Box<T> types";
+    return "'nullptr' can only convert to pointer or Ref<T> types";
   }
   if (isFloatType(s) && isIntegerType(t)) {
     return "use an explicit cast `'expr as " + target->toString() + "'` to truncate floating-point value";
@@ -2303,10 +2659,11 @@ static std::string describeAssignableFailure(TypePtr src, TypePtr target) {
     }
     if (!reason.empty()) return reason;
   }
-  if ((s->isArray() || s->isSlice()) && t->isPointer()) {
-    if (s->elementType) {
+  if ((s->isArray() || isSliceStructType(s)) && t->isPointer()) {
+    TypePtr sElem = s->isArray() ? s->elementType : sliceElementType(s);
+    if (sElem) {
       std::string reason;
-      canQualConvert(Type::makePointer(s->elementType, false), t, &reason);
+      canQualConvert(Type::makePointer(sElem, false), t, &reason);
       if (!reason.empty()) return reason;
     }
   }
@@ -2361,21 +2718,21 @@ bool TypeChecker::isExprConstLvalue(ExprPtr expr) {
     return false;
   }
   if (auto idx = std::dynamic_pointer_cast<IndexExprAST>(expr)) {
+    if (idx->inferredType && idx->inferredType->isConst) return true;
+    if (idx->isOverloadedOperator && idx->returnsElementPointer &&
+        idx->targetReturnType) {
+      TypePtr rt = idx->targetReturnType->underlyingType();
+      if (rt && rt->isPointer() && rt->pointerBase &&
+          rt->pointerBase->isConst) {
+        return true;
+      }
+      return isExprConstLvalue(idx->target);
+    }
     if (!idx->target || !idx->target->inferredType) return false;
     TypePtr tt = idx->target->inferredType->underlyingType();
     if (!tt) return false;
     if (tt->isPointer()) {
       return tt->pointerBase && tt->pointerBase->isConst;
-    }
-    if (tt->isSlice()) {
-      return tt->elementType && tt->elementType->isConst;
-    }
-    if (tt->isArray()) {
-      return (tt->elementType && tt->elementType->isConst) ||
-             isExprConstLvalue(idx->target);
-    }
-    if (isStdListType(tt) && !tt->typeArgs.empty()) {
-      return tt->typeArgs.front() && tt->typeArgs.front()->isConst;
     }
     return isExprConstLvalue(idx->target);
   }
@@ -2446,7 +2803,7 @@ bool TypeChecker::checkModifiableLvalue(ExprPtr expr, const Location& loc,
     // Only arrays and slices expose `.length` as a computed, read-only
     // property. `List<T>` is a regular stdlib struct with a writable field.
     if (mem->memberName == "length" && objT &&
-        (objT->isArray() || objT->isSlice())) {
+        (objT->isArray() || isSliceStructType(objT))) {
       diagError(loc, "E0384",
                 "Cannot " + opDesc + " read-only '.length' property",
                 "the '.length' property of arrays, slices, and lists is computed and cannot be mutated",
@@ -2585,7 +2942,7 @@ void TypeChecker::checkConditionExpr(ExprPtr cond,
     diagError(cond->loc, "E0308",
               "Invalid condition type '" + condType->toString() + "' in '" +
                   constructName + "'",
-              "conditions must have type 'bool', a numeric type, or a pointer/Box<T> type",
+              "conditions must have type 'bool', a numeric type, or a pointer/Ref<T> type",
               condType->isEnum() ? "enums do not implicitly convert to 'bool'; compare explicitly with '==' or '!='" : "",
               "expected 'bool'");
   }
@@ -2602,21 +2959,57 @@ void TypeChecker::checkDeclaration(DeclPtr decl) {
     const bool isInfix = hasAttribute(fDecl->attributes, "infix_operator");
     const bool isPrefix = hasAttribute(fDecl->attributes, "prefix_operator");
     const bool isPostfix = hasAttribute(fDecl->attributes, "postfix_operator");
+    const bool isAssignOp = hasAttribute(fDecl->attributes, "assign_operator");
+    const bool isIndexOp = hasAttribute(fDecl->attributes, "index_operator");
     const int operatorKinds =
         static_cast<int>(isInfix) + static_cast<int>(isPrefix) +
-        static_cast<int>(isPostfix);
+        static_cast<int>(isPostfix) + static_cast<int>(isAssignOp) +
+        static_cast<int>(isIndexOp);
     if (operatorKinds > 1) {
       error(fDecl->loc,
             "Operator '" + fDecl->name +
                 "' cannot be declared as more than one operator kind");
     } else if (operatorKinds == 1) {
-      const size_t expectedParams = isInfix ? 2 : 1;
-      if (fDecl->parameters.size() != expectedParams) {
-        error(fDecl->loc,
-              std::string(isInfix ? "Infix" : (isPrefix ? "Prefix" : "Postfix")) +
-                  " operator '" + fDecl->name + "' must take exactly " +
-                  std::to_string(expectedParams) +
-                  (expectedParams == 1 ? " parameter" : " parameters"));
+      if (isAssignOp) {
+        static const std::unordered_set<std::string> validAssignOps = {
+            "=", "+=", "-=", "*=", "/=", "%=", "<<=", ">>=", "&=", "|=", "^="};
+        if (validAssignOps.count(fDecl->name) == 0) {
+          error(fDecl->loc,
+                "Invalid assignment operator name '" + fDecl->name +
+                    "'; expected one of '=', '+=', '-=', '*=', '/=', '%=', "
+                    "'<<=', '>>=', '&=', '|=', '^='");
+        }
+        if (fDecl->parameters.size() != 2) {
+          error(fDecl->loc,
+                "Assignment operator '" + fDecl->name +
+                    "' must take exactly 2 parameters");
+        }
+      } else if (isIndexOp) {
+        if (fDecl->name == "[]" || fDecl->name == "&[]") {
+          if (fDecl->parameters.size() != 2) {
+            error(fDecl->loc,
+                  "Index operator '" + fDecl->name +
+                      "' must take exactly 2 parameters");
+          }
+        } else if (fDecl->name == "[]=") {
+          if (fDecl->parameters.size() != 3) {
+            error(fDecl->loc,
+                  "Index assignment operator '[]=' must take exactly 3 parameters");
+          }
+        } else {
+          error(fDecl->loc,
+                "Invalid index operator name '" + fDecl->name +
+                    "'; expected '[]', '&[]', or '[]='");
+        }
+      } else {
+        const size_t expectedParams = isInfix ? 2 : 1;
+        if (fDecl->parameters.size() != expectedParams) {
+          error(fDecl->loc,
+                std::string(isInfix ? "Infix" : (isPrefix ? "Prefix" : "Postfix")) +
+                    " operator '" + fDecl->name + "' must take exactly " +
+                    std::to_string(expectedParams) +
+                    (expectedParams == 1 ? " parameter" : " parameters"));
+        }
       }
     }
 
@@ -2679,6 +3072,66 @@ void TypeChecker::checkDeclaration(DeclPtr decl) {
     fDecl->returnTypeAst = makeTypeASTFromType(expectedRet, fDecl->loc);
     for (size_t i = 0; i < fDecl->parameters.size(); ++i) {
       fDecl->parameters[i].typeAst = makeTypeASTFromType(pTypes[i], fDecl->loc);
+    }
+
+    const bool isDestructor = hasAttribute(fDecl->attributes, "destructor");
+    const bool isCopyCtor = hasAttribute(fDecl->attributes, "copy_constructor");
+    const bool isMoveCtor = hasAttribute(fDecl->attributes, "move_constructor");
+    const bool isEqHook = hasAttribute(fDecl->attributes, "eq");
+    const bool isHashHook = hasAttribute(fDecl->attributes, "hash");
+    if (isDestructor || isCopyCtor || isMoveCtor || isEqHook || isHashHook) {
+      TypePtr ownerType = nullptr;
+      if (fDecl->ownerTypeName.empty()) {
+        error(fDecl->loc, "Lifecycle/hash/eq attribute requires a struct method like 'Type::method'");
+      } else if (Symbol* ownerSym = m_symbolTable.lookupType(baseTypeName(fDecl->ownerTypeName));
+                 ownerSym && ownerSym->isType && ownerSym->type) {
+        ownerType = ownerSym->type->underlyingType();
+      }
+      auto isPointerToOwner = [&](TypePtr paramType, bool requireMutable) {
+        if (!paramType || !ownerType) return false;
+        TypePtr eff = paramType->underlyingType();
+        if (!eff || !eff->isPointer() || !eff->pointerBase) return false;
+        TypePtr base = eff->pointerBase->underlyingType();
+        if (!base) return false;
+        if (requireMutable && base->isConst) return false;
+        return base->equals(ownerType, false);
+      };
+      if (isDestructor) {
+        if (pTypes.size() != 1 || !isPointerToOwner(pTypes[0], true) ||
+            !expectedRet || !expectedRet->isVoid()) {
+          error(fDecl->loc, "[[destructor]] method must have signature 'void Type::fn(Type* self)'");
+        }
+      }
+      if (isCopyCtor) {
+        if (pTypes.size() != 2 || !isPointerToOwner(pTypes[0], true) ||
+            !isPointerToOwner(pTypes[1], false) ||
+            !expectedRet || !expectedRet->isVoid()) {
+          error(fDecl->loc, "[[copy_constructor]] method must have signature 'void Type::fn(Type* self, const Type* other)'");
+        }
+      }
+      if (isMoveCtor) {
+        if (pTypes.size() != 2 || !isPointerToOwner(pTypes[0], true) ||
+            !isPointerToOwner(pTypes[1], true) ||
+            !expectedRet || !expectedRet->isVoid()) {
+          error(fDecl->loc, "[[move_constructor]] method must have signature 'void Type::fn(Type* self, Type* other)'");
+        }
+      }
+      if (isEqHook) {
+        if (pTypes.size() != 2 || !isPointerToOwner(pTypes[0], false) ||
+            !isPointerToOwner(pTypes[1], false) ||
+            !expectedRet || !expectedRet->isPrimitive() || expectedRet->name != "bool") {
+          error(fDecl->loc, "[[eq]] method must have signature 'bool Type::fn(const Type* self, const Type* other)'");
+        }
+      }
+      if (isHashHook) {
+        if (pTypes.size() != 1 || !isPointerToOwner(pTypes[0], false) ||
+            !expectedRet || !expectedRet->isPrimitive() ||
+            (expectedRet->name != "size_t" && expectedRet->name != "ulong" &&
+             expectedRet->name != "uint" && expectedRet->name != "long" &&
+             expectedRet->name != "int")) {
+          error(fDecl->loc, "[[hash]] method must have signature 'size_t Type::fn(const Type* self)'");
+        }
+      }
     }
 
     TypePtr oldRet = m_currentReturnType;
@@ -2801,7 +3254,7 @@ void TypeChecker::checkStatement(StmtPtr stmt) {
     }
 
     if (!structuralType->isTuple() && !structuralType->isStruct() &&
-        !structuralType->isArray() && !structuralType->isSlice() &&
+        !structuralType->isArray() && !isSliceStructType(structuralType) &&
         !structuralType->isUnion()) {
         error(sbStmt->loc, "Structural binding cannnot be used for non structured type. Found type `" + initType->toString() + "`. ");
         return;
@@ -2846,7 +3299,26 @@ void TypeChecker::checkStatement(StmtPtr stmt) {
         }
     }
 
-    if (structuralType->isStruct() || structuralType->isUnion()) {
+    if (structuralType->isArray() || isSliceStructType(structuralType)) {
+        if (structuralType->isArray() &&
+            symbols.size() > static_cast<size_t>(structuralType->arraySize)) {
+            error(sbStmt->loc, "Too many symbols provided on the left side of assignment. Array has the size " + std::to_string(structuralType->arraySize));
+            return;
+        }
+
+        for (size_t i = 0; i < symbols.size(); ++i) {
+            TypePtr elemType = structuralType->isArray()
+                                   ? structuralType->elementType
+                                   : sliceElementType(structuralType);
+            if (sbStmt->isConst && elemType && !elemType->isPointer()) {
+              elemType = std::make_shared<Type>(*elemType);
+              elemType->isConst = true;
+            }
+            m_symbolTable.defineVar(symbols[i], elemType,
+                                    sbStmt->isConst, sbStmt->isStatic);
+        }
+    }
+    else if (structuralType->isStruct() || structuralType->isUnion()) {
         if (structuralType->fields.empty()) {
             error(sbStmt->loc,
                   "Cannot structurally bind type `" + initType->toString() +
@@ -2866,24 +3338,6 @@ void TypeChecker::checkStatement(StmtPtr stmt) {
             }
             m_symbolTable.defineVar(symbols[i], fieldType, sbStmt->isConst,
                                     sbStmt->isStatic);
-        }
-    }
-
-    if (structuralType->isArray() || structuralType->isSlice()) {
-        if (structuralType->isArray() &&
-            symbols.size() > static_cast<size_t>(structuralType->arraySize)) {
-            error(sbStmt->loc, "Too many symbols provided on the left side of assignment. Array has the size " + std::to_string(structuralType->arraySize));
-            return;
-        }
-
-        for (size_t i = 0; i < symbols.size(); ++i) {
-            TypePtr elemType = structuralType->elementType;
-            if (sbStmt->isConst && elemType && !elemType->isPointer()) {
-              elemType = std::make_shared<Type>(*elemType);
-              elemType->isConst = true;
-            }
-            m_symbolTable.defineVar(symbols[i], elemType,
-                                    sbStmt->isConst, sbStmt->isStatic);
         }
     }
   } else if (auto vStmt = std::dynamic_pointer_cast<VarDeclStmtAST>(stmt)) {
@@ -2922,6 +3376,13 @@ void TypeChecker::checkStatement(StmtPtr stmt) {
       if (initType) {
         declType = std::make_shared<Type>(*initType);
         declType->isConst = vStmt->isConst;
+        if (vStmt->isConst && declType->isArray() && declType->elementType &&
+            !declType->elementType->isPointer() &&
+            !declType->elementType->isConst) {
+          auto elemCopy = std::make_shared<Type>(*declType->elementType);
+          elemCopy->isConst = true;
+          declType->elementType = elemCopy;
+        }
       } else {
         diagError(vStmt->loc, "E0282",
                   "Cannot infer type for 'auto' variable '" + vStmt->name +
@@ -3400,7 +3861,7 @@ static bool isIntegerPrimitive(TypePtr t) {
 
 static bool isAggregateType(TypePtr t) {
   if (!t) return false;
-  return t->isStruct() || t->isUnion() || t->isArray() || t->isSlice() ||
+  return t->isStruct() || t->isUnion() || t->isArray() ||
          t->isHashMap() || t->isTuple() || t->isFunction() || t->isClosure();
 }
 
@@ -3447,6 +3908,219 @@ bool TypeChecker::resolveOperatorOverload(
   }
   resultType = Type::makeError();
   return true;
+}
+
+bool TypeChecker::resolveReceiverOperatorOverload(
+    const std::string& symbol, const std::string& kind,
+    ExprPtr receiverExpr, const std::vector<ExprPtr>& trailingArgs,
+    const Location& loc, bool reportMismatch, TypePtr& resultType,
+    std::shared_ptr<CallExprAST>& resolvedCall, bool& passByAddress,
+    bool& customOperatorDisabled) {
+  resolvedCall = nullptr;
+  resultType = nullptr;
+  passByAddress = false;
+  customOperatorDisabled = false;
+
+  std::vector<Symbol*> candidates;
+  for (Symbol* symbolEntry : m_symbolTable.lookupFunctions(symbol)) {
+    if (!symbolEntry || !symbolEntry->funcAST) continue;
+    if (!hasAttribute(symbolEntry->funcAST->attributes, kind + "_operator")) {
+      continue;
+    }
+    if (!symbolEntry->type || !symbolEntry->type->isFunction()) continue;
+    if (symbolEntry->type->paramTypes.size() != 1 + trailingArgs.size()) {
+      continue;
+    }
+    candidates.push_back(symbolEntry);
+  }
+  if (candidates.empty()) return false;
+
+  TypePtr receiverType = checkExpression(receiverExpr);
+  TypePtr effReceiver = receiverType ? receiverType->underlyingType() : nullptr;
+
+  std::vector<TypePtr> trailingTypes;
+  trailingTypes.reserve(trailingArgs.size());
+  for (const auto& arg : trailingArgs) {
+    trailingTypes.push_back(checkExpression(arg));
+  }
+
+  Symbol* bestFn = nullptr;
+  std::map<std::string, TypePtr> bestBindings;
+  std::vector<ExprPtr> bestFullArgs;
+  bool bestPassByAddress = false;
+  int maxScore = -1;
+
+  auto buildAddrArg0 = [&]() -> ExprPtr {
+    auto addrOf =
+        std::make_shared<UnaryExprAST>(receiverExpr->loc, "&", receiverExpr);
+    TypePtr baseObj = receiverType;
+    if (isExprConstLvalue(receiverExpr) && baseObj && !baseObj->isConst) {
+      auto copy = std::make_shared<Type>(*baseObj);
+      copy->isConst = true;
+      baseObj = copy;
+    }
+    addrOf->inferredType = Type::makePointer(baseObj, false);
+    return addrOf;
+  };
+
+  for (Symbol* fnSym : candidates) {
+    auto fType = fnSym->type;
+    TypePtr param0 = fType->paramTypes[0]
+                         ? fType->paramTypes[0]->underlyingType()
+                         : nullptr;
+    TypePtr param0Base =
+        (param0 && param0->isPointer() && param0->pointerBase)
+            ? (param0->pointerBase->underlyingType()
+                   ? param0->pointerBase->underlyingType()
+                   : param0->pointerBase)
+            : nullptr;
+
+    if (effReceiver && effReceiver->isPointer()) {
+      if (!param0 || !param0->isPointer() || !param0Base ||
+          !param0Base->isGenericParam()) {
+        continue;
+      }
+    }
+
+    std::vector<bool> modes = {false};
+    if (param0 && param0->isPointer() && param0Base &&
+        !param0Base->isGenericParam() && effReceiver &&
+        !effReceiver->isPointer() && !effReceiver->isArray()) {
+      modes.push_back(true);
+    }
+
+    for (bool useAddr : modes) {
+      ExprPtr arg0 = useAddr ? buildAddrArg0() : receiverExpr;
+      TypePtr arg0Type = useAddr ? arg0->inferredType : receiverType;
+      if (!useAddr && isExprConstLvalue(receiverExpr) && arg0Type &&
+          arg0Type->isArray() && arg0Type->elementType &&
+          !arg0Type->elementType->isPointer() &&
+          !arg0Type->elementType->isConst) {
+        auto copyArr = std::make_shared<Type>(*arg0Type);
+        auto copyElem = std::make_shared<Type>(*arg0Type->elementType);
+        copyElem->isConst = true;
+        copyArr->elementType = copyElem;
+        copyArr->isConst = true;
+        arg0Type = copyArr;
+      }
+
+      std::map<std::string, TypePtr> bindings;
+      if (fnSym->funcAST) {
+        deduceTemplateArgs(fType->paramTypes[0], arg0Type, bindings);
+        for (size_t i = 0; i < trailingTypes.size(); ++i) {
+          deduceTemplateArgs(fType->paramTypes[1 + i], trailingTypes[i],
+                             bindings);
+        }
+      }
+
+      if (hasUnboundTemplateParams(fnSym->funcAST, bindings)) continue;
+
+      bool match = true;
+      int score = useAddr ? 0 : 1;
+
+      TypePtr expected0 = fType->paramTypes[0]
+                              ? fType->paramTypes[0]->substitute(bindings)
+                              : nullptr;
+      if (!expected0 || !isAssignable(arg0Type, expected0)) {
+        match = false;
+      } else {
+        score += (arg0Type && arg0Type->equals(expected0)) ? 2 : 1;
+      }
+
+      for (size_t i = 0; match && i < trailingTypes.size(); ++i) {
+        TypePtr expectedP = fType->paramTypes[1 + i]
+                                ? fType->paramTypes[1 + i]->substitute(bindings)
+                                : nullptr;
+        if (!expectedP || !isAssignable(trailingTypes[i], expectedP)) {
+          match = false;
+          break;
+        }
+        score += (trailingTypes[i] && trailingTypes[i]->equals(expectedP))
+                     ? 2
+                     : 1;
+      }
+
+      if (match && score > maxScore) {
+        maxScore = score;
+        bestFn = fnSym;
+        bestBindings = std::move(bindings);
+        bestPassByAddress = useAddr;
+        bestFullArgs.clear();
+        bestFullArgs.push_back(arg0);
+        for (const auto& a : trailingArgs) bestFullArgs.push_back(a);
+      }
+    }
+  }
+
+  if (bestFn) {
+    if (m_disallowCustomOperators) {
+      customOperatorDisabled = true;
+      return false;
+    }
+    auto callExpr = std::make_shared<CallExprAST>(
+        loc, std::make_shared<IdentifierExprAST>(loc, symbol),
+        std::vector<TypeASTPtr>{}, bestFullArgs);
+    callExpr->operatorKind = kind;
+    resultType = applyMatchedFunctionCall(callExpr, bestFn, bestBindings);
+    resolvedCall = std::move(callExpr);
+    passByAddress = bestPassByAddress;
+    return true;
+  }
+
+  if (reportMismatch) {
+    Symbol* matchedReceiverCandidate = nullptr;
+    for (Symbol* fnSym : candidates) {
+      auto fType = fnSym->type;
+      TypePtr param0 = fType->paramTypes[0]
+                           ? fType->paramTypes[0]->underlyingType()
+                           : nullptr;
+      TypePtr param0Base =
+          (param0 && param0->isPointer() && param0->pointerBase)
+              ? (param0->pointerBase->underlyingType()
+                     ? param0->pointerBase->underlyingType()
+                     : param0->pointerBase)
+              : nullptr;
+      if (effReceiver && effReceiver->isPointer()) {
+        if (!param0 || !param0->isPointer() || !param0Base ||
+            !param0Base->isGenericParam()) {
+          continue;
+        }
+      }
+      std::vector<bool> modes = {false};
+      if (param0 && param0->isPointer() && param0Base &&
+          !param0Base->isGenericParam() && effReceiver &&
+          !effReceiver->isPointer() && !effReceiver->isArray()) {
+        modes.push_back(true);
+      }
+      for (bool useAddr : modes) {
+        TypePtr arg0Type = useAddr ? buildAddrArg0()->inferredType : receiverType;
+        std::map<std::string, TypePtr> bindings;
+        if (fnSym->funcAST) {
+          deduceTemplateArgs(fType->paramTypes[0], arg0Type, bindings);
+        }
+        TypePtr expected0 = fType->paramTypes[0]
+                                ? fType->paramTypes[0]->substitute(bindings)
+                                : nullptr;
+        if (expected0 && isAssignable(arg0Type, expected0)) {
+          matchedReceiverCandidate = fnSym;
+          break;
+        }
+      }
+      if (matchedReceiverCandidate) break;
+    }
+    if (!matchedReceiverCandidate) {
+      return false;
+    }
+    auto callExpr = std::make_shared<CallExprAST>(
+        loc, std::make_shared<IdentifierExprAST>(loc, symbol),
+        std::vector<TypeASTPtr>{}, std::vector<ExprPtr>{receiverExpr});
+    for (const auto& a : trailingArgs) callExpr->arguments.push_back(a);
+    reportDirectCallMismatchErrors(callExpr, matchedReceiverCandidate, symbol);
+    resultType = Type::makeError();
+    return true;
+  }
+
+  return false;
 }
 
 TypePtr TypeChecker::checkBinaryExpr(std::shared_ptr<BinaryExprAST> expr) {
@@ -3518,7 +4192,7 @@ TypePtr TypeChecker::checkBinaryOperation(const std::string& op, TypePtr lType,
         diagError(loc, "E0308",
                   "Cannot compare '" + lType->toString() + "' and '" +
                       rType->toString() + "' with '" + op + "'",
-                  "only pointers, Box<T>, and function pointers can be compared to 'nullptr'",
+                  "only pointers, Ref<T>, and function pointers can be compared to 'nullptr'",
                   "", "invalid 'nullptr' comparison");
         return Type::makeError();
       }
@@ -3773,7 +4447,7 @@ TypePtr TypeChecker::checkBinaryOperation(const std::string& op, TypePtr lType,
 bool TypeChecker::isCoreManagedType(TypePtr type) const {
   TypePtr normalized = type ? type->underlyingType() : nullptr;
   if (!normalized || !normalized->isStruct()) return false;
-  if (isCoreLazyType(normalized)) return false;
+  if (isCoreLazyType(normalized) || isCoreWeakType(normalized)) return false;
   auto declaration = m_allStructDecls.find(normalized->name);
   return declaration != m_allStructDecls.end() &&
          hasAttribute(declaration->second->attributes, "core");
@@ -3791,6 +4465,16 @@ bool TypeChecker::isStdListType(TypePtr type) const {
 bool TypeChecker::isCoreLazyType(TypePtr type) const {
   TypePtr normalized = type ? type->underlyingType() : nullptr;
   if (!normalized || normalized->name != "Lazy" || !normalized->isStruct()) {
+    return false;
+  }
+  auto declaration = m_allStructDecls.find(normalized->name);
+  return declaration != m_allStructDecls.end() &&
+         hasAttribute(declaration->second->attributes, "core");
+}
+
+bool TypeChecker::isCoreWeakType(TypePtr type) const {
+  TypePtr normalized = type ? type->underlyingType() : nullptr;
+  if (!normalized || normalized->name != "Weak" || !normalized->isStruct()) {
     return false;
   }
   auto declaration = m_allStructDecls.find(normalized->name);
@@ -3885,6 +4569,15 @@ TypePtr TypeChecker::checkUnaryExpr(std::shared_ptr<UnaryExprAST> expr) {
       index_ast->target->inferredType &&
       index_ast->target->inferredType->isHashMap()) {
     TypePtr elemT = index_ast->target->inferredType->elementType;
+    if (isExprConstLvalue(index_ast->target) && elemT && !elemT->isConst) {
+      auto copy = std::make_shared<Type>(*elemT);
+      copy->isConst = true;
+      elemT = copy;
+    }
+    return Type::makePointer(elemT, false);
+  } else if (expr->op == "&" && index_ast && index_ast->isOverloadedOperator &&
+             index_ast->returnsElementPointer && index_ast->targetReturnType) {
+    TypePtr elemT = subType;
     if (isExprConstLvalue(index_ast->target) && elemT && !elemT->isConst) {
       auto copy = std::make_shared<Type>(*elemT);
       copy->isConst = true;
@@ -4067,11 +4760,26 @@ bool TypeChecker::deduceTemplateArgs(TypePtr paramType, TypePtr argType, std::ma
     return deduceTemplateArgs(funcPtrParam, funcPtrArg->pointerBase, bindings);
   }
 
-  if ((effParam->isArray() || effParam->isSlice()) &&
-      (effArg->isArray() || effArg->isSlice())) {
-    if (effParam->elementType && effArg->elementType) {
-      return deduceTemplateArgs(effParam->elementType, effArg->elementType,
-                                bindings);
+  if ((effParam->isArray() || isSliceStructType(effParam)) &&
+      (effArg->isArray() || isSliceStructType(effArg))) {
+    if (effParam->isArray() && effArg->isArray() &&
+        effParam->arraySizeType && effParam->arraySizeType->isGenericParam()) {
+      if (effArg->arraySizeType) {
+        deduceTemplateArgs(effParam->arraySizeType, effArg->arraySizeType, bindings);
+      } else {
+        TypePtr valType = effParam->arraySizeType->constValueType
+                              ? effParam->arraySizeType->constValueType
+                              : Type::makePrimitive("int");
+        auto sizeVal = Type::makeConstValue(
+            std::to_string(effArg->arraySize),
+            static_cast<long long>(effArg->arraySize), valType);
+        deduceTemplateArgs(effParam->arraySizeType, sizeVal, bindings);
+      }
+    }
+    TypePtr pElem = effParam->isArray() ? effParam->elementType : sliceElementType(effParam);
+    TypePtr aElem = effArg->isArray() ? effArg->elementType : sliceElementType(effArg);
+    if (pElem && aElem) {
+      return deduceTemplateArgs(pElem, aElem, bindings);
     }
     return true;
   }
@@ -4134,11 +4842,12 @@ static TypePtr getVariadicExpectedParamType(bool isVariadic, size_t argIndex, si
   }
   if (argIndex == fixedArgCount && argTypes.size() == paramTypeCount &&
       argTypes[argIndex] &&
-      (argTypes[argIndex]->isArray() || argTypes[argIndex]->isSlice())) {
+      (argTypes[argIndex]->isArray() || isSliceStructType(argTypes[argIndex]))) {
     return variadicTarget;
   }
-  if (variadicTarget->isArray() || variadicTarget->isSlice()) {
-    return variadicTarget->elementType;
+  if (variadicTarget->isArray() || isSliceStructType(variadicTarget)) {
+    return variadicTarget->isArray() ? variadicTarget->elementType
+                                     : sliceElementType(variadicTarget);
   }
   return variadicTarget;
 }
@@ -4151,8 +4860,22 @@ std::map<std::string, TypePtr> TypeChecker::collectExplicitTemplateBindings(
     for (size_t i = 0; i < expr->templateArgs.size() &&
                        i < funcAST->typeParams.size();
          ++i) {
-      bindings[funcAST->typeParams[i]] =
-          resolveTypeAST(expr->templateArgs[i]);
+      const std::string& tp = funcAST->typeParams[i];
+      TypePtr resolved = resolveTypeAST(expr->templateArgs[i]);
+      auto cpIt = funcAST->constParamTypes.find(tp);
+      if (cpIt != funcAST->constParamTypes.end() && resolved &&
+          resolved->kind == TypeKind::ConstValue) {
+        TypePtr valType = cpIt->second ? resolveTypeAST(cpIt->second)
+                                       : Type::makePrimitive("int");
+        const bool argBool =
+            resolved->constValueType && resolved->constValueType->name == "bool";
+        const bool expectedBool = valType && valType->name == "bool";
+        if (argBool == expectedBool) {
+          resolved = Type::makeConstValue(resolved->name,
+                                          resolved->constIntValue, valType);
+        }
+      }
+      bindings[tp] = resolved;
     }
   }
   return bindings;
@@ -4270,7 +4993,7 @@ TypeChecker::FunctionOverloadMatch TypeChecker::findBestDirectFunctionOverload(
     } else if (isVariadic && !fType->paramTypes.empty() &&
         fType->paramTypes.back() &&
         (fType->paramTypes.back()->isArray() ||
-         fType->paramTypes.back()->isSlice())) {
+         isSliceStructType(fType->paramTypes.back()))) {
       auto variadicType = fType->paramTypes.back();
       size_t var_args_start = fType->paramTypes.size() - 1;
 
@@ -4288,9 +5011,11 @@ TypeChecker::FunctionOverloadMatch TypeChecker::findBestDirectFunctionOverload(
       }
 
       TypePtr expectedType = fType->paramTypes.back();
-      TypePtr targetType = (expectedType->isArray() || expectedType->isSlice())
+      TypePtr targetType = expectedType->isArray()
                                ? expectedType->elementType
-                               : expectedType;
+                               : (isSliceStructType(expectedType)
+                                      ? sliceElementType(expectedType)
+                                      : expectedType);
       std::vector<ExprPtr> variadicArgs;
       bool passedVariadicArray = false;
       TypePtr passedVariadicArrayType;
@@ -4312,10 +5037,12 @@ TypeChecker::FunctionOverloadMatch TypeChecker::findBestDirectFunctionOverload(
           variadicArgs = explicitArrayLiteral->elements;
         } else {
           TypePtr lastType = checkExpression(lastArg);
-          if (lastType && (lastType->isArray() || lastType->isSlice())) {
+          if (lastType && (lastType->isArray() || isSliceStructType(lastType))) {
             passedVariadicArray = true;
             passedVariadicArrayType = lastType;
-            deduceTemplateArgs(targetType, lastType->elementType, bindings);
+            TypePtr lastElem = lastType->isArray() ? lastType->elementType
+                                                   : sliceElementType(lastType);
+            deduceTemplateArgs(targetType, lastElem, bindings);
             if (!isVariadicArgAssignable(
                     lastType, expectedType->substitute(bindings))) {
               variadicArgumentsValid = false;
@@ -4543,15 +5270,19 @@ TypeChecker::UfcsOverloadMatch TypeChecker::findBestUfcsFunctionOverload(
                  i >= fixedArgCount && !fType->paramTypes.empty()) {
         TypePtr variadicType = fType->paramTypes.back();
         TypePtr elementType =
-            variadicType && (variadicType->isArray() ||
-                             variadicType->isSlice())
+            variadicType && variadicType->isArray()
                 ? variadicType->elementType
-                : variadicType;
+                : (variadicType && isSliceStructType(variadicType)
+                       ? sliceElementType(variadicType)
+                       : variadicType);
         const bool passedArray =
             i + 1 == fullArgs.size() && argT &&
-            (argT->isArray() || argT->isSlice());
-        deduceTemplateArgs(elementType,
-                           passedArray ? argT->elementType : argT, bindings);
+            (argT->isArray() || isSliceStructType(argT));
+        TypePtr actualElem =
+            passedArray ? (argT->isArray() ? argT->elementType
+                                           : sliceElementType(argT))
+                        : argT;
+        deduceTemplateArgs(elementType, actualElem, bindings);
       }
     }
 
@@ -4606,14 +5337,15 @@ TypeChecker::UfcsOverloadMatch TypeChecker::findBestUfcsFunctionOverload(
         TypePtr variadicType = fType->paramTypes.back()->substitute(bindings);
         const bool passedArray =
             i + 1 == argTypes.size() && argTypes[i] &&
-            (argTypes[i]->isArray() || argTypes[i]->isSlice());
+            (argTypes[i]->isArray() || isSliceStructType(argTypes[i]));
         expectedP =
             passedArray
                 ? variadicType
-                : variadicType && (variadicType->isArray() ||
-                                   variadicType->isSlice())
-                      ? variadicType->elementType
-                      : variadicType;
+                : (variadicType && variadicType->isArray()
+                       ? variadicType->elementType
+                       : (variadicType && isSliceStructType(variadicType)
+                              ? sliceElementType(variadicType)
+                              : variadicType));
       }
       if (!expectedP ||
           (!isVariadicArgAssignable(argTypes[i], expectedP) &&
@@ -4649,7 +5381,12 @@ TypePtr TypeChecker::resolveMatchedFunctionReturnType(
       auto it = bindings.find(tp);
       if (it != bindings.end() && it->second)
         m_symbolTable.defineType(tp, it->second);
-      else
+      else if (auto cpIt = matchedFn->funcAST->constParamTypes.find(tp);
+               cpIt != matchedFn->funcAST->constParamTypes.end()) {
+        TypePtr valType = cpIt->second ? resolveTypeAST(cpIt->second)
+                                       : Type::makePrimitive("int");
+        m_symbolTable.defineType(tp, Type::makeConstGenericParam(tp, valType));
+      } else
         m_symbolTable.defineType(tp, Type::makeGenericParam(tp));
     }
     TypePtr ret = matchedFn->funcAST->returnTypeAst
@@ -4700,7 +5437,7 @@ void TypeChecker::packVariadicCallArguments(
       (std::dynamic_pointer_cast<ArrayLiteralExprAST>(expr->arguments.back()) ||
        (expr->arguments.back()->inferredType &&
         (expr->arguments.back()->inferredType->isArray() ||
-         expr->arguments.back()->inferredType->isSlice())));
+         isSliceStructType(expr->arguments.back()->inferredType))));
 
   if (expr->arguments.size() < fixedArgCount || explicitVariadicArray) {
     return;
@@ -4720,14 +5457,16 @@ void TypeChecker::packVariadicCallArguments(
       matchedFn->type && !matchedFn->type->paramTypes.empty()
           ? matchedFn->type->paramTypes.back()->substitute(bindings)
           : nullptr;
-  TypePtr elemType = variadicTarget && (variadicTarget->isArray() ||
-                                        variadicTarget->isSlice())
-                         ? variadicTarget->elementType
-                         : variadicTarget;
+  TypePtr elemType =
+      variadicTarget && variadicTarget->isArray()
+          ? variadicTarget->elementType
+          : (variadicTarget && isSliceStructType(variadicTarget)
+                 ? sliceElementType(variadicTarget)
+                 : variadicTarget);
   if (!elemType) elemType = Type::makeUnknown();
 
   varArray->inferredType =
-      checkArrayLiteralExpr(varArray, Type::makeSlice(elemType));
+      checkArrayLiteralExpr(varArray, makeSliceStructType(elemType, expr->loc));
   packedArgs.push_back(varArray);
   expr->arguments = packedArgs;
 }
@@ -5487,7 +6226,21 @@ TypePtr TypeChecker::checkStaticMethodCallExpr(
                          i < smSym->funcAST->typeParams.size();
            ++i) {
         const auto& typeParam = smSym->funcAST->typeParams[i];
-        bindings[typeParam] = resolveTypeAST(expr->templateArgs[i]);
+        TypePtr resolved = resolveTypeAST(expr->templateArgs[i]);
+        auto cpIt = smSym->funcAST->constParamTypes.find(typeParam);
+        if (cpIt != smSym->funcAST->constParamTypes.end() && resolved &&
+            resolved->kind == TypeKind::ConstValue) {
+          TypePtr valType = cpIt->second ? resolveTypeAST(cpIt->second)
+                                         : Type::makePrimitive("int");
+          const bool argBool =
+              resolved->constValueType && resolved->constValueType->name == "bool";
+          const bool expectedBool = valType && valType->name == "bool";
+          if (argBool == expectedBool) {
+            resolved = Type::makeConstValue(resolved->name,
+                                            resolved->constIntValue, valType);
+          }
+        }
+        bindings[typeParam] = resolved;
       }
     }
 
@@ -5617,7 +6370,12 @@ TypePtr TypeChecker::checkStaticMethodCallExpr(
           auto it = bestBindings.find(tp);
           if (it != bestBindings.end() && it->second)
             m_symbolTable.defineType(tp, it->second);
-          else
+          else if (auto cpIt = bestSm->funcAST->constParamTypes.find(tp);
+                   cpIt != bestSm->funcAST->constParamTypes.end()) {
+            TypePtr valType = cpIt->second ? resolveTypeAST(cpIt->second)
+                                           : Type::makePrimitive("int");
+            m_symbolTable.defineType(tp, Type::makeConstGenericParam(tp, valType));
+          } else
             m_symbolTable.defineType(tp, Type::makeGenericParam(tp));
         }
         ret = bestSm->funcAST->returnTypeAst
@@ -5718,10 +6476,6 @@ TypePtr TypeChecker::checkMemberAccessExpr(std::shared_ptr<MemberAccessExprAST> 
     if (objType) {
       objType = objType->underlyingType();
     }
-
-    if (objType && (objType->name == "char" || objType->name == "uchar")) {
-        objType = Type::makeSlice(objType);
-    }
   }
 
   if (!isList && isCoreManagedType(objType) &&
@@ -5778,14 +6532,14 @@ TypePtr TypeChecker::checkMemberAccessExpr(std::shared_ptr<MemberAccessExprAST> 
     return Type::makePrimitive("int");
   }
 
-  if (objType && (objType->isArray() || objType->isSlice())) {
+  if (objType && objType->isArray()) {
     if (expr->memberName == "length") {
       return Type::makePrimitive("int");
     }
     diagError(expr->loc, "E0609",
               "Unknown member '" + expr->memberName + "' on type '" +
                   objType->toString() + "'",
-              "arrays and slices only have a '.length' property");
+              "arrays only have a '.length' property");
     return Type::makeError();
   }
 
@@ -5838,10 +6592,23 @@ TypePtr TypeChecker::checkStructInitExpr(
       for (size_t i = 0; i < expr->structType->templateArgs.size() &&
                          i < templateDecl->typeParams.size();
            ++i) {
-        explicitBindings[templateDecl->typeParams[i]] =
-            resolveTypeAST(expr->structType->templateArgs[i]);
-        bindings[templateDecl->typeParams[i]] =
-            explicitBindings[templateDecl->typeParams[i]];
+        const std::string& tp = templateDecl->typeParams[i];
+        TypePtr resolved = resolveTypeAST(expr->structType->templateArgs[i]);
+        auto cpIt = templateDecl->constParamTypes.find(tp);
+        if (cpIt != templateDecl->constParamTypes.end() && resolved &&
+            resolved->kind == TypeKind::ConstValue) {
+          TypePtr valType = cpIt->second ? resolveTypeAST(cpIt->second)
+                                         : Type::makePrimitive("int");
+          const bool argBool =
+              resolved->constValueType && resolved->constValueType->name == "bool";
+          const bool expectedBool = valType && valType->name == "bool";
+          if (argBool == expectedBool) {
+            resolved = Type::makeConstValue(
+                resolved->name, resolved->constIntValue, valType);
+          }
+        }
+        explicitBindings[tp] = resolved;
+        bindings[tp] = resolved;
       }
     }
 
@@ -5882,10 +6649,16 @@ TypePtr TypeChecker::checkStructInitExpr(
         m_symbolTable.enterScope();
         for (const auto& tp : templateDecl->typeParams) {
           auto binding = bindings.find(tp);
-          m_symbolTable.defineType(
-              tp, binding != bindings.end() && binding->second
-                      ? binding->second
-                      : Type::makeGenericParam(tp));
+          if (binding != bindings.end() && binding->second) {
+            m_symbolTable.defineType(tp, binding->second);
+          } else if (auto cpIt = templateDecl->constParamTypes.find(tp);
+                     cpIt != templateDecl->constParamTypes.end()) {
+            TypePtr valType = cpIt->second ? resolveTypeAST(cpIt->second)
+                                           : Type::makePrimitive("int");
+            m_symbolTable.defineType(tp, Type::makeConstGenericParam(tp, valType));
+          } else {
+            m_symbolTable.defineType(tp, Type::makeGenericParam(tp));
+          }
         }
         for (const auto& alias : templateDecl->typeAliases) {
           if (alias) {
@@ -5948,8 +6721,10 @@ TypePtr TypeChecker::checkStructInitExpr(
         ExprPtr valExpr = fieldInit.second;
         if (targetFType && targetFType->isPointer() && valExpr &&
             valExpr->inferredType && !valExpr->inferredType->isPointer() &&
+            !valExpr->inferredType->isNull() &&
+            !std::dynamic_pointer_cast<NullLiteralExprAST>(valExpr) &&
             !valExpr->inferredType->isArray() &&
-            !valExpr->inferredType->isSlice()) {
+            !isSliceStructType(valExpr->inferredType)) {
           auto addrOf = std::make_shared<UnaryExprAST>(valExpr->loc, "&", valExpr);
           TypePtr ptrBase = valExpr->inferredType;
           if (isExprConstLvalue(valExpr) && ptrBase && !ptrBase->isConst) {
@@ -6005,8 +6780,10 @@ TypePtr TypeChecker::checkStructInitExpr(
       ExprPtr value = fieldInit.second;
       if (targetFieldType && targetFieldType->isPointer() && value &&
           value->inferredType && !value->inferredType->isPointer() &&
+          !value->inferredType->isNull() &&
+          !std::dynamic_pointer_cast<NullLiteralExprAST>(value) &&
           !value->inferredType->isArray() &&
-          !value->inferredType->isSlice()) {
+          !isSliceStructType(value->inferredType)) {
         auto addressOf =
             std::make_shared<UnaryExprAST>(value->loc, "&", value);
         TypePtr ptrBase = value->inferredType;
@@ -6124,7 +6901,8 @@ TypePtr TypeChecker::checkSwitchExpr(std::shared_ptr<SwitchExprAST> expr,
   for (const auto& c : expr->cases) {
     ++caseIndex;
     if (c.pattern) {
-      TypePtr patternType = checkExpression(c.pattern);
+      TypePtr patternType = checkExpression(
+          c.pattern, c.rangeEnd ? nullptr : targetType);
       if (c.rangeEnd) {
         TypePtr rangeEndType = checkExpression(c.rangeEnd);
         if (!isNumericPrimitive(targetType)) {
@@ -6313,6 +7091,87 @@ TypePtr TypeChecker::checkAssignExpr(std::shared_ptr<AssignExprAST> expr) {
     }
   }
   TypePtr valType = checkExpression(expr->value, targetType);
+
+  if (auto idxTarget = std::dynamic_pointer_cast<IndexExprAST>(expr->target);
+      idxTarget && idxTarget->isOverloadedOperator &&
+      !idxTarget->returnsElementPointer) {
+    if (!checkModifiableLvalue(idxTarget->target, expr->loc, "modify")) {
+      return Type::makeError();
+    }
+    ExprPtr assignValExpr = expr->value;
+    TypePtr assignValType = valType;
+    if (expr->op != "=") {
+      const std::string binaryOperator =
+          expr->op.substr(0, expr->op.size() - 1);
+      assignValType = checkBinaryOperation(binaryOperator, targetType, valType,
+                                           expr->loc);
+      if (!assignValType || assignValType->kind == TypeKind::Error) {
+        return Type::makeError();
+      }
+      auto synthVal = std::make_shared<BinaryExprAST>(
+          expr->loc, binaryOperator, expr->target, expr->value);
+      synthVal->inferredType = assignValType;
+      assignValExpr = synthVal;
+    }
+
+    TypePtr opRet;
+    std::shared_ptr<CallExprAST> opCall;
+    bool passByAddr = false;
+    bool customDisabled = false;
+    if (resolveReceiverOperatorOverload("[]=", "index", idxTarget->target,
+                                        {idxTarget->index, assignValExpr},
+                                        expr->loc, true, opRet, opCall,
+                                        passByAddr, customDisabled) &&
+        opCall) {
+      expr->isIndexAssignOperator = true;
+      expr->targetMangledName = opCall->targetMangledName;
+      expr->targetParamTypes = opCall->targetParamTypes;
+      expr->targetReturnType = opCall->targetReturnType;
+      expr->targetPassByAddress = passByAddr;
+      return opRet && opRet->name != "void" ? opRet : assignValType;
+    }
+    if (customDisabled) {
+      error(expr->loc,
+            "Custom index assignment operator '[]=' is disabled by "
+            "[[no_custom_operators]]");
+      return Type::makeError();
+    }
+    diagError(expr->loc, "E0308",
+              "Cannot assign to indexed expression of type '" +
+                  (idxTarget->target && idxTarget->target->inferredType
+                       ? idxTarget->target->inferredType->toString()
+                       : "unknown") +
+                  "'",
+              "define `[[index_operator]] void `[]=`(...)` or `[[index_operator]] T* `&[]`(...)`");
+    return Type::makeError();
+  }
+
+  {
+    TypePtr opRet;
+    std::shared_ptr<CallExprAST> opCall;
+    bool passByAddr = false;
+    bool customDisabled = false;
+    if (resolveReceiverOperatorOverload(expr->op, "assign", expr->target,
+                                        {expr->value}, expr->loc, false, opRet,
+                                        opCall, passByAddr, customDisabled) &&
+        opCall) {
+      if (!checkModifiableLvalue(expr->target, expr->loc,
+                                 expr->op == "=" ? "assign to" : "modify")) {
+        return Type::makeError();
+      }
+      expr->isOverloadedOperator = true;
+      expr->targetMangledName = opCall->targetMangledName;
+      expr->targetParamTypes = opCall->targetParamTypes;
+      expr->targetReturnType = opCall->targetReturnType;
+      expr->targetPassByAddress = passByAddr;
+      return opRet && opRet->name != "void" ? opRet : targetType;
+    }
+    if (customDisabled) {
+      error(expr->loc, "Custom assignment operator '" + expr->op +
+                           "' is disabled by [[no_custom_operators]]");
+      return Type::makeError();
+    }
+  }
 
   if (targetType && valType) {
     inferGenericStructFromAssignment(expr->target, valType, expr->loc);
@@ -6631,7 +7490,7 @@ TypePtr TypeChecker::checkCastExpr(std::shared_ptr<CastExprAST> expr) {
       valid = effTarget->isNull() || effTarget->isPointer() ||
               isCoreManagedType(effTarget) || isCallablePtr(effTarget);
       if (!valid) {
-        help = "'nullptr' can only be cast to pointer, Box<T>, or function pointer types";
+        help = "'nullptr' can only be cast to pointer, Ref<T>, or function pointer types";
       }
     } else if (effTarget->isNull()) {
       valid = effSrc->isNull();
@@ -6693,7 +7552,7 @@ TypePtr TypeChecker::checkCastExpr(std::shared_ptr<CastExprAST> expr) {
       }
     } else if (isPtrLike(effSrc) && isPtrLike(effTarget)) {
       valid = true;
-    } else if ((effSrc->isArray() || effSrc->isSlice()) &&
+    } else if ((effSrc->isArray() || isSliceStructType(effSrc)) &&
                effTarget->isPointer()) {
       valid = true;
     } else if ((isPtrLike(effSrc) && isIntegerType(effTarget)) ||
@@ -6758,9 +7617,12 @@ TypePtr TypeChecker::checkArrayLiteralExpr(std::shared_ptr<ArrayLiteralExprAST> 
   TypePtr effExpected =
       expectedType ? expectedType->underlyingType() : nullptr;
   const bool hasExpectedContainer =
-      effExpected && (effExpected->isArray() || effExpected->isSlice());
+      effExpected && (effExpected->isArray() || isSliceStructType(effExpected));
   TypePtr expectedElemType =
-      hasExpectedContainer ? effExpected->elementType : nullptr;
+      hasExpectedContainer
+          ? (effExpected->isArray() ? effExpected->elementType
+                                    : sliceElementType(effExpected))
+          : nullptr;
   if (expectedElemType && expectedElemType->isUnknown()) {
     expectedElemType.reset();
   }
@@ -6770,7 +7632,7 @@ TypePtr TypeChecker::checkArrayLiteralExpr(std::shared_ptr<ArrayLiteralExprAST> 
       expr->inferredType = expectedType;
       return expectedType;
     }
-    TypePtr unknownSlice = Type::makeSlice(Type::makeUnknown());
+    TypePtr unknownSlice = makeSliceStructType(Type::makeUnknown(), expr->loc);
     expr->inferredType = unknownSlice;
     return unknownSlice;
   }
@@ -6818,8 +7680,8 @@ TypePtr TypeChecker::checkArrayLiteralExpr(std::shared_ptr<ArrayLiteralExprAST> 
   TypePtr res;
   if (hasExpectedContainer && expectedElemType) {
     res = expectedType;
-  } else if (hasExpectedContainer && effExpected->isSlice()) {
-    res = Type::makeSlice(inferredElemType);
+  } else if (hasExpectedContainer && isSliceStructType(effExpected)) {
+    res = makeSliceStructType(inferredElemType, expr->loc);
   } else {
     res = Type::makeArray(inferredElemType,
                           static_cast<int>(expr->elements.size()));
@@ -6909,33 +7771,59 @@ TypePtr TypeChecker::checkIndexExpr(std::shared_ptr<IndexExprAST> expr) {
     return expr->inferredType;
   }
 
-  if (isStdListType(targetType) && targetType->typeArgs.size() == 1) {
-    if (!isIntegerPrimitive(indexType)) {
-      diagError(expr->loc, "E0308", "List index must be an integer");
+  {
+    TypePtr overloadedType;
+    std::shared_ptr<CallExprAST> overloadedCall;
+    bool passByAddr = false;
+    bool customDisabled = false;
+    if (resolveReceiverOperatorOverload("[]", "index", expr->target,
+                                        {expr->index}, expr->loc, false,
+                                        overloadedType, overloadedCall,
+                                        passByAddr, customDisabled) &&
+        overloadedCall) {
+      expr->isOverloadedOperator = true;
+      expr->returnsElementPointer = false;
+      expr->targetMangledName = overloadedCall->targetMangledName;
+      expr->targetParamTypes = overloadedCall->targetParamTypes;
+      expr->targetReturnType = overloadedCall->targetReturnType;
+      expr->targetPassByAddress = passByAddr;
+      expr->inferredType = overloadedType;
+      return overloadedType;
     }
-    TypePtr elem = targetType->typeArgs.front();
-    if (isExprConstLvalue(expr->target) && elem && !elem->isConst) {
-      auto copy = std::make_shared<Type>(*elem);
-      copy->isConst = true;
-      elem = copy;
+    if (resolveReceiverOperatorOverload("&[]", "index", expr->target,
+                                        {expr->index}, expr->loc, false,
+                                        overloadedType, overloadedCall,
+                                        passByAddr, customDisabled) &&
+        overloadedCall) {
+      TypePtr ptrRet = overloadedType ? overloadedType->underlyingType() : nullptr;
+      if (ptrRet && ptrRet->isPointer() && ptrRet->pointerBase) {
+        TypePtr elem = ptrRet->pointerBase;
+        if (((rawTargetType && rawTargetType->isConst) ||
+             isExprConstLvalue(expr->target)) &&
+            elem && !elem->isConst) {
+          auto copy = std::make_shared<Type>(*elem);
+          copy->isConst = true;
+          elem = copy;
+        }
+        expr->isOverloadedOperator = true;
+        expr->returnsElementPointer = true;
+        expr->targetMangledName = overloadedCall->targetMangledName;
+        expr->targetParamTypes = overloadedCall->targetParamTypes;
+        expr->targetReturnType = overloadedCall->targetReturnType;
+        expr->targetPassByAddress = passByAddr;
+        expr->inferredType = elem;
+        return elem;
+      }
     }
-    expr->inferredType = elem;
-    return elem;
+    if (customDisabled) {
+      error(expr->loc,
+            "Custom index operator is disabled by [[no_custom_operators]]");
+      expr->inferredType = Type::makeError();
+      return expr->inferredType;
+    }
   }
 
-  if (targetType->isArray() || targetType->isSlice()) {
-    TypePtr elem = targetType->elementType;
-    if (targetType->isArray() &&
-        ((rawTargetType && rawTargetType->isConst) ||
-         isExprConstLvalue(expr->target)) &&
-        elem && !elem->isConst) {
-      auto copy = std::make_shared<Type>(*elem);
-      copy->isConst = true;
-      elem = copy;
-    }
-    expr->inferredType = elem;
-    return elem;
-  } else if (targetType->isTuple()) {
+  if (targetType->isTuple()) {
     TypePtr elemTy = nullptr;
     if (auto numLit =
             std::dynamic_pointer_cast<IntegerLiteralExprAST>(expr->index)) {
@@ -6961,7 +7849,8 @@ TypePtr TypeChecker::checkIndexExpr(std::shared_ptr<IndexExprAST> expr) {
     }
     expr->inferredType = elemTy;
     return elemTy;
-  } else if (targetType->isHashMap()) {
+  }
+  if (targetType->isHashMap()) {
     if (targetType->keyType && indexType &&
         !isAssignable(indexType, targetType->keyType)) {
       diagError(expr->loc, "E0308",
@@ -6973,15 +7862,31 @@ TypePtr TypeChecker::checkIndexExpr(std::shared_ptr<IndexExprAST> expr) {
         {targetType->elementType, Type::makePrimitive("bool")});
     expr->inferredType = lookupType;
     return lookupType;
-  } else if (targetType->isPointer()) {
-    expr->inferredType = targetType->pointerBase;
-    return targetType->pointerBase;
-  } else {
-    diagError(expr->loc, "E0608",
-              "Indexing non-array/map type '" + rawTargetType->toString() + "'");
-    expr->inferredType = Type::makeError();
-    return expr->inferredType;
   }
+
+  {
+    TypePtr overloadedType;
+    std::shared_ptr<CallExprAST> overloadedCall;
+    bool passByAddr = false;
+    bool customDisabled = false;
+    if (resolveReceiverOperatorOverload("&[]", "index", expr->target,
+                                        {expr->index}, expr->loc, true,
+                                        overloadedType, overloadedCall,
+                                        passByAddr, customDisabled) ||
+        resolveReceiverOperatorOverload("[]", "index", expr->target,
+                                        {expr->index}, expr->loc, true,
+                                        overloadedType, overloadedCall,
+                                        passByAddr, customDisabled)) {
+      expr->inferredType = Type::makeError();
+      return expr->inferredType;
+    }
+  }
+
+  diagError(expr->loc, "E0608",
+            "Cannot index value of type '" + rawTargetType->toString() + "'",
+            "define `[[index_operator]]` `[]` or `&[]` for this type (or import `std.index`)");
+  expr->inferredType = Type::makeError();
+  return expr->inferredType;
 }
 
 TypePtr TypeChecker::checkSliceExpr(std::shared_ptr<SliceExprAST> expr) {
@@ -6992,8 +7897,9 @@ TypePtr TypeChecker::checkSliceExpr(std::shared_ptr<SliceExprAST> expr) {
       rawTargetType ? rawTargetType->underlyingType() : nullptr;
   if (!targetType) targetType = rawTargetType;
 
-  if (targetType->isArray() || targetType->isSlice()) {
-    TypePtr elem = targetType->elementType;
+  if (targetType->isArray() || isSliceStructType(targetType)) {
+    TypePtr elem = targetType->isArray() ? targetType->elementType
+                                         : sliceElementType(targetType);
     if (targetType->isArray() &&
         ((rawTargetType && rawTargetType->isConst) ||
          isExprConstLvalue(expr->target)) &&
@@ -7002,7 +7908,7 @@ TypePtr TypeChecker::checkSliceExpr(std::shared_ptr<SliceExprAST> expr) {
       copy->isConst = true;
       elem = copy;
     }
-    TypePtr sliceType = Type::makeSlice(elem);
+    TypePtr sliceType = makeSliceStructType(elem, expr->loc);
     expr->inferredType = sliceType;
     return sliceType;
   } else {
@@ -7071,6 +7977,12 @@ void TypeChecker::resetExprInferredTypes(ExprPtr expr) {
         clearExpr(entry.second);
       }
     } else if (auto node = std::dynamic_pointer_cast<IndexExprAST>(current)) {
+      node->isOverloadedOperator = false;
+      node->returnsElementPointer = false;
+      node->targetPassByAddress = false;
+      node->targetMangledName.clear();
+      node->targetParamTypes.clear();
+      node->targetReturnType.reset();
       clearExpr(node->target);
       clearExpr(node->index);
     } else if (auto node = std::dynamic_pointer_cast<SliceExprAST>(current)) {
@@ -7078,12 +7990,24 @@ void TypeChecker::resetExprInferredTypes(ExprPtr expr) {
       clearExpr(node->startExpr);
       clearExpr(node->endExpr);
     } else if (auto node = std::dynamic_pointer_cast<BinaryExprAST>(current)) {
+      node->isOverloadedOperator = false;
+      node->targetMangledName.clear();
+      node->targetParamTypes.clear();
+      node->targetReturnType.reset();
       clearExpr(node->left);
       clearExpr(node->right);
     } else if (auto node = std::dynamic_pointer_cast<UnaryExprAST>(current)) {
+      node->isOverloadedOperator = false;
+      node->targetMangledName.clear();
+      node->targetParamTypes.clear();
+      node->targetReturnType.reset();
       clearExpr(node->operand);
     } else if (auto node =
                    std::dynamic_pointer_cast<PostfixUnaryExprAST>(current)) {
+      node->isOverloadedOperator = false;
+      node->targetMangledName.clear();
+      node->targetParamTypes.clear();
+      node->targetReturnType.reset();
       clearExpr(node->operand);
     } else if (auto node =
                    std::dynamic_pointer_cast<MemberAccessExprAST>(current)) {
@@ -7116,6 +8040,12 @@ void TypeChecker::resetExprInferredTypes(ExprPtr expr) {
     } else if (auto node = std::dynamic_pointer_cast<ClosureExprAST>(current)) {
       clearExpr(node->body);
     } else if (auto node = std::dynamic_pointer_cast<AssignExprAST>(current)) {
+      node->isOverloadedOperator = false;
+      node->isIndexAssignOperator = false;
+      node->targetPassByAddress = false;
+      node->targetMangledName.clear();
+      node->targetParamTypes.clear();
+      node->targetReturnType.reset();
       clearExpr(node->target);
       clearExpr(node->value);
     } else if (auto node = std::dynamic_pointer_cast<CastExprAST>(current)) {
@@ -7141,7 +8071,10 @@ bool TypeChecker::isBuiltInAttributeName(const std::string& name) const {
          name == "core" || name == "private" || name == "user_literal" ||
          name == "userLiteral" || name == "no_custom_operators" ||
          name == "infix_operator" || name == "prefix_operator" ||
-         name == "postfix_operator" || name == "cpp_include" ||
+         name == "postfix_operator" || name == "assign_operator" ||
+         name == "index_operator" || name == "destructor" ||
+         name == "copy_constructor" || name == "move_constructor" ||
+         name == "eq" || name == "hash" || name == "cpp_include" ||
          name == "link_name";
 }
 
@@ -7521,6 +8454,8 @@ void TypeChecker::checkAndRecordAttributes(
           "attribute",    "extern",     "c_abi",      "core",
           "private",      "user_literal", "no_custom_operators",
           "infix_operator", "prefix_operator", "postfix_operator",
+          "assign_operator", "index_operator", "destructor",
+          "copy_constructor", "move_constructor", "eq", "hash",
           "cpp_include",  "link_name"};
       for (const auto& kv : m_attributeStructDecls) {
         knownAttrs.push_back(kv.first);

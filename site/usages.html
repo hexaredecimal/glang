@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <title>Glang | Home</title>
+    <link rel="stylesheet" href="index.css" />
+  </head>
+  <body>
+    <div class="sidenav">
+      <div>
+        <pre><span>
+░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░
+░░      ░░░  ░░░░░░░░░      ░░░   ░░░  ░░░      ░░░░
+▒  ▒▒▒▒▒▒▒▒  ▒▒▒▒▒▒▒▒  ▒▒▒▒  ▒▒    ▒▒  ▒▒  ▒▒▒▒▒▒▒▒▒▒
+▓  ▓▓▓   ▓▓  ▓▓▓▓▓▓▓▓  ▓▓▓▓  ▓▓  ▓  ▓  ▓▓  ▓▓▓   ▓▓▓▓
+█  ████  ██  ████████        ██  ██    ██  ████  ████
+██      ███        ██  ████  ██  ███   ███      ████
+█████████████████████████████████████████████████████
+    </span></pre>
+      </div>
+      <p>Programming language | version 0.0.1 </p>
+      <hr />
+      <div class="links">
+        <a href="./index.css">Home Page</a>
+        <a href="#">Documentation</a>
+        <a href="#">Usages</a>
+        <a href="#">Downloads</a>
+        <a href="#">Comminuty</a>
+        <a href="#">Contribu</a>
+      </div>
+    </div>
+    <div class="content">
+      <p class="drop-cap">Glang is a compiled, general-purpose programming language created for recreational programming. Glang
+      adopts <br>modern language features into an elegant c-style language.The result is a language that draws inspiration
+        from rust,<br> java, kotlin, c++ and more. We hope glang will rekindle your love for programming through recreational programming.
+      </p>
+      <div class="code-block">
+        <pre><span>
+          import std.io.print;
+          import std.container.list;
+
+          int fact(int x) {
+            return switch (x) {
+              case 0 -> 1
+              case 1 -> 1
+              default -> x * (x - 1).fact()
+            }
+          }
+
+          void main() {
+            auto s = 50.fact();
+            s.println();
+          }
+        </span></pre>
+      </div>
+      <div class="col2">
+        <div>
+          <h2>Features</h2>
+          <ul>
+            <li>C ABI Compatibaility</li>
+            <li>Builtin ref counting via std::shared_ptr and std::weak_ptr</li>
+            <li>If and Switch expression</li>
+            <li>Universal function call syntax</li>
+            <li>Structs and Unions</li>
+            <li>Monomorphized generics</li>
+            <li>Lazy sequences</li>
+            <li>Hashmap</li>
+            <li>Tuples</li>
+            <li>LSP</li>
+            <li>... and more.</li>
+          </ul>
+        </div>
+        <div class="glang-stamp"><pre><span>
+░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░
+░░      ░░░  ░░░░░░░░░      ░░░   ░░░  ░░░      ░░░░
+▒  ▒▒▒▒▒▒▒▒  ▒▒▒▒▒▒▒▒  ▒▒▒▒  ▒▒    ▒▒  ▒▒  ▒▒▒▒▒▒▒▒▒▒
+▓  ▓▓▓   ▓▓  ▓▓▓▓▓▓▓▓  ▓▓▓▓  ▓▓  ▓  ▓  ▓▓  ▓▓▓   ▓▓▓▓
+█  ████  ██  ████████        ██  ██    ██  ████  ████
+██      ███        ██  ████  ██  ███   ███      ████
+█████████████████████████████████████████████████████
+    </span></pre>
+        </div>
+      </div>
+
+      <h2>Backend</h2>
+      <p>Glang compiles down to c++ instead of the normal assembly. This is done so that development we can move faster and
+      reuse existing c++ infrastucture to our advantange, afterall everyone has a subset of c++ they use. Glang compiles down
+        to a subset of c++ we (Me and my homies) use.
+      </p>
+
+      <h2>Download</h2>
+      <p>Prebuilt binaries are available for windows and linux. Browse to the downloads page for the artifacts. 
+      </p>
+    </div>
+  </body>
+</html>

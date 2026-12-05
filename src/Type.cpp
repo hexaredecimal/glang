@@ -16,6 +16,9 @@ TypePtr substituteType(
     if (type->kind == TypeKind::GenericParam) {
         auto binding = typeBindings.find(type->name);
         if (binding != typeBindings.end() && binding->second) {
+            if (binding->second->kind == TypeKind::ConstValue) {
+                return binding->second;
+            }
             if (type->isConst && !binding->second->isConst) {
                 auto copy = std::make_shared<Type>(*binding->second);
                 copy->isConst = true;
@@ -36,6 +39,15 @@ TypePtr substituteType(
         substituteType(type->elementType.get(), typeBindings, substitutedTypes);
     result->keyType =
         substituteType(type->keyType.get(), typeBindings, substitutedTypes);
+    result->arraySizeType =
+        substituteType(type->arraySizeType.get(), typeBindings, substitutedTypes);
+    result->constValueType =
+        substituteType(type->constValueType.get(), typeBindings, substitutedTypes);
+    if (result->kind == TypeKind::Array && result->arraySizeType &&
+        result->arraySizeType->kind == TypeKind::ConstValue) {
+        result->arraySize = static_cast<int>(result->arraySizeType->constIntValue);
+        result->arraySizeType = nullptr;
+    }
     result->returnType =
         substituteType(type->returnType.get(), typeBindings, substitutedTypes);
     result->aliasTarget =
@@ -85,9 +97,15 @@ TypePtr Type::makeArray(TypePtr elemType, int size) {
     return t;
 }
 
-TypePtr Type::makeSlice(TypePtr elemType) {
-    auto t = std::make_shared<Type>(TypeKind::Slice);
+TypePtr Type::makeArray(TypePtr elemType, TypePtr sizeType) {
+    auto t = std::make_shared<Type>(TypeKind::Array);
     t->elementType = elemType;
+    if (sizeType && sizeType->kind == TypeKind::ConstValue) {
+        t->arraySize = static_cast<int>(sizeType->constIntValue);
+    } else {
+        t->arraySize = 0;
+        t->arraySizeType = std::move(sizeType);
+    }
     return t;
 }
 
@@ -99,7 +117,21 @@ TypePtr Type::makeHashMap(TypePtr keyType, TypePtr valueType) {
 }
 
 TypePtr Type::makeGenericParam(std::string name) {
-    return std::make_shared<Type>(TypeKind::GenericParam, name);
+    return std::make_shared<Type>(TypeKind::GenericParam, std::move(name));
+}
+
+TypePtr Type::makeConstGenericParam(std::string name, TypePtr valueType) {
+    auto t = std::make_shared<Type>(TypeKind::GenericParam, std::move(name));
+    t->isConstGeneric = true;
+    t->constValueType = std::move(valueType);
+    return t;
+}
+
+TypePtr Type::makeConstValue(std::string literal, long long intVal, TypePtr valueType) {
+    auto t = std::make_shared<Type>(TypeKind::ConstValue, std::move(literal));
+    t->constIntValue = intVal;
+    t->constValueType = std::move(valueType);
+    return t;
 }
 
 TypePtr Type::makeStruct(std::string name, std::vector<TypePtr> typeArgs) {
@@ -180,6 +212,10 @@ std::string Type::toString() const {
         return res;
     }
 
+    if (kind == TypeKind::ConstValue) {
+        return name;
+    }
+
     std::string res;
     if (isConst) res += "const ";
 
@@ -187,6 +223,7 @@ std::string Type::toString() const {
         case TypeKind::Primitive:
         case TypeKind::Null:
         case TypeKind::GenericParam:
+        case TypeKind::ConstValue:
         case TypeKind::Enum:
         case TypeKind::Unknown:
         case TypeKind::Error:
@@ -194,11 +231,9 @@ std::string Type::toString() const {
             break;
 
         case TypeKind::Array:
-            res += (elementType ? elementType->toString() : "?") + "[" + std::to_string(arraySize) + "]";
-            break;
-
-        case TypeKind::Slice:
-            res += (elementType ? elementType->toString() : "?") + "[]";
+            res += (elementType ? elementType->toString() : "?") + "[" +
+                   (arraySizeType ? arraySizeType->toString() : std::to_string(arraySize)) +
+                   "]";
             break;
 
         case TypeKind::HashMap:
@@ -268,6 +303,11 @@ bool Type::equals(const TypePtr& other, bool checkTopLevelConst) const {
     if (a->kind != b->kind) return false;
 
     if (a->kind == TypeKind::Null) return true;
+    if (a->kind == TypeKind::ConstValue) {
+        const bool aBool = a->constValueType && a->constValueType->name == "bool";
+        const bool bBool = b->constValueType && b->constValueType->name == "bool";
+        return aBool == bBool && a->constIntValue == b->constIntValue;
+    }
     if (a->kind == TypeKind::Primitive || a->kind == TypeKind::GenericParam || a->kind == TypeKind::Enum) {
         return a->name == b->name;
     }
@@ -275,10 +315,12 @@ bool Type::equals(const TypePtr& other, bool checkTopLevelConst) const {
         return a->pointerBase && b->pointerBase && a->pointerBase->equals(b->pointerBase, true);
     }
     if (a->kind == TypeKind::Array) {
+        if (a->arraySizeType || b->arraySizeType) {
+            if (!a->arraySizeType || !b->arraySizeType) return false;
+            return a->arraySizeType->equals(b->arraySizeType, false) &&
+                   a->elementType && b->elementType && a->elementType->equals(b->elementType, true);
+        }
         return a->arraySize == b->arraySize && a->elementType && b->elementType && a->elementType->equals(b->elementType, true);
-    }
-    if (a->kind == TypeKind::Slice) {
-        return a->elementType && b->elementType && a->elementType->equals(b->elementType, true);
     }
     if (a->kind == TypeKind::HashMap) {
         return a->keyType && b->keyType && a->keyType->equals(b->keyType, true) &&
@@ -369,9 +411,10 @@ std::string mangleType(TypePtr type, bool includeConst) {
         case TypeKind::Pointer:
             return prefix + "P" + mangleType(cur->pointerBase, true);
         case TypeKind::Array:
+            if (cur->arraySizeType) {
+                return prefix + "A_" + mangleType(cur->arraySizeType, false) + "_" + mangleType(cur->elementType, true);
+            }
             return prefix + "A" + std::to_string(cur->arraySize) + "_" + mangleType(cur->elementType, true);
-        case TypeKind::Slice:
-            return prefix + "Sl_" + mangleType(cur->elementType, true);
         case TypeKind::Struct:
         case TypeKind::Union: {
             std::string res = prefix +
@@ -384,6 +427,14 @@ std::string mangleType(TypePtr type, bool includeConst) {
                 }
             }
             return res;
+        }
+        case TypeKind::ConstValue: {
+            const bool isBoolVal = cur->constValueType && cur->constValueType->name == "bool";
+            if (isBoolVal) {
+                return std::string("Vb_") + (cur->constIntValue ? "1" : "0");
+            }
+            long long v = cur->constIntValue;
+            return std::string("Vi_") + (v < 0 ? ("n" + std::to_string(-v)) : std::to_string(v));
         }
         case TypeKind::GenericParam:
             return prefix + "G_" + encodeName(cur->name);
@@ -430,7 +481,8 @@ std::string mangleFunctionName(const std::string& name, const std::string& owner
             {":", "colon"},       {".", "dot"},
             {"@", "at"},          {"$", "dollar"},
             {"#", "hash"},        {"\\", "backslash"},
-            {"`", "backtick"}};
+            {"`", "backtick"},    {"[", "lbracket"},
+            {"]", "rbracket"}};
         std::string result;
         for (size_t i = 0; i < value.size(); ++i) {
             const unsigned char c = static_cast<unsigned char>(value[i]);

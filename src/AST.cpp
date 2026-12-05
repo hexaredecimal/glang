@@ -13,6 +13,9 @@ static std::string typeAnnot(const TypePtr& type) {
 }
 
 std::string TypeASTNode::toTreeString(int indent) const {
+    if (isConstValue) {
+        return makeIndent(indent) + "ConstArg(" + constValueLiteral + ")";
+    }
     std::string res = makeIndent(indent) + "Type(" + (isConst ? "const " : "") + name;
     if (isPointer && pointerBase) {
         res += "*) -> " + pointerBase->toTreeString(0);

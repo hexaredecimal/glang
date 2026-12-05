@@ -324,7 +324,7 @@ Token Lexer::lexQuotedOperator() {
     return Token(TokenKind::Invalid, name, startLoc);
   }
 
-  static const std::string symbolChars = "+-*/%^~!?<>=&|:.@$#\\";
+  static const std::string symbolChars = "+-*/%^~!?<>=&|:.@$#\\[]";
   for (char ch : name) {
     if (std::isalnum(static_cast<unsigned char>(ch)) || ch == '_') continue;
     if (symbolChars.find(ch) != std::string::npos) continue;

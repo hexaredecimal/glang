@@ -11,6 +11,23 @@ namespace Glang {
 
 namespace {
 
+static bool isSliceStructType(TypePtr type) {
+    TypePtr u = type ? type->underlyingType() : nullptr;
+    return u && u->isStruct() && u->name == "Slice" && u->typeArgs.size() == 1;
+}
+
+static TypePtr sliceStructElem(TypePtr type) {
+    TypePtr u = type ? type->underlyingType() : nullptr;
+    if (u && u->isStruct() && u->name == "Slice" && u->typeArgs.size() == 1) {
+        return u->typeArgs[0];
+    }
+    return nullptr;
+}
+
+static TypePtr makeSliceFallbackType(TypePtr elem) {
+    return Type::makeStruct("Slice", {elem ? elem : Type::makeUnknown()});
+}
+
 static std::string escapeJSON(const std::string& s) {
     std::ostringstream o;
     for (char c : s) {
@@ -554,7 +571,7 @@ TypePtr SymbolQueryEngine::resolveTypeAstFallback(const TypeASTPtr& ast) const {
         return Type::makeArray(resolveTypeAstFallback(ast->elementType), ast->arraySize);
     }
     if (ast->isSlice) {
-        return Type::makeSlice(resolveTypeAstFallback(ast->elementType));
+        return makeSliceFallbackType(resolveTypeAstFallback(ast->elementType));
     }
     if (ast->isMap) {
         return Type::makeHashMap(resolveTypeAstFallback(ast->keyType), resolveTypeAstFallback(ast->elementType));
@@ -1011,8 +1028,8 @@ void SymbolQueryEngine::visitDecl(const DeclPtr& decl, int scopeId) {
             std::vector<TypePtr> pTypes;
             for (const auto& p : fDecl->parameters) {
                 TypePtr pT = resolveTypeAstFallback(p.typeAst);
-                if (p.isVariadic && pT && !pT->isArray() && !pT->isSlice()) {
-                    pT = Type::makeSlice(pT);
+                if (p.isVariadic && pT && !pT->isArray() && !isSliceStructType(pT)) {
+                    pT = makeSliceFallbackType(pT);
                 }
                 pTypes.push_back(pT);
             }
@@ -1786,7 +1803,7 @@ TypePtr SymbolQueryEngine::resolveFieldOrMethodResultType(
             for (const auto& f : *fields) {
                 if (f.name == memberName) return f.type;
             }
-        } else if (raw->isArray() || raw->isSlice() || raw->isHashMap()) {
+        } else if (raw->isArray() || raw->isHashMap()) {
             if (memberName == "length") return Type::makePrimitive("ulong");
         } else if (raw->isTuple()) {
             try {
@@ -2075,14 +2092,17 @@ TypePtr SymbolQueryEngine::evaluateTokenRangeType(int startTok, int endTok, int 
             }
             TypePtr raw = unwrapAlias(curType);
             if (isSlice) {
-                if (raw && (raw->isArray() || raw->isSlice())) {
-                    curType = Type::makeSlice(raw->elementType);
+                if (raw && (raw->isArray() || isSliceStructType(raw))) {
+                    TypePtr el = raw->isArray() ? raw->elementType : sliceStructElem(raw);
+                    curType = makeSliceFallbackType(el);
                 } else {
                     curType = nullptr;
                 }
             } else {
-                if (raw && (raw->isArray() || raw->isSlice() || raw->isHashMap())) {
+                if (raw && (raw->isArray() || raw->isHashMap())) {
                     curType = raw->elementType;
+                } else if (raw && isSliceStructType(raw)) {
+                    curType = sliceStructElem(raw);
                 } else if (raw && raw->isPointer()) {
                     curType = raw->pointerBase;
                 } else if (raw && raw->isTuple() && cur + 1 < closeB &&
@@ -2260,14 +2280,14 @@ void SymbolQueryEngine::populateTypeMembers(
                 outMembers.push_back(std::move(m));
             }
         }
-    } else if (rawType->isArray() || rawType->isSlice()) {
+    } else if (rawType->isArray()) {
         if (matchesPrefix("length", filterPrefix) && seen.insert("length").second) {
             SymbolMember m;
             m.name = "length";
             m.type = "ulong";
             m.kind = "property";
             m.signature = "ulong length";
-            m.doc = rawType->isArray() ? "Number of elements in array" : "Number of elements in slice";
+            m.doc = "Number of elements in array";
             outMembers.push_back(std::move(m));
         }
     } else if (rawType->isHashMap()) {
@@ -2424,7 +2444,7 @@ SymbolQueryResult SymbolQueryEngine::resolveMemberOnType(
     }
 
     // 2. Built-in properties (.length, tuple .0)
-    if (rawType->isArray() || rawType->isSlice() || rawType->isHashMap()) {
+    if (rawType->isArray() || rawType->isHashMap()) {
         if (memberName == "length") {
             res.found = true;
             res.name = "length";
@@ -2735,10 +2755,10 @@ SymbolQueryResult SymbolQueryEngine::enumerateTypeMembers(TypePtr type, const st
 
     res.type = rawType->toString();
     res.name = rawType->name;
-    if (rawType->isStruct()) res.kind = "struct";
+    if (isSliceStructType(rawType)) res.kind = "slice";
+    else if (rawType->isStruct()) res.kind = "struct";
     else if (rawType->isUnion()) res.kind = "union";
     else if (rawType->isArray()) res.kind = "array";
-    else if (rawType->isSlice()) res.kind = "slice";
     else if (rawType->isHashMap()) res.kind = "hashmap";
     else if (rawType->isTuple()) res.kind = "tuple";
     else if (rawType->isEnum()) res.kind = "enum";
@@ -2753,7 +2773,7 @@ SymbolQueryResult SymbolQueryEngine::enumerateTypeMembers(TypePtr type, const st
 
     populateTypeMembers(rawType, filterPrefix, res.members, true);
     res.found = !res.members.empty() || rawType->isStruct() || rawType->isUnion() ||
-                rawType->isArray() || rawType->isSlice() || rawType->isHashMap() || rawType->isTuple();
+                rawType->isArray() || rawType->isHashMap() || rawType->isTuple();
     if (!res.found) {
         res.error = "Type '" + rawType->toString() + "' has no accessible members";
     }

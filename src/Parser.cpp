@@ -109,6 +109,101 @@ void Parser::synchronize() {
     }
 }
 
+TypeASTPtr Parser::parseTemplateArgument() {
+    Location loc = peek().loc;
+    if (check(TokenKind::IntegerLiteral)) {
+        Token tok = advance();
+        long long val = 0;
+        try {
+            val = std::stoll(tok.lexeme, nullptr, 0);
+        } catch (...) {
+            val = 0;
+        }
+        auto node = std::make_shared<TypeASTNode>(loc, tok.lexeme);
+        node->isConstValue = true;
+        node->constIntValue = val;
+        node->constValueLiteral = tok.lexeme;
+        node->constValueTypeName = "int";
+        return node;
+    }
+    if (check(TokenKind::Minus) && peekNext().kind == TokenKind::IntegerLiteral) {
+        advance();
+        Token tok = advance();
+        long long val = 0;
+        try {
+            val = -std::stoll(tok.lexeme, nullptr, 0);
+        } catch (...) {
+            val = 0;
+        }
+        std::string lit = "-" + tok.lexeme;
+        auto node = std::make_shared<TypeASTNode>(loc, lit);
+        node->isConstValue = true;
+        node->constIntValue = val;
+        node->constValueLiteral = lit;
+        node->constValueTypeName = "int";
+        return node;
+    }
+    if (check(TokenKind::CharLiteral)) {
+        Token tok = advance();
+        unsigned char ch = tok.lexeme.empty() ? 0 : static_cast<unsigned char>(tok.lexeme[0]);
+        std::string lit = "'" + tok.lexeme + "'";
+        auto node = std::make_shared<TypeASTNode>(loc, lit);
+        node->isConstValue = true;
+        node->constIntValue = static_cast<long long>(ch);
+        node->constValueLiteral = lit;
+        node->constValueTypeName = "char";
+        return node;
+    }
+    if (check(TokenKind::KwTrue) || check(TokenKind::KwFalse)) {
+        Token tok = advance();
+        bool bval = tok.kind == TokenKind::KwTrue;
+        std::string lit = bval ? "true" : "false";
+        auto node = std::make_shared<TypeASTNode>(loc, lit);
+        node->isConstValue = true;
+        node->constIntValue = bval ? 1 : 0;
+        node->constValueLiteral = lit;
+        node->constValueTypeName = "bool";
+        return node;
+    }
+    return parseType();
+}
+
+bool Parser::parseGenericParamItem(
+    std::vector<std::string>& typeParams,
+    std::map<std::string, TypeASTPtr>& constParamTypes,
+    bool allowPack) {
+    if (match(TokenKind::KwConst)) {
+        Location constLoc = previous().loc;
+        std::string paramName;
+        TypeASTPtr paramType = nullptr;
+        if (check(TokenKind::Identifier) && peekNext().kind == TokenKind::Colon) {
+            paramName = advance().lexeme;
+            advance();  // consume ':'
+            paramType = parseType();
+            if (!paramType) return false;
+        } else if (check(TokenKind::Identifier) &&
+                   (peekNext().kind == TokenKind::Comma ||
+                    peekNext().kind == TokenKind::Greater)) {
+            paramName = advance().lexeme;
+            paramType = std::make_shared<TypeASTNode>(constLoc, "int");
+        } else {
+            paramType = parseType();
+            if (!paramType || !check(TokenKind::Identifier)) return false;
+            paramName = advance().lexeme;
+        }
+        typeParams.push_back(paramName);
+        constParamTypes[paramName] = paramType;
+        return true;
+    }
+    if (check(TokenKind::Identifier)) {
+        std::string paramName = advance().lexeme;
+        if (allowPack && match(TokenKind::DotDotDot)) paramName += "...";
+        typeParams.push_back(paramName);
+        return true;
+    }
+    return false;
+}
+
 TypeASTPtr Parser::parseType() {
     Location loc = peek().loc;
     bool isConst = match(TokenKind::KwConst);
@@ -174,7 +269,7 @@ TypeASTPtr Parser::parseType() {
             bool validTemplateArgs = true;
             while (!isAtEnd() && !check(TokenKind::Greater)) {
                 size_t beforeArg = m_errors.size();
-                TypeASTPtr arg = parseType();
+                TypeASTPtr arg = parseTemplateArgument();
                 if (!arg || m_errors.size() != beforeArg) {
                     validTemplateArgs = false;
                     break;
@@ -438,6 +533,16 @@ static bool isOperatorNameToken(TokenKind kind) {
     case TokenKind::PlusPlus:
     case TokenKind::MinusMinus:
     case TokenKind::Assign:
+    case TokenKind::PlusAssign:
+    case TokenKind::MinusAssign:
+    case TokenKind::StarAssign:
+    case TokenKind::SlashAssign:
+    case TokenKind::PercentAssign:
+    case TokenKind::LessLessAssign:
+    case TokenKind::GreaterGreaterAssign:
+    case TokenKind::AmpersandAssign:
+    case TokenKind::PipeAssign:
+    case TokenKind::CaretAssign:
     case TokenKind::Equal:
     case TokenKind::NotEqual:
     case TokenKind::Less:
@@ -513,12 +618,14 @@ DeclPtr Parser::parseStructDecl() {
     name += "::" + memberTok.lexeme;
   }
   std::vector<std::string> typeParams;
+  std::map<std::string, TypeASTPtr> constParamTypes;
 
   if (match(TokenKind::Less)) {
     while (!isAtEnd() && !check(TokenKind::Greater)) {
-      Token tParam = consume(TokenKind::Identifier,
-                             "Expected generic type parameter name");
-      typeParams.push_back(tParam.lexeme);
+      if (!parseGenericParamItem(typeParams, constParamTypes, false)) {
+        error(peek().loc, "Expected generic type parameter name");
+        break;
+      }
       if (!match(TokenKind::Comma)) break;
     }
     consume(TokenKind::Greater, "Expected '>' after generic type parameters");
@@ -550,6 +657,7 @@ DeclPtr Parser::parseStructDecl() {
   consume(TokenKind::RBrace, "Expected '}' after struct body");
   auto res = std::make_shared<StructDeclAST>(loc, name, typeParams, fields,
                                              typeAliases);
+  res->constParamTypes = std::move(constParamTypes);
   res->doc = declDoc;
   return res;
 }
@@ -565,12 +673,14 @@ DeclPtr Parser::parseUnionDecl() {
     name += "::" + memberTok.lexeme;
   }
   std::vector<std::string> typeParams;
+  std::map<std::string, TypeASTPtr> constParamTypes;
 
   if (match(TokenKind::Less)) {
     while (!isAtEnd() && !check(TokenKind::Greater)) {
-      Token tParam = consume(TokenKind::Identifier,
-                             "Expected generic type parameter name");
-      typeParams.push_back(tParam.lexeme);
+      if (!parseGenericParamItem(typeParams, constParamTypes, false)) {
+        error(peek().loc, "Expected generic type parameter name");
+        break;
+      }
       if (!match(TokenKind::Comma)) break;
     }
     consume(TokenKind::Greater, "Expected '>' after generic type parameters");
@@ -589,6 +699,7 @@ DeclPtr Parser::parseUnionDecl() {
 
   consume(TokenKind::RBrace, "Expected '}' after union body");
   auto res = std::make_shared<UnionDeclAST>(loc, name, typeParams, fields);
+  res->constParamTypes = std::move(constParamTypes);
   res->doc = declDoc;
   return res;
 }
@@ -630,11 +741,13 @@ DeclPtr Parser::parseTypeAliasDecl() {
       consume(TokenKind::Identifier, "Expected alias name after 'type'");
   std::string aliasName = nameTok.lexeme;
   std::vector<std::string> typeParams;
+  std::map<std::string, TypeASTPtr> constParamTypes;
   if (match(TokenKind::Less)) {
     while (!isAtEnd() && !check(TokenKind::Greater)) {
-      Token tParam = consume(TokenKind::Identifier,
-                             "Expected generic type parameter name");
-      typeParams.push_back(tParam.lexeme);
+      if (!parseGenericParamItem(typeParams, constParamTypes, false)) {
+        error(peek().loc, "Expected generic type parameter name");
+        break;
+      }
       if (!match(TokenKind::Comma)) break;
     }
     consume(TokenKind::Greater, "Expected '>' after generic type parameters");
@@ -644,6 +757,7 @@ DeclPtr Parser::parseTypeAliasDecl() {
   match(TokenKind::Semicolon);
   auto res = std::make_shared<TypeAliasDeclAST>(loc, aliasName, typeParams,
                                                 targetType);
+  res->constParamTypes = std::move(constParamTypes);
   res->doc = declDoc;
   return res;
 }
@@ -669,6 +783,10 @@ DeclPtr Parser::parseFunctionDecl(const std::vector<Attribute>& attributes) {
     operatorKind = "prefix";
   } else if (hasAttributeNamed(attributes, "postfix_operator")) {
     operatorKind = "postfix";
+  } else if (hasAttributeNamed(attributes, "assign_operator")) {
+    operatorKind = "assign";
+  } else if (hasAttributeNamed(attributes, "index_operator")) {
+    operatorKind = "index";
   }
 
   const bool previousOperatorReturn = m_parsingOperatorReturnType;
@@ -679,6 +797,7 @@ DeclPtr Parser::parseFunctionDecl(const std::vector<Attribute>& attributes) {
   std::string funcName;
   std::string ownerType;
   std::vector<std::string> typeParams;
+  std::map<std::string, TypeASTPtr> constParamTypes;
 
   std::string currentName;
   if (!operatorKind.empty()) {
@@ -737,15 +856,15 @@ DeclPtr Parser::parseFunctionDecl(const std::vector<Attribute>& attributes) {
 
   if (check(TokenKind::Less)) {
     size_t savedPos = m_current;
+    size_t savedErrCount = m_errors.size();
     advance();  // consume '<'
     std::vector<std::string> tParams;
+    std::map<std::string, TypeASTPtr> tConstParams;
     bool validGen = true;
     while (!isAtEnd() && !check(TokenKind::Greater)) {
-      if (check(TokenKind::Identifier)) {
-        std::string paramName = advance().lexeme;
-        if (match(TokenKind::DotDotDot)) paramName += "...";
-        tParams.push_back(paramName);
-      } else {
+      size_t beforeItem = m_errors.size();
+      if (!parseGenericParamItem(tParams, tConstParams, true) ||
+          m_errors.size() != beforeItem) {
         validGen = false;
         break;
       }
@@ -760,14 +879,14 @@ DeclPtr Parser::parseFunctionDecl(const std::vector<Attribute>& attributes) {
                                     "Expected static method name after '::'");
         funcName = methodIdent.lexeme;
         typeParams = tParams;
+        constParamTypes = std::move(tConstParams);
 
         if (match(TokenKind::Less)) {
           while (!isAtEnd() && !check(TokenKind::Greater)) {
-            Token tParam = consume(TokenKind::Identifier,
-                                   "Expected template parameter name");
-            std::string paramName = tParam.lexeme;
-            if (match(TokenKind::DotDotDot)) paramName += "...";
-            typeParams.push_back(paramName);
+            if (!parseGenericParamItem(typeParams, constParamTypes, true)) {
+              error(peek().loc, "Expected template parameter name");
+              break;
+            }
             if (!match(TokenKind::Comma)) break;
           }
           consume(TokenKind::Greater, "Expected '>' after template parameters");
@@ -775,9 +894,11 @@ DeclPtr Parser::parseFunctionDecl(const std::vector<Attribute>& attributes) {
       } else {
         funcName = currentName;
         typeParams = tParams;
+        constParamTypes = std::move(tConstParams);
       }
     } else {
       m_current = savedPos;
+      m_errors.resize(savedErrCount);
       funcName = currentName;
     }
   } else {
@@ -859,6 +980,7 @@ DeclPtr Parser::parseFunctionDecl(const std::vector<Attribute>& attributes) {
   auto funcDecl = std::make_shared<FunctionDeclAST>(
       loc, funcName, ownerType, typeParams, params, returnType, bodyExpr,
       isShorthand);
+  funcDecl->constParamTypes = std::move(constParamTypes);
   funcDecl->doc = declDoc;
   funcDecl->endLoc = previous().loc;
   return funcDecl;
@@ -1777,7 +1899,7 @@ ExprPtr Parser::parsePrimary() {
       std::vector<TypeASTPtr> tArgs;
       if (match(TokenKind::Less)) {
         while (!isAtEnd() && !check(TokenKind::Greater)) {
-          tArgs.push_back(parseType());
+          tArgs.push_back(parseTemplateArgument());
           if (!match(TokenKind::Comma)) break;
         }
         consume(TokenKind::Greater, "Expected '>' after template arguments");
@@ -1808,8 +1930,9 @@ ExprPtr Parser::parsePrimary() {
       std::vector<TypeASTPtr> tArgs;
       bool validGen = true;
       while (!isAtEnd() && !check(TokenKind::Greater)) {
-        auto t = parseType();
-        if (t)
+        size_t beforeArg = m_errors.size();
+        auto t = parseTemplateArgument();
+        if (t && m_errors.size() == beforeArg)
           tArgs.push_back(t);
         else {
           validGen = false;
@@ -1826,7 +1949,7 @@ ExprPtr Parser::parsePrimary() {
 
           if (match(TokenKind::Less)) {
             while (!isAtEnd() && !check(TokenKind::Greater)) {
-              tArgs.push_back(parseType());
+              tArgs.push_back(parseTemplateArgument());
               if (!match(TokenKind::Comma)) break;
             }
             consume(TokenKind::Greater,
@@ -2223,7 +2346,9 @@ std::shared_ptr<ProgramAST> Parser::parseProgramImpl() {
         const bool operatorDeclaration =
             hasAttributeNamed(attributes, "infix_operator") ||
             hasAttributeNamed(attributes, "prefix_operator") ||
-            hasAttributeNamed(attributes, "postfix_operator");
+            hasAttributeNamed(attributes, "postfix_operator") ||
+            hasAttributeNamed(attributes, "assign_operator") ||
+            hasAttributeNamed(attributes, "index_operator");
         size_t savedPos = m_current;
         size_t savedErrCount = m_errors.size();
         bool isFuncDecl = false;
