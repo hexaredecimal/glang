@@ -1,3 +1,6 @@
+import std.index;
+import std.container.slice;
+
 /// A generic forward iterator over contiguous elements of type T.
 struct Iterator<T> {
     T* data;

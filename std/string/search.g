@@ -23,7 +23,7 @@ bool std::string::contains(const char* str, const char* substr) {
     while (index + needleLength <= textLength) {
         bool matches = true;
         for (int offset = 0; offset < needleLength; offset = offset + 1) {
-            if (str[index + offset] != substr[offset]) {
+            if (*(str + (index + offset)) != *(substr + offset)) {
                 matches = false;
                 break;
             }
@@ -38,7 +38,7 @@ bool std::string::contains(const char* str, const char* substr) {
 
 [[no_custom_operators]]
 bool std::string::contains_ignore_case(const char* str, const char* substr) {
-    if (substr == nullptr || substr[0] == '\0') {
+    if (substr == nullptr || *substr == '\0') {
         return true;
     }
     if (str == nullptr) {
@@ -53,7 +53,7 @@ bool std::string::contains_ignore_case(const char* str, const char* substr) {
     while (index + needleLength <= textLength) {
         bool matches = true;
         for (int offset = 0; offset < needleLength; offset = offset + 1) {
-            if (std::chars::to_lower(str[index + offset]) != std::chars::to_lower(substr[offset])) {
+            if (std::chars::to_lower(*(str + (index + offset))) != std::chars::to_lower(*(substr + offset))) {
                 matches = false;
                 break;
             }
@@ -113,7 +113,7 @@ int std::string::index_of(const char* str, const char* substr) {
     while (index + needleLength <= textLength) {
         bool matches = true;
         for (int offset = 0; offset < needleLength; offset = offset + 1) {
-            if (str[index + offset] != substr[offset]) {
+            if (*(str + (index + offset)) != *(substr + offset)) {
                 matches = false;
                 break;
             }
@@ -143,7 +143,7 @@ int std::string::last_index_of(const char* str, const char* substr) {
     while (index >= 0) {
         bool matches = true;
         for (int offset = 0; offset < needleLength; offset = offset + 1) {
-            if (str[index + offset] != substr[offset]) {
+            if (*(str + (index + offset)) != *(substr + offset)) {
                 matches = false;
                 break;
             }

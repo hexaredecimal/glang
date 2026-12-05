@@ -6,7 +6,7 @@ import std.string.string;
 struct std::bitset {}
 
 /// A growable bitset backed by 32-bit words. Bits are indexed from zero.
-/// Memory is managed automatically by `List<uint>` (`Box<uint>`).
+/// Memory is managed automatically by `List<uint>` (`Ref<uint>`).
 struct BitSet {
     List<uint> words;
     int count;
@@ -252,7 +252,7 @@ void resize(BitSet* set, int bit_count) {
 
 void bitset_resize(BitSet* set, int bit_count) => resize(set, bit_count);
 
-/// Render the bitset into an owned `String` (Box-managed, no size limit).
+/// Render the bitset into an owned `String` (Ref-managed, no size limit).
 String BitSet::to_string(BitSet* set) {
     if (set == nullptr || set.count <= 0) {
         return String::new();

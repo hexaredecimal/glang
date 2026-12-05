@@ -5,38 +5,38 @@ import std.memory.rc;
 [[extern]]
 int snprintf(char* buffer, size_t size, const char* format, void*...args);
 
-/// A dynamically growing, Box-backed string builder with no fixed capacity limit.
+/// A dynamically growing, Ref-backed string builder with no fixed capacity limit.
 ///
-/// Storage is owned by `Box<String>`, so copies of a `StringBuilder` handle are
+/// Storage is owned by `Ref<String>`, so copies of a `StringBuilder` handle are
 /// lightweight (a single reference-counted pointer) and memory is released
 /// automatically when the last handle drops. Internally, `String` uses small-string
-/// optimization up to 39 bytes and grows exponentially in `Box<char>` heap
+/// optimization up to 39 bytes and grows exponentially in `Ref<char>` heap
 /// storage beyond that. Use `clone()` when an independent copy is required, and
 /// `build()` / `to_owned()` to obtain an owned `String` (sharing the COW buffer).
 struct StringBuilder {
-    Box<String> inner;
+    Ref<String> inner;
 }
 
 void builder_ensure(StringBuilder* builder) {
     if (builder != nullptr && builder.inner == nullptr) {
-        builder.inner = Box<String>::from(String::new());
+        builder.inner = Ref<String>::from(String::new());
     }
 }
 
 /// Create an empty builder.
 StringBuilder StringBuilder::new() =>
-    StringBuilder{Box<String>::from(String::new())};
+    StringBuilder{Ref<String>::from(String::new())};
 
 /// Create an empty builder pre-allocated for at least `capacity` bytes.
 StringBuilder StringBuilder::with_capacity(int capacity) =>
-    StringBuilder{Box<String>::from(String::with_capacity(capacity))};
+    StringBuilder{Ref<String>::from(String::with_capacity(capacity))};
 
 /// Create a builder initialized with `text`.
 StringBuilder StringBuilder::from(const char* text) =>
-    StringBuilder{Box<String>::from(String::from(text))};
+    StringBuilder{Ref<String>::from(String::from(text))};
 
 StringBuilder StringBuilder::from(String text) =>
-    StringBuilder{Box<String>::from(text.clone())};
+    StringBuilder{Ref<String>::from(text.clone())};
 
 StringBuilder builder() => StringBuilder::new();
 StringBuilder std::string::builder() => StringBuilder::new();
@@ -173,7 +173,7 @@ void append_line(StringBuilder* builder, String text) {
 }
 
 // ---------------------------------------------------------------------------
-// Fluent value-returning append helpers (lightweight Box handle copy)
+// Fluent value-returning append helpers (lightweight Ref handle copy)
 // ---------------------------------------------------------------------------
 
 StringBuilder builder_append_text(StringBuilder builder, const char* text) {
@@ -240,7 +240,7 @@ StringBuilder builder_clone(StringBuilder* builder) {
     if (builder == nullptr || builder.inner == nullptr) {
         return StringBuilder::new();
     }
-    return StringBuilder{Box<String>::from(String::clone(ptr(builder.inner)))};
+    return StringBuilder{Ref<String>::from(String::clone(ptr(builder.inner)))};
 }
 
 StringBuilder clone(StringBuilder* builder) => builder_clone(builder);
@@ -273,7 +273,7 @@ const char* std::string::builder_to_string(StringBuilder* builder) =>
     builder_to_string(builder);
 
 /// Return an owned `String` holding the builder's contents. Because `String`
-/// uses copy-on-write over `Box<char>`, this does not copy large heap buffers.
+/// uses copy-on-write over `Ref<char>`, this does not copy large heap buffers.
 String build(StringBuilder* builder) {
     if (builder == nullptr || builder.inner == nullptr) {
         return String::new();

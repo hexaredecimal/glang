@@ -69,7 +69,7 @@ SplitView split_view(const char* text, char delimiter) =>
     }
     int start = view.offset;
     int end = start;
-    while (end < view.length && view.text[end] != view.delimiter) {
+    while (end < view.length && *(view.text + end) != view.delimiter) {
         end = end + 1;
     }
     if (end < view.length) {
@@ -96,7 +96,7 @@ List<String> split(const char* text, char delimiter) {
     int length = std::string::length(text) as int;
     int start = 0;
     for (int index = 0; index <= length; index = index + 1) {
-        if (index == length || text[index] == delimiter) {
+        if (index == length || *(text + index) == delimiter) {
             parts.push_back(String::from(text + start,
                                          (index - start) as ulong));
             start = index + 1;

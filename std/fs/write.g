@@ -13,11 +13,11 @@ int remove(const char* path);
 int rename(const char* old_path, const char* new_path);
 
 Result<bool> std::fs::write_bytes(const char* path, const void* data, size_t count) {
-    auto fileRes = std::file::open_boxed(path, "wb");
+    auto fileRes = std::file::open_ref(path, "wb");
     if (fileRes.is_err()) {
         return std::error("std::fs::write_bytes: Failed to open file");
     }
-    Box<File> file = fileRes.unwrap();
+    Ref<File> file = fileRes.unwrap();
     if (count == 0) {
         return std::ok(true);
     }
@@ -47,11 +47,11 @@ Result<bool> std::fs::write_string(const char* path, String text) {
 }
 
 Result<bool> std::fs::append_string(const char* path, const char* text) {
-    auto fileRes = std::file::open_boxed(path, "ab");
+    auto fileRes = std::file::open_ref(path, "ab");
     if (fileRes.is_err()) {
         return std::error("std::fs::append_string: Failed to open file");
     }
-    Box<File> file = fileRes.unwrap();
+    Ref<File> file = fileRes.unwrap();
     if (text == nullptr) {
         return std::ok(true);
     }
@@ -91,17 +91,17 @@ Result<bool> std::fs::rename_file(const char* old_path, const char* new_path) {
 }
 
 Result<bool> std::fs::copy_file(const char* src_path, const char* dst_path) {
-    auto srcRes = std::file::open_boxed(src_path, "rb");
+    auto srcRes = std::file::open_ref(src_path, "rb");
     if (srcRes.is_err()) {
         return std::error("std::fs::copy_file: Failed to open source file");
     }
-    auto dstRes = std::file::open_boxed(dst_path, "wb");
+    auto dstRes = std::file::open_ref(dst_path, "wb");
     if (dstRes.is_err()) {
         return std::error("std::fs::copy_file: Failed to open destination file");
     }
-    Box<File> src = srcRes.unwrap();
-    Box<File> dst = dstRes.unwrap();
-    Box<uchar> chunk = Box<uchar>::array(65536);
+    Ref<File> src = srcRes.unwrap();
+    Ref<File> dst = dstRes.unwrap();
+    Ref<uchar> chunk = Ref<uchar>::array(65536);
     uchar* buf = ptr(chunk);
     while (true) {
         size_t n = fread(buf, 1, 65536, ptr(src));

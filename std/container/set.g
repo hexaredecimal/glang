@@ -4,7 +4,7 @@ import std.container.list;
 struct std::set {} // Module namespace
 
 /// An O(1) hash-indexed set backed by a `HashMap` slot index and a dense
-/// `List<T>` (`Box<T>`-managed). Preserves dense storage for O(1) `swap_remove`
+/// `List<T>` (`Ref<T>`-managed). Preserves dense storage for O(1) `swap_remove`
 /// and fast iteration (`iter`), while membership checks run in O(1) expected time.
 struct Set<T> {
     int[T] slots;

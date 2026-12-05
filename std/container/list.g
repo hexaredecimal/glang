@@ -11,12 +11,12 @@ struct std::list {} // Module struct kept for std.container.list compatibility
 
 /// A growable, contiguous dynamic array.
 ///
-/// The backing block is held by `Box<T>` (`std::memory::rc`), so the memory is
+/// The backing block is held by `Ref<T>` (`std::memory::rc`), so the memory is
 /// returned to the allocator automatically when the last reference to the
 /// block is dropped. Copying a `List<T>` copies the handle and shares the
 /// elements; use `clone` for a deep copy.
 struct List<T> {
-    Box<T> storage;
+    Ref<T> storage;
     int length;
     int capacity;
 }
@@ -30,7 +30,7 @@ List<T> List<T>::with_capacity(int capacity) {
     if (capacity <= 0) {
         return result;
     }
-    result.storage = Box<T>::array(capacity as ulong);
+    result.storage = Ref<T>::array(capacity as ulong);
     result.capacity = capacity;
     return result;
 }
@@ -43,7 +43,7 @@ List<T> List<T>::from_buffer(T* buffer, int count) {
         std::memory::free_raw(buffer);
         return result;
     }
-    result.storage = Box<T>::adopt(buffer, free);
+    result.storage = Ref<T>::adopt(buffer, free);
     result.length = count;
     result.capacity = count;
     return result;
@@ -74,7 +74,7 @@ void std::list::reserve<T>(List<T>* self, int capacity) {
         }
         next = next * 2;
     }
-    Box<T> nextStorage = Box<T>::array(next as ulong);
+    Ref<T> nextStorage = Ref<T>::array(next as ulong);
     T* source = std::list::data(self);
     T* destination = &(*nextStorage);
     for (int index = 0; index < self.length; index = index + 1) {
@@ -416,3 +416,26 @@ Iterator<T> std::list::iter<T>(List<T>* self) {
 
 Iterator<T> iter<T>(List<T>* self) => std::list::iter(self);
 Iterator<T> iter<T>(List<T> self) => std::list::iter(&self);
+
+const T* std::list::cat<T>(const List<T>* self, int index) {
+    if (self == nullptr || index < 0 || index >= self.length) {
+        std::panic("std::list::at: Index out of range");
+    }
+    if (self.storage == nullptr) {
+        return nullptr;
+    }
+    const T* buffer = (&(*self.storage)) as const T*;
+    return &buffer[index];
+}
+
+[[index_operator]] T* `&[]`<T>(List<T>* self, int index) => std::list::at(self, index);
+[[index_operator]] T* `&[]`<T>(List<T>* self, uint index) => std::list::at(self, index as int);
+[[index_operator]] T* `&[]`<T>(List<T>* self, long index) => std::list::at(self, index as int);
+[[index_operator]] T* `&[]`<T>(List<T>* self, ulong index) => std::list::at(self, index as int);
+[[index_operator]] T* `&[]`<T>(List<T>* self, size_t index) => std::list::at(self, index as int);
+
+[[index_operator]] const T* `&[]`<T>(const List<T>* self, int index) => std::list::cat(self, index);
+[[index_operator]] const T* `&[]`<T>(const List<T>* self, uint index) => std::list::cat(self, index as int);
+[[index_operator]] const T* `&[]`<T>(const List<T>* self, long index) => std::list::cat(self, index as int);
+[[index_operator]] const T* `&[]`<T>(const List<T>* self, ulong index) => std::list::cat(self, index as int);
+[[index_operator]] const T* `&[]`<T>(const List<T>* self, size_t index) => std::list::cat(self, index as int);

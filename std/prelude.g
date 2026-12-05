@@ -1,4 +1,6 @@
 
+import std.index;
+import std.container.slice;
 import std.iter;
 
 /// The standard struct.

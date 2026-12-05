@@ -4,7 +4,7 @@ import std.container.list;
 /// Heap module namespace.
 struct std::heap {}
 
-/// A binary min-heap backed by `List<T>` (`Box<T>`-managed storage).
+/// A binary min-heap backed by `List<T>` (`Ref<T>`-managed storage).
 /// Values must support `<`. Stale popped slots are reused by later pushes.
 struct Heap<T> {
     List<T> items;

@@ -22,7 +22,7 @@ struct Reflect::Value {
     long int_val;
     double float_val;
     const char* string_val;
-    Box<Reflect::Value>[const char*] fields;
+    Ref<Reflect::Value>[const char*] fields;
     List<const char*> field_names;
 }
 
@@ -96,7 +96,7 @@ void Reflect::Value::set(Reflect::Value* self, const char* key, Reflect::Value v
     if (!found) {
         self.field_names.push(key);
     }
-    self.fields[key] = Box<Reflect::Value>::from(value);
+    self.fields[key] = Ref<Reflect::Value>::from(value);
 }
 
 bool has(Reflect::Value val, const char* key) {

@@ -50,32 +50,32 @@ size_t fwrite(const void* buffer, size_t elementSize, size_t elementCount,
 [[extern, c_abi]]
 int fflush(File* fp);
 
-void close_boxed_file(File* fp) {
+void close_ref_file(File* fp) {
   if (fp != nullptr) {
     fclose(fp);
   }
 }
 
-/// Adopt a raw `File*` into an RAII `Box<File>` that closes the file
+/// Adopt a raw `File*` into an RAII `Ref<File>` that closes the file
 /// automatically when the last reference is dropped.
-Box<File> std::file::adopt_boxed(File* fp) {
+Ref<File> std::file::adopt_ref(File* fp) {
   if (fp == nullptr) {
-    return Box<File>{};
+    return Ref<File>{};
   }
-  return Box<File>::adopt(fp, close_boxed_file);
+  return Ref<File>::adopt(fp, close_ref_file);
 }
 
-/// Open a file wrapped in `Box<File>` so callers never have to call `fclose`
+/// Open a file wrapped in `Ref<File>` so callers never have to call `fclose`
 /// manually.
-Result<Box<File>> std::file::open_boxed(const char* path, Mode mode) {
+Result<Ref<File>> std::file::open_ref(const char* path, Mode mode) {
   if (path == nullptr) {
-    return std::error("std::file::open_boxed: Path is null");
+    return std::error("std::file::open_ref: Path is null");
   }
   auto fp = fopen(path, mode);
   if (fp == nullptr) {
-    return std::error("std::file::open_boxed: Failed to open file");
+    return std::error("std::file::open_ref: Failed to open file");
   }
-  return std::ok(Box<File>::adopt(fp, close_boxed_file));
+  return std::ok(Ref<File>::adopt(fp, close_ref_file));
 }
 
 long get_size(File* fp) {
@@ -93,11 +93,11 @@ long get_size(File* fp) {
   return total;
 }
 
-long get_size(Box<File> fp) => get_size(ptr(fp));
+long get_size(Ref<File> fp) => get_size(ptr(fp));
 
 long std::file::get_Size(File* fp) => fp.get_size();
 long std::file::get_size(File* fp) => fp.get_size();
-long std::file::get_size(Box<File> fp) => get_size(ptr(fp));
+long std::file::get_size(Ref<File> fp) => get_size(ptr(fp));
 
 bool std::fs::exists(const char* path) {
   if (path == nullptr) {

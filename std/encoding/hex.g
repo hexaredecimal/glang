@@ -200,7 +200,7 @@ int std::encoding::hex_decode(const char* text, char* output,
 int hex_decode(const char* text, char* output, int output_capacity) =>
     std::encoding::hex_decode(text, output, output_capacity);
 
-/// Decode hexadecimal text into an owned `String` (Box-managed).
+/// Decode hexadecimal text into an owned `String` (Ref-managed).
 Result<String> std::encoding::hex_decode(const char* text) {
     if (text == nullptr) {
         return std::error("hex_decode: Input is null");
@@ -229,7 +229,7 @@ Result<String> std::encoding::hex_decode(const char* text) {
     return std::ok(result);
 }
 
-/// Decode hexadecimal text into an owned `List<uchar>` (Box-managed).
+/// Decode hexadecimal text into an owned `List<uchar>` (Ref-managed).
 Result<List<uchar>> std::encoding::hex_decode_bytes(const char* text) {
     if (text == nullptr) {
         return std::error("hex_decode_bytes: Input is null");

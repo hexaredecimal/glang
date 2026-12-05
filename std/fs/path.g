@@ -4,7 +4,7 @@ import std.string.builder;
 import std.string.search;
 import std.string.len;
 
-/// A dynamically sized filesystem path backed by `String` (`Box<char>` + SSO),
+/// A dynamically sized filesystem path backed by `String` (`Ref<char>` + SSO),
 /// with no fixed length limit. Value copies are cheap via copy-on-write.
 struct Path {
     String data;

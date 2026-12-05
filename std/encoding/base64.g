@@ -136,7 +136,7 @@ int base64_encode_raw(const uchar* data, int length, char* output) {
     return needed;
 }
 
-/// Encode raw bytes as an owned Base64 `String` (Box-managed).
+/// Encode raw bytes as an owned Base64 `String` (Ref-managed).
 String std::encoding::base64_encode_bytes(const uchar* data, int length) {
     if (data == nullptr || length <= 0) {
         return String::new();
@@ -148,7 +148,7 @@ String std::encoding::base64_encode_bytes(const uchar* data, int length) {
     return result;
 }
 
-/// Encode `text` as an owned Base64 `String` (Box-managed).
+/// Encode `text` as an owned Base64 `String` (Ref-managed).
 String std::encoding::base64_encode(const char* text) {
     if (text == nullptr) {
         return String::new();
@@ -238,7 +238,7 @@ int std::encoding::base64_decode(const char* text, char* output,
 int base64_decode(const char* text, char* output, int output_capacity) =>
     std::encoding::base64_decode(text, output, output_capacity);
 
-/// Decode padded Base64 into an owned `String` (Box-managed).
+/// Decode padded Base64 into an owned `String` (Ref-managed).
 Result<String> std::encoding::base64_decode(const char* text) {
     if (text == nullptr) {
         return std::error("base64_decode: Input is null");
@@ -259,7 +259,7 @@ Result<String> std::encoding::base64_decode(const char* text) {
     return std::ok(result);
 }
 
-/// Decode padded Base64 into an owned `List<uchar>` (Box-managed).
+/// Decode padded Base64 into an owned `List<uchar>` (Ref-managed).
 Result<List<uchar>> std::encoding::base64_decode_bytes(const char* text) {
     if (text == nullptr) {
         return std::error("base64_decode_bytes: Input is null");

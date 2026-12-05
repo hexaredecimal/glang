@@ -3,7 +3,7 @@ import std.container.list;
 
 struct std::queue {} // Module struct
 
-/// FIFO queue backed by the managed `List<T>` container (`Box<T>` storage).
+/// FIFO queue backed by the managed `List<T>` container (`Ref<T>` storage).
 /// The queue automatically compacts consumed prefix slots once `head` reaches
 /// half the backing length (and clears storage when empty), so steady-state
 /// enqueue/dequeue loops stay bounded in memory.

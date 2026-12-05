@@ -6,14 +6,14 @@ import std.string.string;
 import std.string.split;
 import std.container.list;
 
-/// Read an entire file directly into a `String` using a `Box<File>` RAII handle
-/// and `Box<char>`-backed string storage. Zero manual memory freeing.
+/// Read an entire file directly into a `String` using a `Ref<File>` RAII handle
+/// and `Ref<char>`-backed string storage. Zero manual memory freeing.
 Result<String> std::fs::read_to_string(const char* path) {
-    auto fileRes = std::file::open_boxed(path, "rb");
+    auto fileRes = std::file::open_ref(path, "rb");
     if (fileRes.is_err()) {
         return std::error("std::fs::read_to_string: Failed to open file");
     }
-    Box<File> fp = fileRes.unwrap();
+    Ref<File> fp = fileRes.unwrap();
 
     long size = get_size(fp);
     if (size < 0) {
@@ -33,13 +33,13 @@ Result<String> std::fs::read_to_string(const char* path) {
     return std::ok(text);
 }
 
-/// Read an entire file directly into a `List<uchar>` (`Box<uchar>`-backed).
+/// Read an entire file directly into a `List<uchar>` (`Ref<uchar>`-backed).
 Result<List<uchar>> std::fs::read_bytes(const char* path) {
-    auto fileRes = std::file::open_boxed(path, "rb");
+    auto fileRes = std::file::open_ref(path, "rb");
     if (fileRes.is_err()) {
         return std::error("std::fs::read_bytes: Failed to open file");
     }
-    Box<File> fp = fileRes.unwrap();
+    Ref<File> fp = fileRes.unwrap();
 
     long size = get_size(fp);
     if (size < 0) {
