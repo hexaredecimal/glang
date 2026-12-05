@@ -68,7 +68,7 @@ import std.result, std.option;        // Multiple modules in one statement
 
 Key rules:
 - **Private symbols**: Mark internal module helpers with `[private]` so they are not exported to importers.
-- **Operators are always imported**: `[prefix_operator]`, `[infix_operator]`, and `[postfix_operator]` declarations are imported wholesale and transitively across re-exports, even when you write a selective import list.
+- **Operators are always imported**: `[prefix_operator]`, `[infix_operator]`, `[postfix_operator]`, `[assign_operator]`, and `[index_operator]` declarations are imported wholesale and transitively across re-exports, even when you write a selective import list.
 
 ---
 
@@ -262,7 +262,7 @@ Point::Scalar dist_x = b.x - a.x;
 
 ### Unions and Enums
 
-- **`union`** overlays fields without a compiler-managed tag (`std.variant` / `std.result` store an explicit `enum` tag alongside a union/wrapper).
+- **`union`** overlays fields without a compiler-managed tag (`std.variant` / `std.result` store an explicit `enum` tag alongside a union/wrapper). When a union contains non-trivial types like `Ref<T>`, manage initialization and destruction explicitly via `placement_init` / `placement_move` / `destroy_at` inside the owning struct's lifecycle hooks (`[[destructor]]`, `[[copy_constructor]]`, `[[move_constructor]]`, `[[eq]]`, `[[hash]]`).
 - **`enum`** defines scoped constants accessed via `EnumName::Member`.
 
 ```glang
@@ -291,16 +291,24 @@ auto (first, second) = [10, 20];
 
 ### Pointers (`T*`)
 
-Take addresses with `&` and dereference with `*`. Both `.` and `->` automatically dereference pointers (`p.field` and `p->field`).
+Take addresses with `&` and dereference with `*`. Both `.` and `->` automatically dereference pointers (`p.field` and `p->field`). Pointer and fixed-size array indexing (`ptr[i]`, `arr[i]`) are implemented in `std.index` (imported by `std.prelude`) via `[[index_operator]]` `` `&[]` `` overloads.
 
-### Fixed Arrays (`T[N]`) and Slices (`T[]`)
+### Fixed Arrays (`T[N]`), `Array<T, const N>`, and Slices (`T[]` / `Slice<T>`)
 
 ```glang
+import std.prelude;
+import std.container.array;
+
 int[4] arr = [1, 2, 3, 4];
 int len = arr.length;          // 4
 
-int[] slice = arr;             // Non-owning view (std::span)
-int[] middle = slice[1..3];    // Elements [1, 2]; slice[1:3] also works
+// Generic fixed-size array wrapper from std.container.array
+Array<int, 4> ga = Array<int, 4>::filled(7);
+ga[1] = 20;
+
+// Slices are `Slice<T>` values from std.container.slice (`T[]` is syntax sugar)
+int[] slice = arr;             // Non-owning view { data: &arr[0], length: 4 }
+int[] middle = slice[1..3];    // Elements [2, 3]; slice[1:3] also works
 int[] prefix = slice[..2];
 int[] suffix = slice[2..];
 
@@ -308,7 +316,7 @@ int[] suffix = slice[2..];
 int* raw = arr;
 ```
 
-Runtime-sized local arrays (`int[n] buf;`) are supported inside functions; do not return slices pointing to local stack/array storage.
+`Slice<T>` provides `Slice<T>::new(ptr, count)`, `from_ptr(ptr, count)`, `to_pointer(s)`, `[[index_operator]]` `` `&[]` ``, and `[[infix_operator]]` `==` / `!=`. Runtime-sized local arrays (`int[n] buf;`) are supported inside functions; do not return slices pointing to local stack/array storage.
 
 ### Hash Maps (`Value[Key]`)
 
@@ -327,16 +335,16 @@ if (found) {
 }
 ```
 
-Struct keys are hashed recursively by field values, and `const char*` keys hash and compare by string contents.
+Struct keys are hashed recursively by field values, and `const char*` keys hash and compare by string contents. Hash maps and compile-time tuple indexing remain built into the compiler, while container, array, pointer, slice, and string indexing live in the standard library.
 
 ---
 
-## 8. Generics and Variadic Type Packs
+## 8. Generics, Const Literal Generics, and Variadic Type Packs
 
 ### Generic Declarations and Implicit Type Parameters
 
 ```glang
-struct BoxPair<A, B> {
+struct RefPair<A, B> {
     A first;
     B second;
 }
@@ -349,11 +357,42 @@ T pick_first(T a, T b) => a;
 
 Type parameters are inferred from call arguments **and** expected result types (such as variable types or `return` targets). Supply explicit `<...>` when context cannot infer a type (e.g., `List<int>::new()`).
 
+### Const Literal Generics (`const N: Type`)
+
+Generic structs, functions, methods, and type aliases can parameterize over compile-time constant values (`int`, `ulong`, `bool`, `char`, etc.) and specialize with integer (including negative), boolean, or character literal arguments:
+
+```glang
+import std.container.array;
+
+struct FixedBuf<T, const N: int> {
+    T[N] items;
+}
+
+int sum_static<const N: int>(int[N] arr) {
+    int total = 0;
+    for (int i = 0; i < N; i += 1) {
+        total += arr[i];
+    }
+    return total;
+}
+
+int offset_by<const K: int>(int x) => x + K;
+bool flag_val<const B: bool>() => B;
+char tag_char<const C: char>() => C;
+
+void example() {
+    int[3] raw = [10, 20, 30];
+    int s = sum_static(raw);            // Infers N = 3 from int[3]
+    int shifted = offset_by<-5>(42);    // 37
+    Array<double, 4> vec = Array<double, 4>::filled(1.0);
+}
+```
+
 ### Homogeneous Variadics vs Type Packs (`<T...>`)
 
 Glang supports two distinct variadic mechanisms:
 
-1. **Homogeneous variadic slice (`T... args`)**: Packs any number of `T` values into a `T[]`:
+1. **Homogeneous variadic slice (`T... args`)**: Packs any number of `T` values into a `T[]` (`Slice<T>`):
    ```glang
    int sum_all(int... nums) {
        int total = 0;
@@ -380,7 +419,7 @@ Glang supports two distinct variadic mechanisms:
 
 ### Custom Operators
 
-Annotate functions with `[infix_operator]`, `[prefix_operator]`, or `[postfix_operator]`. Quote symbol names in backticks when declaring them; use them bare in expressions:
+Annotate functions with `[infix_operator]`, `[prefix_operator]`, `[postfix_operator]`, `[assign_operator]`, or `[index_operator]`. Quote symbol names in backticks when declaring them; use them bare in expressions:
 
 ```glang
 struct Vec { double x; double y; }
@@ -390,7 +429,23 @@ Vec `+`(Vec a, Vec b) => Vec{a.x + b.x, a.y + b.y};
 
 [[infix_operator]]
 double dot(Vec a, Vec b) => a.x * b.x + a.y * b.y; // Identifier infix operator
+
+[[assign_operator]]
+void `+=`(Vec* self, Vec rhs) {
+    self.x += rhs.x;
+    self.y += rhs.y;
+}
+
+[[index_operator]]
+double* `&[]`(Vec* self, int axis) => if (axis == 0) { yield &self.x; } else { yield &self.y; };
 ```
+
+Supported operator forms:
+- **Assignment (`[[assign_operator]]`)**: Two-parameter functions for `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `<<=`, `>>=`, `&=`, `|=`, and `^=` (`(Target* self, Rhs value)`).
+- **Indexing (`[[index_operator]]`)**:
+  - `` `[]`(target, idx) `` (2 params): Value read (`target[idx]`).
+  - `` `[]=`(target, idx, value) `` (3 params): Index write (`target[idx] = value`; also supports compound assignments like `target[idx] += delta` when `` `[]` `` is defined).
+  - `` `&[]`(target, idx) `` (2 params returning `Elem*` or `const Elem*`): Addressable element lookup supporting reads, writes, compound assignments, and address-of (`&target[idx]`). `const` targets and `const` pointer returns reject mutation.
 
 > **Precedence reminder:** Custom infix operators parse **below** `||` and **above** `=`. Wrap mixed comparisons in parentheses: `(v1 dot v2) > 0.0`.
 
@@ -473,14 +528,17 @@ Constraints for `[[attribute]]` structs:
 
 | Type | Ownership Model | Key Operations |
 |---|---|---|
-| `Box<T>` | Reference-counted nullable heap handle (`std::shared_ptr<T>`) | `Box<T>::new()`, `Box<T>::from(v)`, `Box<T>::array(n)`, `Box<T>::adopt(p, del)` |
+| `Ref<T>` (`std.memory.rc`) | Reference-counted nullable heap handle (`std::shared_ptr<T>`) | `Ref<T>::null()`, `Ref<T>::new()`, `Ref<T>::from(v)`, `Ref<T>::array(n)`, `Ref<T>::adopt(p, del)`, `.use_count()`, `.is_null()`, `.is_unique()`, `.reset()`, `.clone_value()`, `.downgrade()`, `placement_init`, `placement_move`, `destroy_at` |
+| `Weak<T>` (`std.memory.rc`) | Non-owning weak observer (`std::weak_ptr<T>`) breaking cycles | `Weak<T>::null()`, `Weak<T>::from(r)`, `downgrade(r)`, `.lock()` / `lock(w)`, `.expired()`, `.use_count()`, `.reset()` |
 | `Owned<T>` (`std.memory.owned`) | Manual exclusive buffer handle (`ptr`, `count`) | `alloc<T>(n)`, `.clone()`, `.resize(n)`, `.release()`, `.take()` |
-| `T*` / `T[]` | Non-owning raw pointer / slice view | `&x`, `*p`, `arr[a..b]` |
+| `T*` / `T[]` (`Slice<T>`) | Non-owning raw pointer / slice view | `&x`, `*p`, `arr[a..b]`, `Slice<T>::new(p, n)`, `from_ptr(p, n)` |
 
 ### Essential Standard Library Types
 
-- **`String` & `format` (`std.string`, `std.string.format`)**: Value-semantic string with copy-on-write heap `Box<char>` storage. Up to 39 characters live inline in a 40-byte SSO buffer (`SSO_CAPACITY = 39`, excluding the terminating NUL); longer strings move to the heap automatically. Supports `+`, `==`, `!=`, `.push()`, `.clone()`, `.c_str()`, and type-safe `format("{} {}", a, b)`.
-- **`List<T>` (`std.container.list`)**: Dynamic array backed by `Box<T>`. Copying a `List<T>` shares its backing handle; call `.clone()` for an independent copy. Supports `.push()`, `.pop()` -> `(T, bool)`, `.as_slice()`, `.release()`, and `for (x : list)`.
+- **`String` & `format` (`std.string`, `std.string.format`)**: Value-semantic string with union-backed storage (`StringStorage` overlays `char[40]` and `Ref<char>` in 40 bytes, keeping `sizeof(String) == 48`) and copy-on-write heap sharing. Up to 39 characters live inline (`SSO_CAPACITY = 39`, excluding the terminating NUL); longer strings switch the union to heap `Ref<char>` automatically. Struct lifecycle/value hooks (`[[destructor]]`, `[[copy_constructor]]`, `[[move_constructor]]`, `[[eq]]`, `[[hash]]`) handle union teardown, COW cloning, and content-based hashing/equality in `List<String>` and hash maps. Supports `+`, `==`, `!=`, `[i]` character indexing (`[]` / `[]=`, detaching COW heap buffers on write), `.push()`, `.clone()`, `.c_str()`, and type-safe `format("{} {}", a, b)`.
+- **`List<T>` (`std.container.list`)**: Dynamic array backed by `Ref<T>`. Copying a `List<T>` shares its backing handle; call `.clone()` for an independent copy. Supports `[i]` mutable/`const` indexing via `` `&[]` ``, `.push()`, `.pop()` -> `(T, bool)`, `.as_slice()`, `.release()`, and `for (x : list)`.
+- **`Array<T, const N: ulong>` (`std.container.array`)**: Fixed-size stack-allocated generic array wrapper with `.new()`, `.filled(v)`, `.len()`, `.data()`, `.fill(v)`, `.get(i)`, `.set(i, v)`, `.iter()`, and mutable/`const` `[i]` indexing.
+- **`Slice<T>` & `std.index` (`std.container.slice`, `std.index`, imported via `std.prelude`)**: `T[]` resolves to `Slice<T>`. `std.index` supplies pointer and fixed-array indexing (`T*`, `T[N]`), while `std.container.slice` supplies `Slice<T>::new`, `from_ptr`, `to_pointer`, slice indexing, and `==` / `!=` comparison.
 - **`Lazy<T>` (`std.algo.lazy.seq`)**: Single-pass pull-based sequence pipelines from `range(a, b)` or `.to_lazy()` with `map`, `filter`, `take`, `drop`, `flat_map`, `enumerate`, `zip`, `fold`, `to_list`.
 - **`Option<T>` & `Result<T>` (`std.option`, `std.result`)**:
   ```glang
@@ -536,5 +594,5 @@ Because Glang is under active development, keep these current compiler behaviors
 1. **Loose assignment/pointer checking**: The type checker currently permits `any -> void*`, `T* <-> U*`, and `T[N] / T[] -> U*` without explicit casts, and passes `-fpermissive` to `g++`. Treat pointer types carefully and add explicit `as` casts when converting types intentionally.
 2. **Use `[user_literal]`, not `[userLiteral]`**: Although `userLiteral` appears in some diagnostics, only `user_literal` activates user-defined literal resolution.
 3. **`std.result` uses `is_error` / `is_ok`**: Some older tests in `tests/` still reference pre-refactor spellings (`isErr`/`is_err`); `std/result.g` defines `is_ok` and `is_error`.
-4. **`List<T>` copy vs clone**: Assigning `auto b = a;` shares `Box<T>` storage between `a` and `b`. Call `a.clone()` when you want an independent mutable copy.
+4. **`List<T>` copy vs clone**: Assigning `auto b = a;` shares `Ref<T>` storage between `a` and `b`. Call `a.clone()` when you want an independent mutable copy.
 5. **Lazy sequences**: Import `std.algo.lazy.seq` (and `std.algo.range`) directly—`std.container.lazy` references an older `std.container.sequence` path.
