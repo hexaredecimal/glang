@@ -1,5 +1,5 @@
-import std.memory.rc : Box;
+import std.memory.rc : Ref;
 
 void main() {
-  auto box = Box<int>::new();
+  auto box = Ref<int>::new();
 }

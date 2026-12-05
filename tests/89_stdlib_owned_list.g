@@ -65,7 +65,7 @@ void main() {
   expect(raw != nullptr && *raw == 7, 9);
   std::memory::free_raw(raw);
 
-  // List<T> is a normal generic struct with a Box-backed buffer.
+  // List<T> is a normal generic struct with a Ref-backed buffer.
   auto list = List<int>::new();
   expect(list.length == 0 && list.is_empty() && list.size() == 0, 10);
   list.push(10);

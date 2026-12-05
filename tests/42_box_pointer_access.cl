@@ -1,11 +1,11 @@
-import std.memory.rc : Box, unwrap;
+import std.memory.rc : Ref, unwrap;
 
 struct Item {
   int value;
 }
 
 void main() {
-  Box<int> number = Box<int>::new();
+  Ref<int> number = Ref<int>::new();
   *number = 42;
   int copied = *number;
   int unwrapped = unwrap(number);
@@ -13,7 +13,7 @@ void main() {
     return;
   }
 
-  Box<Item> item = Box<Item>::new();
+  Ref<Item> item = Ref<Item>::new();
   item.value = copied;
   int field = item.value;
   if (field != copied) {

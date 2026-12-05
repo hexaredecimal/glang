@@ -1,20 +1,20 @@
-import std.memory.rc : Box, isNull;
+import std.memory.rc : Ref, is_null;
 
 void main() {
-  Box<int> empty = nullptr;
-  if (!isNull(empty)) {
+  Ref<int> empty = nullptr;
+  if (!is_null(empty)) {
     return;
   }
   if (empty == nullptr) {
-    empty = Box<int>::new();
+    empty = Ref<int>::new();
   }
-  if (isNull(empty)) {
+  if (is_null(empty)) {
     return;
   }
   if (empty != nullptr) {
     empty = nullptr;
   }
-  if (!isNull(empty)) {
+  if (!is_null(empty)) {
     return;
   }
 }

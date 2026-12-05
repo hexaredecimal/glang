@@ -8,7 +8,7 @@ struct Outer {
   (Leaf, int) tagged;
   Leaf[const char*] table;
   Leaf[2] fixedLeaves;
-  Box<CycleNode> root;
+  Ref<CycleNode> root;
 }
 
 struct MutualB {
@@ -24,7 +24,7 @@ struct MutualA {
 struct CycleNode {
   int id;
   CycleNode* next;
-  Box<CycleNode> child;
+  Ref<CycleNode> child;
 }
 
 struct Wrapper<T> {
@@ -65,7 +65,7 @@ int main() {
   MaybeLeaf u = MaybeLeaf{leaf: l1};
   Branch br = Branch{leaf: l1, wrapped: w, choice: u};
 
-  auto rootBox = Box<CycleNode>::from(CycleNode{id: 1, next: nullptr, child: nullptr});
+  auto rootBox = Ref<CycleNode>::from(CycleNode{id: 1, next: nullptr, child: nullptr});
   Outer o = Outer{
     branch: br,
     status: Status::Active,
