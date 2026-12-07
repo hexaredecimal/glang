@@ -173,24 +173,12 @@ bool Parser::parseGenericParamItem(
     std::map<std::string, TypeASTPtr>& constParamTypes,
     bool allowPack) {
     if (match(TokenKind::KwConst)) {
-        Location constLoc = previous().loc;
-        std::string paramName;
-        TypeASTPtr paramType = nullptr;
-        if (check(TokenKind::Identifier) && peekNext().kind == TokenKind::Colon) {
-            paramName = advance().lexeme;
-            advance();  // consume ':'
-            paramType = parseType();
-            if (!paramType) return false;
-        } else if (check(TokenKind::Identifier) &&
-                   (peekNext().kind == TokenKind::Comma ||
-                    peekNext().kind == TokenKind::Greater)) {
-            paramName = advance().lexeme;
-            paramType = std::make_shared<TypeASTNode>(constLoc, "int");
-        } else {
-            paramType = parseType();
-            if (!paramType || !check(TokenKind::Identifier)) return false;
-            paramName = advance().lexeme;
+        if (check(TokenKind::KwConst)) {
+            return false;
         }
+        TypeASTPtr paramType = parseType();
+        if (!paramType || !check(TokenKind::Identifier)) return false;
+        std::string paramName = advance().lexeme;
         typeParams.push_back(paramName);
         constParamTypes[paramName] = paramType;
         return true;
