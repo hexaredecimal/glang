@@ -7,8 +7,8 @@
 [[index_operator]] T* `&[]`<T>(T* ptr, ulong index) => ptr + index;
 [[index_operator]] T* `&[]`<T>(T* ptr, size_t index) => ptr + index;
 
-[[index_operator]] T* `&[]`<T, const N: ulong>(T[N] arr, int index) => (arr as T*) + index;
-[[index_operator]] T* `&[]`<T, const N: ulong>(T[N] arr, uint index) => (arr as T*) + index;
-[[index_operator]] T* `&[]`<T, const N: ulong>(T[N] arr, long index) => (arr as T*) + index;
-[[index_operator]] T* `&[]`<T, const N: ulong>(T[N] arr, ulong index) => (arr as T*) + index;
-[[index_operator]] T* `&[]`<T, const N: ulong>(T[N] arr, size_t index) => (arr as T*) + index;
+[[index_operator]] T* `&[]`<T, const ulong N>(T[N] arr, int index) => (arr as T*) + index;
+[[index_operator]] T* `&[]`<T, const ulong N>(T[N] arr, uint index) => (arr as T*) + index;
+[[index_operator]] T* `&[]`<T, const ulong N>(T[N] arr, long index) => (arr as T*) + index;
+[[index_operator]] T* `&[]`<T, const ulong N>(T[N] arr, ulong index) => (arr as T*) + index;
+[[index_operator]] T* `&[]`<T, const ulong N>(T[N] arr, size_t index) => (arr as T*) + index;
