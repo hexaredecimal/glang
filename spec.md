@@ -212,7 +212,7 @@ Notes on grammar disambiguation:
 ### 4.2 Compound and Derived Types
 - **Pointers (`T*`)**: Raw, unchecked pointers. Dereferenced with `*p`, addressed with `&x`. Indexing `p[i]` resolves through `std.index` (`[[index_operator]]` `` `&[]` ``).
 - **Fixed-size arrays (`T[N]`)**: Lowered to native C++ arrays `T name[N]` (supporting integer or `const` generic dimensions `N`). `.length` yields compile-time `N`. Value assignment emits element-wise copy; indexing resolves through `std.index`; passing `T[N]` to `T*` or `T[]` (`Slice<T>`) follows array decay / slice conversion.
-- **Generic fixed arrays (`Array<T, const N: ulong>`)**: Standard library container in `std.container.array` wrapping `T[N]` with `.new()`, `.filled(v)`, `.len()`, `.data()`, `.fill(v)`, `.get(i)`, `.set(i, v)`, `.iter()`, and mutable/`const` `` `&[]` `` indexing.
+- **Generic fixed arrays (`Array<T, const ulong N>`)**: Standard library container in `std.container.array` wrapping `T[N]` with `.new()`, `.filled(v)`, `.len()`, `.data()`, `.fill(v)`, `.get(i)`, `.set(i, v)`, `.iter()`, and mutable/`const` `` `&[]` `` indexing.
 - **Runtime-sized local arrays (`T[expr]`)**: Lowered to local storage wrapped as `Slice<T>`. Do not return slices backed by local runtime arrays.
 - **Slices (`T[]` / `Slice<T>`)**: Implemented in `std.container.slice` (re-exported via `std.prelude`) as `struct Slice<T> { T* data; int length; }`; `T[]` is syntax sugar for `Slice<T>`. Sub-slicing expressions (`s[a..b]`, `s[a:b]`, `s[..b]`, `s[a..]`, `s[..]`) construct `Slice<T>` values, and indexing resolves via `[[index_operator]]` `` `&[]` ``. `Slice<T>` also defines `==` and `!=` infix operators and decays/converts to `T*`.
 - **Hash maps (`Value[Key]`)**: Lowered to `std::unordered_map` with Glang recursive equality and hashing helpers (`std::string` hash/eq for `const char*`, field-wise for structs, byte-representation for unions, element-wise for `Slice<T>`). Empty map literal is `[:]`. Indexing `m[k]` reads without inserting and returns `(Value, bool)`; assignment `m[k] = v` inserts or updates; `&m[k]` yields `Value*` (inserting default if absent). Map and tuple indexing remain compiler built-ins.
@@ -232,7 +232,7 @@ Glang provides two distinct callable type syntaxes:
 - `[private]` restricts declaration visibility to the module where it is defined.
 
 ### 4.5 Generics, Const Literal Generics, and Variadic Packs
-- Explicit generics use `<T, U>` or const literal parameters `<T, const N: Type>` on structs, unions, functions, methods, and type aliases. Literal arguments accept signed/unsigned integers (including `-N`), `true`/`false`, and character literals. Static array arguments (`int[N]`) deduce `const N`.
+- Explicit generics use `<T, U>` or const literal parameters `<T, const Type N>` on structs, unions, functions, methods, and type aliases. Literal arguments accept signed/unsigned integers (including `-N`), `true`/`false`, and character literals. Static array arguments (`int[N]`) deduce `const N`.
 - **Implicit single-letter generics**: If a signature uses an undeclared single uppercase ASCII letter (e.g., `T`, `U`, `K`, `V`), the type checker automatically binds it as an implicit generic type parameter. Explicit `<T>` is preferred for clarity.
 - **Type packs (`<T...>`, `T... args`)**: A type parameter written `T...` captures zero or more heterogeneous trailing argument types as a `std::tuple` pack. Forwarding `args...` expands the pack directly to a callee expecting a pack without re-wrapping.
 - **Homogeneous variadics (`T... vals`)**: Without `T...` in `<...>`, trailing arguments of type `T` are packed into a `T[]` (`Slice<T>`).
@@ -345,7 +345,7 @@ Importing `std.reflect.attributes` exposes `__reflect_all_attributes()` wrapped 
 ## 8. Memory Model, C/C++ Interop, and Standard Library Overview
 
 ### 8.1 Memory Management Options
-1. **Stack / Value Types**: Structs, fixed arrays, `Array<T, const N>`, `Path`, `StringBuilder`, `Rng`, `Vec2`/`Vec3`, `Rect`.
+1. **Stack / Value Types**: Structs, fixed arrays, `Array<T, const ulong N>`, `Path`, `StringBuilder`, `Rng`, `Vec2`/`Vec3`, `Rect`.
 2. **Reference-Counted (`Ref<T>` & `Weak<T>`, `std.memory.rc`)**: Nullable `std::shared_ptr<T>` (`Ref<T>`) with optional custom deleters (`Ref<T>::new(deleter)`, `Ref<T>::adopt(ptr, deleter)`, `Ref<T>::array(n)`) paired with non-owning `Weak<T>` (`std::weak_ptr<T>`) offering `downgrade(r)`, `lock(w)`, `expired(w)`, `use_count(w)`, and `reset(&w)`.
 3. **Explicit Manual Ownership (`std.memory.owned`)**: `Owned<T>` (`ptr`, `count`) released via `.release()`, `.take()`, or `std::memory::release(&owned)`.
 4. **Raw Pointers & Slices (`T*`, `T[]` / `Slice<T>`)**: Zero runtime bounds checks; lifetime and bounds safety are programmer responsibilities.
@@ -360,7 +360,7 @@ Importing `std.reflect.attributes` exposes `__reflect_all_attributes()` wrapped 
 - **`std.prelude` & `std.index`**: Automatically imported indexing overloads (`[[index_operator]]` `` `&[]` `` for `T*` and `T[N]`), `Slice<T>`, and `Iterator<T>`.
 - **`std.io.print`, `std.io.error`**: `print` / `println` (type-safe `<T...>` format strings + `String`/`const char*`/`T` overloads), `eprint`/`eprintln`, `printf`, `puts`.
 - **`std.string` / `std.string.string` / `std.string.format`**: Union-backed SSO + Copy-On-Write `String` (`StringStorage` union overlaying `char[40]` and `Ref<char>` so `sizeof(String) == 48`; `SSO_CAPACITY = 39`, `+`, `==`, `!=`, `[i]` via `[]`/`[]=`, struct `[[destructor]]`/`[[copy_constructor]]`/`[[move_constructor]]`/`[[eq]]`/`[[hash]]` hooks, `format<T...>`, `StringIterator`), `StringBuilder` (fixed `char[2048]` buffer), `trim`, `split`/`SplitView`/`join`, `pad`, `replace`, `parse`, `search`, `count`.
-- **`std.container`**: `Array<T, const N: ulong>`, `Slice<T>` (`T[]`), `List<T>` (`Ref<T>`-backed dynamic array; copies share storage unless `.clone()` is called; indexed via `` `&[]` ``), `Set<T>`, `Stack<T>`, `Queue<T>`, `Pair<T, U>`, `BitSet`, `Heap<T>`.
+- **`std.container`**: `Array<T, const ulong N>`, `Slice<T>` (`T[]`), `List<T>` (`Ref<T>`-backed dynamic array; copies share storage unless `.clone()` is called; indexed via `` `&[]` ``), `Set<T>`, `Stack<T>`, `Queue<T>`, `Pair<T, U>`, `BitSet`, `Heap<T>`.
 - **`std.algo` & `std.iter`**: `Iterator<T>`, `range`, `zip`, `sort`, `search`, `aggregate`, and `std.algo.lazy.seq` (`Lazy<T>` pull-based pipelines: `map`, `filter`, `take`, `drop`, `flat_map`, `enumerate`, `fold`, `reduce`, `to_list`).
 - **`std.option` & `std.result`**: `std::Option<T>` (`std::some`, `std::none`) and `Result<T>` (`std::ok`, `std::error`, `is_ok`, `is_error`, `?`, `??`, `unwrap`, `unwrap_or`, `unwrap_safe`).
 - **`std.fs`**: `Path` (`/` and `+` operators, `char[1024]`), `std.fs.read`, `std.fs.write`.
