@@ -828,6 +828,10 @@ std::string CppCodeGen::declaration(
   if (isExtern) out << "extern " << (isCLinkage ? "\"C\"" : "") << " ";
   if (function->name == "main") {
     out << "int main(";
+    if (function->parameters.empty()) {
+      out << "int _glang_argc, char** _glang_argv)";
+      return out.str();
+    }
   } else {
     out << type(function->returnTypeAst) << " " << name << "(";
   }
@@ -867,6 +871,19 @@ std::string CppCodeGen::definition(
   }
   std::ostringstream out;
   out << declaration(function) << " {\n";
+  if (function->name == "main") {
+    if (function->parameters.empty()) {
+      out << "  glang::set_args(_glang_argc, _glang_argv);\n";
+    } else if (function->parameters.size() >= 2) {
+      out << "  glang::set_args(static_cast<int>("
+          << identifier(function->parameters[0].name)
+          << "), const_cast<char**>("
+          << identifier(function->parameters[1].name) << "));\n";
+    } else if (function->parameters.size() == 1) {
+      out << "  glang::set_args(static_cast<int>("
+          << identifier(function->parameters[0].name) << "), nullptr);\n";
+    }
+  }
   const bool previousMainFunction = m_inMainFunction;
   m_inMainFunction = function->name == "main";
   TypeASTPtr previousReturnType = m_currentReturnTypeAst;
@@ -1464,6 +1481,36 @@ std::string CppCodeGen::callArgument(ExprPtr argument, TypePtr parameterType,
         isRvalue = true;
       }
     }
+    TypePtr parameter = parameterType ? parameterType->underlyingType() : nullptr;
+    if (parameter && parameter->isPointer() && parameter->pointerBase) {
+      TypePtr pb = parameter->pointerBase->underlyingType();
+      if (pb && pb->isHashMap()) {
+        if (isRvalue) {
+          const std::string tmpName =
+              "_glang_arg_tmp_" + std::to_string(m_nextArrayId++);
+          temporaries.declarations.push_back("auto " + tmpName + " = " +
+                                             expression(addr->operand));
+          return tmpName;
+        }
+        return expression(addr->operand);
+      }
+      if (pb && pb->isArray()) {
+        std::string subscripts;
+        TypePtr cur = pb;
+        while (cur && cur->isArray()) {
+          subscripts += "[0]";
+          cur = cur->elementType ? cur->elementType->underlyingType() : nullptr;
+        }
+        if (isRvalue) {
+          const std::string tmpName =
+              "_glang_arg_tmp_" + std::to_string(m_nextArrayId++);
+          temporaries.declarations.push_back("auto " + tmpName + " = " +
+                                             expression(addr->operand));
+          return "(" + tmpName + ")" + subscripts;
+        }
+        return "(" + expression(addr->operand) + ")" + subscripts;
+      }
+    }
     if (isRvalue) {
       const std::string tmpName =
           "_glang_arg_tmp_" + std::to_string(m_nextArrayId++);
@@ -1619,6 +1666,127 @@ std::string CppCodeGen::call(std::shared_ptr<CallExprAST> expr) {
       return "(" + expression(expr->arguments[0]) + " ? (" +
              expression(expr->arguments[0]) + ")->reset() : static_cast<void>(0))";
     }
+
+    if (hasIntrinsicSuffix("__args_get") && expr->arguments.empty()) {
+      return "glang::get_args()";
+    }
+
+    const std::string& intr = id->name;
+    auto isReflectRuntimeIntr = [&](const std::string& s) {
+      if (s == "__reflect_all_attributes") return false;
+      if (s.rfind("__reflect_", 0) == 0) return true;
+      auto pos = s.rfind("::__reflect_");
+      return pos != std::string::npos;
+    };
+    if (isReflectRuntimeIntr(intr)) {
+      m_hasRuntimeReflection = true;
+      auto arg = [&](size_t idx) -> std::string {
+        return idx < expr->arguments.size() ? expression(expr->arguments[idx]) : "";
+      };
+      if ((intr == "__reflect_type_id" || hasIntrinsicSuffix("__reflect_type_id")) &&
+          expr->arguments.size() <= 1) {
+        TypePtr t = (!expr->resolvedTemplateArgs.empty() && expr->resolvedTemplateArgs[0])
+                        ? expr->resolvedTemplateArgs[0]
+                        : (!expr->arguments.empty() && expr->arguments[0]
+                               ? expr->arguments[0]->inferredType
+                               : nullptr);
+        if (t) t = t->underlyingType();
+        std::size_t tid = registerRttiType(t);
+        if (!expr->arguments.empty()) {
+          return "(static_cast<void>(" + arg(0) + "), static_cast<unsigned long int>(" +
+                 std::to_string(tid) + "ULL))";
+        }
+        return "static_cast<unsigned long int>(" + std::to_string(tid) + "ULL)";
+      }
+      if ((intr == "__reflect_box" || hasIntrinsicSuffix("__reflect_box")) &&
+          expr->arguments.size() == 1) {
+        TypePtr t = (!expr->resolvedTemplateArgs.empty() && expr->resolvedTemplateArgs[0])
+                        ? expr->resolvedTemplateArgs[0]
+                        : (expr->arguments[0] ? expr->arguments[0]->inferredType : nullptr);
+        if (t) t = t->underlyingType();
+        registerRttiType(t);
+        if (t && t->isArray()) {
+          return "glang::reflect::box_array<" + type(t->elementType) + ", " +
+                 std::to_string(t->arraySize) + ">(" + arg(0) + ")";
+        }
+        return "glang::reflect::box_value<" + reflectTypeArgCpp(t) + ">(" + arg(0) + ")";
+      }
+      if ((intr == "__reflect_to_void_ptr" || hasIntrinsicSuffix("__reflect_to_void_ptr")) &&
+          expr->arguments.size() == 1) {
+        return "glang::reflect::to_void_ptr(" + arg(0) + ")";
+      }
+      if ((intr == "__reflect_deref_as" || hasIntrinsicSuffix("__reflect_deref_as")) &&
+          expr->arguments.size() == 1) {
+        TypePtr t = (!expr->resolvedTemplateArgs.empty() && expr->resolvedTemplateArgs[0])
+                        ? expr->resolvedTemplateArgs[0]
+                        : expr->inferredType;
+        if (t) t = t->underlyingType();
+        registerRttiType(t);
+        return "glang::reflect::deref_as<" + reflectTypeArgCpp(t) + ">(" + arg(0) + ")";
+      }
+      if (hasIntrinsicSuffix("__reflect_type_count")) return "static_cast<unsigned long int>(glang::reflect::type_count())";
+      if (hasIntrinsicSuffix("__reflect_type_id_at") && expr->arguments.size() == 1) return "static_cast<unsigned long int>(glang::reflect::type_id_at(" + arg(0) + "))";
+      if (hasIntrinsicSuffix("__reflect_t_kind") && expr->arguments.size() == 1) return "glang::reflect::get_rtti(" + arg(0) + ").kind";
+      if (hasIntrinsicSuffix("__reflect_t_name") && expr->arguments.size() == 1) return "glang::reflect::get_rtti(" + arg(0) + ").name";
+      if (hasIntrinsicSuffix("__reflect_t_full_name") && expr->arguments.size() == 1) return "glang::reflect::get_rtti(" + arg(0) + ").full_name";
+      if (hasIntrinsicSuffix("__reflect_t_size") && expr->arguments.size() == 1) return "static_cast<unsigned long int>(glang::reflect::get_rtti(" + arg(0) + ").size)";
+      if (hasIntrinsicSuffix("__reflect_t_align") && expr->arguments.size() == 1) return "static_cast<unsigned long int>(glang::reflect::get_rtti(" + arg(0) + ").align)";
+      if (hasIntrinsicSuffix("__reflect_t_is_const") && expr->arguments.size() == 1) return "glang::reflect::get_rtti(" + arg(0) + ").is_const";
+      if (hasIntrinsicSuffix("__reflect_t_comparable") && expr->arguments.size() == 1) return "glang::reflect::get_rtti(" + arg(0) + ").comparable";
+      if (hasIntrinsicSuffix("__reflect_t_elem") && expr->arguments.size() == 1) return "static_cast<unsigned long int>(glang::reflect::get_rtti(" + arg(0) + ").elem_type_id)";
+      if (hasIntrinsicSuffix("__reflect_t_key") && expr->arguments.size() == 1) return "static_cast<unsigned long int>(glang::reflect::get_rtti(" + arg(0) + ").key_type_id)";
+      if (hasIntrinsicSuffix("__reflect_t_len") && expr->arguments.size() == 1) return "glang::reflect::get_rtti(" + arg(0) + ").array_len";
+      if (hasIntrinsicSuffix("__reflect_t_unqual") && expr->arguments.size() == 1) return "static_cast<unsigned long int>(glang::reflect::get_rtti(" + arg(0) + ").unqual_type_id)";
+      if (hasIntrinsicSuffix("__reflect_t_num_field") && expr->arguments.size() == 1) return "static_cast<int>(glang::reflect::get_rtti(" + arg(0) + ").fields.size())";
+      if (hasIntrinsicSuffix("__reflect_t_field_name") && expr->arguments.size() == 2) return "glang::reflect::field_name(" + arg(0) + ", " + arg(1) + ")";
+      if (hasIntrinsicSuffix("__reflect_t_field_type") && expr->arguments.size() == 2) return "static_cast<unsigned long int>(glang::reflect::field_type(" + arg(0) + ", " + arg(1) + "))";
+      if (hasIntrinsicSuffix("__reflect_t_field_offset") && expr->arguments.size() == 2) return "static_cast<unsigned long int>(glang::reflect::field_offset(" + arg(0) + ", " + arg(1) + "))";
+      if (hasIntrinsicSuffix("__reflect_t_field_is_const") && expr->arguments.size() == 2) return "glang::reflect::field_is_const(" + arg(0) + ", " + arg(1) + ")";
+      if (hasIntrinsicSuffix("__reflect_t_num_enum") && expr->arguments.size() == 1) return "static_cast<int>(glang::reflect::get_rtti(" + arg(0) + ").enum_entries.size())";
+      if (hasIntrinsicSuffix("__reflect_t_enum_name") && expr->arguments.size() == 2) return "glang::reflect::enum_name(" + arg(0) + ", " + arg(1) + ")";
+      if (hasIntrinsicSuffix("__reflect_t_enum_value") && expr->arguments.size() == 2) return "static_cast<long int>(glang::reflect::enum_value(" + arg(0) + ", " + arg(1) + "))";
+      if (hasIntrinsicSuffix("__reflect_t_num_in") && expr->arguments.size() == 1) return "static_cast<int>(glang::reflect::get_rtti(" + arg(0) + ").param_type_ids.size())";
+      if (hasIntrinsicSuffix("__reflect_t_in") && expr->arguments.size() == 2) return "static_cast<unsigned long int>(glang::reflect::param_type(" + arg(0) + ", " + arg(1) + "))";
+      if (hasIntrinsicSuffix("__reflect_t_out") && expr->arguments.size() == 1) return "static_cast<unsigned long int>(glang::reflect::get_rtti(" + arg(0) + ").return_type_id)";
+      if (hasIntrinsicSuffix("__reflect_ref_ptr") && expr->arguments.size() == 1) return "(" + arg(0) + ").get()";
+      if (hasIntrinsicSuffix("__reflect_make_zero") && expr->arguments.size() == 1) return "glang::reflect::make_zero(" + arg(0) + ")";
+      if (hasIntrinsicSuffix("__reflect_clone_ptr") && expr->arguments.size() == 2) return "glang::reflect::clone_ptr(" + arg(0) + ", " + arg(1) + ")";
+      if (hasIntrinsicSuffix("__reflect_assign_ptr") && expr->arguments.size() == 3) return "glang::reflect::assign_ptr(" + arg(0) + ", " + arg(1) + ", " + arg(2) + ")";
+      if (hasIntrinsicSuffix("__reflect_equals_ptr") && expr->arguments.size() == 3) return "glang::reflect::equals_ptr(" + arg(0) + ", " + arg(1) + ", " + arg(2) + ")";
+      if (hasIntrinsicSuffix("__reflect_get_bool") && expr->arguments.size() == 2) return "glang::reflect::get_bool(" + arg(0) + ", " + arg(1) + ")";
+      if (hasIntrinsicSuffix("__reflect_set_bool") && expr->arguments.size() == 3) return "glang::reflect::set_bool(" + arg(0) + ", " + arg(1) + ", " + arg(2) + ")";
+      if (hasIntrinsicSuffix("__reflect_get_int") && expr->arguments.size() == 2) return "static_cast<long int>(glang::reflect::get_int(" + arg(0) + ", " + arg(1) + "))";
+      if (hasIntrinsicSuffix("__reflect_set_int") && expr->arguments.size() == 3) return "glang::reflect::set_int(" + arg(0) + ", " + arg(1) + ", " + arg(2) + ")";
+      if (hasIntrinsicSuffix("__reflect_get_uint") && expr->arguments.size() == 2) return "static_cast<unsigned long int>(glang::reflect::get_uint(" + arg(0) + ", " + arg(1) + "))";
+      if (hasIntrinsicSuffix("__reflect_set_uint") && expr->arguments.size() == 3) return "glang::reflect::set_uint(" + arg(0) + ", " + arg(1) + ", " + arg(2) + ")";
+      if (hasIntrinsicSuffix("__reflect_get_float") && expr->arguments.size() == 2) return "glang::reflect::get_float(" + arg(0) + ", " + arg(1) + ")";
+      if (hasIntrinsicSuffix("__reflect_set_float") && expr->arguments.size() == 3) return "glang::reflect::set_float(" + arg(0) + ", " + arg(1) + ", " + arg(2) + ")";
+      if (hasIntrinsicSuffix("__reflect_get_string") && expr->arguments.size() == 2) return "glang::reflect::get_str(" + arg(0) + ", " + arg(1) + ")";
+      if (hasIntrinsicSuffix("__reflect_set_string") && expr->arguments.size() == 3) return "glang::reflect::set_str(" + arg(0) + ", " + arg(1) + ", " + arg(2) + ")";
+      if (hasIntrinsicSuffix("__reflect_field_ptr") && expr->arguments.size() == 3) return "glang::reflect::field_ptr(" + arg(0) + ", " + arg(1) + ", " + arg(2) + ")";
+      if (hasIntrinsicSuffix("__reflect_seq_len") && expr->arguments.size() == 2) return "glang::reflect::seq_len(" + arg(0) + ", " + arg(1) + ")";
+      if (hasIntrinsicSuffix("__reflect_seq_elem_ptr") && expr->arguments.size() == 3) return "glang::reflect::seq_elem_ptr(" + arg(0) + ", " + arg(1) + ", " + arg(2) + ")";
+      if (hasIntrinsicSuffix("__reflect_seq_append") && expr->arguments.size() == 3) return "glang::reflect::seq_append(" + arg(0) + ", " + arg(1) + ", " + arg(2) + ")";
+      if (hasIntrinsicSuffix("__reflect_seq_resize") && expr->arguments.size() == 3) return "glang::reflect::seq_resize(" + arg(0) + ", " + arg(1) + ", " + arg(2) + ")";
+      if (hasIntrinsicSuffix("__reflect_deref_ptr") && expr->arguments.size() == 2) return "glang::reflect::deref_ptr(" + arg(0) + ", " + arg(1) + ")";
+      if (hasIntrinsicSuffix("__reflect_ref_is_null") && expr->arguments.size() == 2) return "glang::reflect::ref_is_null(" + arg(0) + ", " + arg(1) + ")";
+      if (hasIntrinsicSuffix("__reflect_ref_alloc") && expr->arguments.size() == 2) return "glang::reflect::ref_alloc(" + arg(0) + ", " + arg(1) + ")";
+      if (hasIntrinsicSuffix("__reflect_opt_is_some") && expr->arguments.size() == 2) return "glang::reflect::opt_is_some(" + arg(0) + ", " + arg(1) + ")";
+      if (hasIntrinsicSuffix("__reflect_opt_val_ptr") && expr->arguments.size() == 2) return "glang::reflect::opt_val_ptr(" + arg(0) + ", " + arg(1) + ")";
+      if (hasIntrinsicSuffix("__reflect_opt_set_some") && expr->arguments.size() == 3) return "glang::reflect::opt_set_some(" + arg(0) + ", " + arg(1) + ", " + arg(2) + ")";
+      if (hasIntrinsicSuffix("__reflect_opt_set_none") && expr->arguments.size() == 2) return "glang::reflect::opt_set_none(" + arg(0) + ", " + arg(1) + ")";
+      if (hasIntrinsicSuffix("__reflect_enum_get") && expr->arguments.size() == 2) return "static_cast<long int>(glang::reflect::enum_get(" + arg(0) + ", " + arg(1) + "))";
+      if (hasIntrinsicSuffix("__reflect_enum_set") && expr->arguments.size() == 3) return "glang::reflect::enum_set(" + arg(0) + ", " + arg(1) + ", " + arg(2) + ")";
+      if (hasIntrinsicSuffix("__reflect_map_len") && expr->arguments.size() == 2) return "glang::reflect::map_len(" + arg(0) + ", " + arg(1) + ")";
+      if (hasIntrinsicSuffix("__reflect_map_snapshot") && expr->arguments.size() == 2) return "glang::reflect::map_snapshot(" + arg(0) + ", " + arg(1) + ")";
+      if (hasIntrinsicSuffix("__reflect_map_snapshot_len") && expr->arguments.size() == 1) return "glang::reflect::map_snapshot_len(" + arg(0) + ")";
+      if (hasIntrinsicSuffix("__reflect_map_snapshot_key") && expr->arguments.size() == 2) return "glang::reflect::map_snapshot_key(" + arg(0) + ", " + arg(1) + ")";
+      if (hasIntrinsicSuffix("__reflect_map_snapshot_val") && expr->arguments.size() == 2) return "glang::reflect::map_snapshot_val(" + arg(0) + ", " + arg(1) + ")";
+      if (hasIntrinsicSuffix("__reflect_map_lookup") && expr->arguments.size() == 3) return "glang::reflect::map_lookup(" + arg(0) + ", " + arg(1) + ", " + arg(2) + ")";
+      if (hasIntrinsicSuffix("__reflect_map_set") && expr->arguments.size() == 4) return "glang::reflect::map_set(" + arg(0) + ", " + arg(1) + ", " + arg(2) + ", " + arg(3) + ")";
+      if (hasIntrinsicSuffix("__reflect_map_delete") && expr->arguments.size() == 3) return "glang::reflect::map_delete(" + arg(0) + ", " + arg(1) + ", " + arg(2) + ")";
+    }
+
     if (!intrinsic.empty()) {
       std::ostringstream result;
       result << intrinsic << "(";
@@ -2527,6 +2695,10 @@ std::string CppCodeGen::generate(
     m_structHooks.clear();
     m_structDeclByCppName.clear();
     m_unionDeclByCppName.clear();
+    m_enumDeclByCppName.clear();
+    m_rttiIndexByKey.clear();
+    m_rttiEntries.clear();
+    m_hasRuntimeReflection = false;
     std::ostringstream out;
     out << "// Generated by Glang C++ Backend\n"
         << "#include <algorithm>\n#include <cstddef>\n"
@@ -2772,6 +2944,15 @@ std::string CppCodeGen::generate(
         << "}\n"
         << "template<class Map, class Key, class Value> typename Map::mapped_type& map_set(Map& map, Key&& key, Value&& value) {\n"
         << "  return map.insert_or_assign(std::forward<Key>(key), std::forward<Value>(value)).first->second;\n"
+        << "}\n"
+        << "inline int g_argc = 0;\n"
+        << "inline char** g_argv = nullptr;\n"
+        << "inline void set_args(int argc, char** argv) {\n"
+        << "  g_argc = argc;\n"
+        << "  g_argv = argv;\n"
+        << "}\n"
+        << "inline std::tuple<int, char**> get_args() {\n"
+        << "  return std::make_tuple(g_argc, g_argv);\n"
         << "}\n"
         << "}\n\n"
         << "namespace glang {\n"
@@ -3185,6 +3366,7 @@ std::string CppCodeGen::generate(
         if (auto decl = std::dynamic_pointer_cast<EnumDeclAST>(node)) {
             std::string enumName = identifier(decl->name);
             if (!emittedEnums.insert(enumName).second) continue;
+            m_enumDeclByCppName[enumName] = decl;
             out << "enum class " << enumName << " { ";
             for (size_t i = 0; i < decl->enumerators.size(); ++i) {
                 if (i) out << ", ";
@@ -3441,12 +3623,20 @@ std::string CppCodeGen::generate(
       }
       return false;
     };
+    auto isCompilerIntrinsic = [](const std::string& name) {
+      if (name == "__args_get") return true;
+      if (name.rfind("__reflect_", 0) == 0 && name != "__reflect_all_attributes") {
+        return true;
+      }
+      return false;
+    };
     bool hasReflectAllAttributesDecl = false;
     for (const auto& function : functions) {
         if (function->name == "__reflect_all_attributes") {
             hasReflectAllAttributesDecl = true;
         }
         if (isCoreRcIntrinsic(function->name)) continue;
+        if (isCompilerIntrinsic(function->name)) continue;
         if (function->body && function->name != "main" &&
             !hasFunctionAttribute(*function, "extern")) {
             out << declaration(function) << ";\n";
@@ -3537,6 +3727,9 @@ std::string CppCodeGen::generate(
             << "}\n";
       }
     }
+    emitReflectRuntimePreamble(out);
+
+    std::ostringstream bodyOut;
     std::vector<StmtPtr> runtimeTopStatements;
     std::set<const VarDeclStmtAST*> emittedGlobals;
     auto emitGlobalVariable = [&](const std::shared_ptr<VarDeclStmtAST>& variable) {
@@ -3557,23 +3750,23 @@ std::string CppCodeGen::generate(
         if (variable->inferredType && variable->inferredType->isArray()) {
             std::string arrDecl = declarator(variable->inferredType, name);
             if (variable->isConst && arrDecl.rfind("const ", 0) != 0) {
-                out << "const ";
+                bodyOut << "const ";
             }
-            out << arrDecl;
+            bodyOut << arrDecl;
             if (std::dynamic_pointer_cast<ArrayLiteralExprAST>(
                     variable->initializer)) {
-                out << " = " << expression(variable->initializer) << ";\n";
+                bodyOut << " = " << expression(variable->initializer) << ";\n";
             } else if (variable->initializer) {
-                out << "{};\n";
+                bodyOut << "{};\n";
                 const std::string initializerName =
                     "_glang_global_array_init_" +
                     std::to_string(m_nextArrayId++);
-                out << "namespace { struct " << initializerName << " { "
+                bodyOut << "namespace { struct " << initializerName << " { "
                     << initializerName << "() { glang::array_copy(" << name
                     << ", " << expression(variable->initializer)
                     << "); } } " << initializerName << "_instance; }\n";
             } else {
-                out << "{};\n";
+                bodyOut << "{};\n";
             }
             return;
         }
@@ -3585,15 +3778,15 @@ std::string CppCodeGen::generate(
         const bool isPtr =
             variable->inferredType && variable->inferredType->isPointer();
         if (variable->isConst && !isPtr && globalType.rfind("const ", 0) != 0) {
-            out << "const ";
+            bodyOut << "const ";
         }
-        out << globalType << " " << name;
+        bodyOut << globalType << " " << name;
         if (variable->initializer) {
-            out << " = " << expression(variable->initializer);
+            bodyOut << " = " << expression(variable->initializer);
         } else {
-            out << "{}";
+            bodyOut << "{}";
         }
-        out << ";\n";
+        bodyOut << ";\n";
     };
     for (const auto& stmt : topStatements) {
         if (auto variable = std::dynamic_pointer_cast<VarDeclStmtAST>(stmt)) {
@@ -3605,10 +3798,10 @@ std::string CppCodeGen::generate(
     for (const auto& variable : globalVariables) {
         emitGlobalVariable(variable);
     }
-    if (!functions.empty()) out << "\n";
+    if (!functions.empty()) bodyOut << "\n";
     for (const auto& function : functions) {
         if (function->body && !hasFunctionAttribute(*function, "extern")) {
-            out << definition(function) << "\n";
+            bodyOut << definition(function) << "\n";
         }
     }
     if (hasReflectAllAttributesDecl) {
@@ -3647,7 +3840,7 @@ std::string CppCodeGen::generate(
                         break;
                 }
             };
-        out << "List__Reflect__AttributeInfo __reflect_all_attributes() {\n"
+        bodyOut << "List__Reflect__AttributeInfo __reflect_all_attributes() {\n"
             << "  auto _mk_null = []() {\n"
             << "    Reflect__Value v{};\n"
             << "    v.kind = Reflect__ValueKind::Null;\n"
@@ -3695,11 +3888,11 @@ std::string CppCodeGen::generate(
             << "  };\n"
             << "  List__Reflect__AttributeInfo _attrs{};\n";
         if (!usedAttributes.empty()) {
-            out << "  auto* _buf = new Reflect__AttributeInfo["
+            bodyOut << "  auto* _buf = new Reflect__AttributeInfo["
                 << usedAttributes.size() << "];\n";
             for (size_t i = 0; i < usedAttributes.size(); ++i) {
                 const auto& ua = usedAttributes[i];
-                out << "  _buf[" << i << "].name = "
+                bodyOut << "  _buf[" << i << "].name = "
                     << cppLiteral(ua.attributeName, '"') << ";\n"
                     << "  _buf[" << i << "].target_name = "
                     << cppLiteral(ua.targetName, '"') << ";\n"
@@ -3712,24 +3905,941 @@ std::string CppCodeGen::generate(
                             : "nullptr")
                     << ";\n"
                     << "  _buf[" << i << "].data = ";
-                emitReflectVal(out, ua.data);
-                out << ";\n";
+                emitReflectVal(bodyOut, ua.data);
+                bodyOut << ";\n";
             }
-            out << "  _attrs.storage = std::shared_ptr<Reflect__AttributeInfo>(_buf, [](Reflect__AttributeInfo* p) { delete[] p; });\n"
+            bodyOut << "  _attrs.storage = std::shared_ptr<Reflect__AttributeInfo>(_buf, [](Reflect__AttributeInfo* p) { delete[] p; });\n"
                 << "  _attrs.length = " << usedAttributes.size() << ";\n"
                 << "  _attrs.capacity = " << usedAttributes.size() << ";\n";
         }
-        out << "  return _attrs;\n}\n\n";
+        bodyOut << "  return _attrs;\n}\n\n";
     }
     if (!runtimeTopStatements.empty()) {
-        out << "int main() {\n";
+        bodyOut << "int main(int _glang_argc, char** _glang_argv) {\n";
+        bodyOut << "  glang::set_args(_glang_argc, _glang_argv);\n";
         const bool previousMainFunction = m_inMainFunction;
         m_inMainFunction = true;
-        for (const auto& stmt : runtimeTopStatements) out << statement(stmt, 1);
+        for (const auto& stmt : runtimeTopStatements) bodyOut << statement(stmt, 1);
         m_inMainFunction = previousMainFunction;
-        out << "  return 0;\n}\n";
+        bodyOut << "  return 0;\n}\n";
     }
+    if (m_hasRuntimeReflection) {
+        emitReflectRuntimeTable(out);
+    }
+    out << bodyOut.str();
     return out.str();
+}
+
+std::string CppCodeGen::rttiKey(TypePtr value) const {
+  if (!value) return "";
+  TypePtr t = value->underlyingType();
+  if (!t) return "";
+  if (t->kind == TypeKind::Unknown || t->kind == TypeKind::Error ||
+      t->kind == TypeKind::GenericParam || t->kind == TypeKind::ConstValue) {
+    return "";
+  }
+  return mangleType(t, true) + (t->isFunctionPointer ? "_fp" : "");
+}
+
+std::string CppCodeGen::reflectTypeArgCpp(TypePtr value) const {
+  if (!value) return "void";
+  TypePtr t = value->underlyingType();
+  if (!t) return "void";
+  auto unqual = std::make_shared<Type>(*t);
+  unqual->isConst = false;
+  if ((unqual->isFunction() || unqual->isClosure()) && unqual->isFunctionPointer) {
+    return declarator(unqual, "");
+  }
+  if (unqual->isArray()) {
+    return declarator(unqual, "");
+  }
+  return type(unqual);
+}
+
+std::size_t CppCodeGen::registerRttiType(TypePtr value) {
+  if (!value) return 0;
+  TypePtr t = value->underlyingType();
+  if (!t) return 0;
+  if (t->kind == TypeKind::Unknown || t->kind == TypeKind::Error ||
+      t->kind == TypeKind::GenericParam || t->kind == TypeKind::ConstValue) {
+    return 0;
+  }
+  const std::string key = rttiKey(t);
+  if (key.empty()) return 0;
+  if (auto it = m_rttiIndexByKey.find(key); it != m_rttiIndexByKey.end()) {
+    return it->second;
+  }
+
+  if (m_rttiEntries.empty()) {
+    m_rttiEntries.push_back(RttiTypeEntry{});
+  }
+  const std::size_t id = m_rttiEntries.size();
+  m_rttiIndexByKey[key] = id;
+  m_rttiEntries.emplace_back();
+
+  auto unqual = std::make_shared<Type>(*t);
+  unqual->isConst = false;
+  const std::string baseCpp = type(unqual);
+
+  RttiTypeEntry entry;
+  entry.id = id;
+  entry.isConst = t->isConst;
+  entry.unqualTypeId = id;
+  entry.fullName = t->toString();
+  entry.cppType = type(t);
+
+  auto shortDisplayName = [](const std::string& full) -> std::string {
+    std::string s = full;
+    if (s.rfind("const ", 0) == 0) {
+      s = s.substr(6);
+    }
+    int depth = 0;
+    std::size_t lastScope = std::string::npos;
+    for (std::size_t i = 0; i + 1 < s.size(); ++i) {
+      if (s[i] == '<') ++depth;
+      else if (s[i] == '>') --depth;
+      else if (depth == 0 && s[i] == ':' && s[i + 1] == ':') {
+        lastScope = i + 2;
+      }
+    }
+    if (lastScope != std::string::npos && lastScope < s.size()) {
+      return s.substr(lastScope);
+    }
+    return full;
+  };
+  entry.name = shortDisplayName(entry.fullName);
+
+  // Kind enum values MUST match `enum std::reflect::Kind` in std/reflect/type.g:
+  // 0 Invalid, 1 Bool, 2 Int, 3 Uint, 4 Short, 5 Ushort, 6 Long, 7 Ulong,
+  // 8 Char, 9 Uchar, 10 Float, 11 Double, 12 SizeT, 13 NullPtr, 14 String,
+  // 15 Pointer, 16 Array, 17 Slice, 18 List, 19 Ref, 20 Option, 21 Map,
+  // 22 Tuple, 23 Struct, 24 Union, 25 Enum, 26 Func, 27 Void
+  switch (t->kind) {
+    case TypeKind::Null:
+      entry.kind = 13;
+      entry.isNull = true;
+      break;
+    case TypeKind::Primitive:
+      if (t->name == "bool") { entry.kind = 1; entry.isBool = true; }
+      else if (t->name == "int") { entry.kind = 2; entry.isSignedInt = true; }
+      else if (t->name == "uint") { entry.kind = 3; entry.isUnsignedInt = true; }
+      else if (t->name == "short") { entry.kind = 4; entry.isSignedInt = true; }
+      else if (t->name == "ushort") { entry.kind = 5; entry.isUnsignedInt = true; }
+      else if (t->name == "long") { entry.kind = 6; entry.isSignedInt = true; }
+      else if (t->name == "ulong") { entry.kind = 7; entry.isUnsignedInt = true; }
+      else if (t->name == "char") { entry.kind = 8; entry.isSignedInt = true; }
+      else if (t->name == "uchar") { entry.kind = 9; entry.isUnsignedInt = true; }
+      else if (t->name == "float") { entry.kind = 10; entry.isFloat = true; }
+      else if (t->name == "double") { entry.kind = 11; entry.isFloat = true; }
+      else if (t->name == "size_t") { entry.kind = 12; entry.isUnsignedInt = true; }
+      else if (t->name == "void") { entry.kind = 27; entry.isVoid = true; }
+      else { entry.kind = 0; }
+      break;
+    case TypeKind::Pointer:
+      entry.kind = 15;
+      entry.isPointer = true;
+      entry.elemTypeId = registerRttiType(t->pointerBase);
+      if (t->pointerBase) {
+        TypePtr pb = t->pointerBase->underlyingType();
+        if (pb && pb->isPrimitive() && pb->name == "char") {
+          entry.isCStr = true;
+        }
+        entry.elemCppType = reflectTypeArgCpp(pb);
+      }
+      break;
+    case TypeKind::Array:
+      entry.kind = 16;
+      entry.isArray = true;
+      entry.arrayLen = t->arraySize;
+      entry.elemTypeId = registerRttiType(t->elementType);
+      entry.elemCppType = reflectTypeArgCpp(t->elementType);
+      entry.cppType = declarator(unqual, "");
+      break;
+    case TypeKind::HashMap:
+      entry.kind = 21;
+      entry.isMap = true;
+      entry.keyTypeId = registerRttiType(t->keyType);
+      entry.elemTypeId = registerRttiType(t->elementType);
+      entry.keyCppType = reflectTypeArgCpp(t->keyType);
+      entry.elemCppType = reflectTypeArgCpp(t->elementType);
+      entry.mapCppType = baseCpp;
+      break;
+    case TypeKind::Tuple:
+      entry.kind = 22;
+      entry.isTuple = true;
+      entry.cppType = baseCpp;
+      for (size_t i = 0; i < t->tupleElementTypes.size(); ++i) {
+        TypePtr elem = t->tupleElementTypes[i];
+        std::size_t fTid = registerRttiType(elem);
+        entry.fields.push_back({std::to_string(i), "", fTid,
+                                elem ? elem->isConst : false, true,
+                                static_cast<int>(i)});
+      }
+      break;
+    case TypeKind::Enum: {
+      entry.kind = 25;
+      entry.isEnum = true;
+      entry.cppType = baseCpp;
+      const std::vector<std::string>* namesPtr = &t->enumerators;
+      if (namesPtr->empty()) {
+        auto eIt = m_enumDeclByCppName.find(baseCpp);
+        if (eIt != m_enumDeclByCppName.end() && eIt->second) {
+          namesPtr = &eIt->second->enumerators;
+        }
+      }
+      for (size_t i = 0; i < namesPtr->size(); ++i) {
+        entry.enumEntries.push_back({(*namesPtr)[i], static_cast<long long>(i)});
+      }
+      break;
+    }
+    case TypeKind::Struct: {
+      entry.cppType = baseCpp;
+      if (t->name == "String" && t->typeArgs.empty()) {
+        entry.kind = 14;
+        entry.isString = true;
+      } else if (t->name == "Slice" && t->typeArgs.size() == 1) {
+        entry.kind = 17;
+        entry.isSlice = true;
+        entry.elemTypeId = registerRttiType(t->typeArgs[0]);
+        entry.elemCppType = reflectTypeArgCpp(t->typeArgs[0]);
+      } else if (t->name == "List" && t->typeArgs.size() == 1) {
+        entry.kind = 18;
+        entry.isList = true;
+        entry.elemTypeId = registerRttiType(t->typeArgs[0]);
+        entry.elemCppType = reflectTypeArgCpp(t->typeArgs[0]);
+      } else if (t->name == "Ref" && t->typeArgs.size() == 1) {
+        entry.kind = 19;
+        entry.isRef = true;
+        entry.elemTypeId = registerRttiType(t->typeArgs[0]);
+        entry.elemCppType = reflectTypeArgCpp(t->typeArgs[0]);
+      } else if (t->name == "std::Option" && t->typeArgs.size() == 1) {
+        entry.kind = 20;
+        entry.isOption = true;
+        entry.elemTypeId = registerRttiType(t->typeArgs[0]);
+        entry.elemCppType = reflectTypeArgCpp(t->typeArgs[0]);
+      } else {
+        entry.kind = 23;
+        entry.isStruct = true;
+        auto sIt = m_structDeclByCppName.find(baseCpp);
+        if (sIt != m_structDeclByCppName.end() && sIt->second) {
+          for (const auto& f : sIt->second->fields) {
+            TypePtr fType = f.resolvedType;
+            if (!fType) {
+              for (const auto& tf : t->fields) {
+                if (tf.name == f.name && tf.type) {
+                  fType = tf.type;
+                  break;
+                }
+              }
+            }
+            std::size_t fTid = registerRttiType(fType);
+            entry.fields.push_back({f.name, identifier(f.name), fTid,
+                                    fType ? fType->isConst : false, false, 0});
+          }
+        } else {
+          for (const auto& f : t->fields) {
+            std::size_t fTid = registerRttiType(f.type);
+            entry.fields.push_back({f.name, identifier(f.name), fTid,
+                                    f.type ? f.type->isConst : false, false, 0});
+          }
+        }
+      }
+      break;
+    }
+    case TypeKind::Union: {
+      entry.kind = 24;
+      entry.isUnion = true;
+      entry.cppType = baseCpp;
+      auto uIt = m_unionDeclByCppName.find(baseCpp);
+      if (uIt != m_unionDeclByCppName.end() && uIt->second) {
+        for (const auto& f : uIt->second->fields) {
+          TypePtr fType = f.resolvedType;
+          if (!fType) {
+            for (const auto& tf : t->fields) {
+              if (tf.name == f.name && tf.type) {
+                fType = tf.type;
+                break;
+              }
+            }
+          }
+          std::size_t fTid = registerRttiType(fType);
+          entry.fields.push_back({f.name, identifier(f.name), fTid,
+                                  fType ? fType->isConst : false, false, 0});
+        }
+      } else {
+        for (const auto& f : t->fields) {
+          std::size_t fTid = registerRttiType(f.type);
+          entry.fields.push_back({f.name, identifier(f.name), fTid,
+                                  f.type ? f.type->isConst : false, false, 0});
+        }
+      }
+      break;
+    }
+    case TypeKind::Function:
+    case TypeKind::Closure:
+      entry.kind = 26;
+      entry.isFunction = true;
+      entry.isFunctionPointer = t->isFunctionPointer;
+      entry.cppType = t->isFunctionPointer ? declarator(unqual, "") : baseCpp;
+      entry.returnTypeId = registerRttiType(t->returnType);
+      for (const auto& p : t->paramTypes) {
+        entry.paramTypeIds.push_back(registerRttiType(p));
+      }
+      break;
+    default:
+      break;
+  }
+
+  if (entry.cppType.empty()) {
+    entry.cppType = baseCpp;
+  }
+
+  m_rttiEntries[id] = std::move(entry);
+  if (t->isConst) {
+    std::size_t unqualId = registerRttiType(unqual);
+    m_rttiEntries[id].unqualTypeId = unqualId;
+  }
+  return id;
+}
+
+void CppCodeGen::emitReflectRuntimePreamble(std::ostringstream& out) const {
+  out << "namespace glang::reflect {\n"
+      << "template <class T> struct is_special_eq : std::false_type {};\n"
+      << "template <class T, std::size_t N> struct is_special_eq<T[N]> : std::true_type {};\n"
+      << "template <class... Ts> struct is_special_eq<std::tuple<Ts...>> : std::true_type {};\n"
+      << "template <class K, class V, class H, class E, class A> struct is_special_eq<std::unordered_map<K, V, H, E, A>> : std::true_type {};\n"
+      << "template <class T, class = void> struct is_eq_comparable : std::false_type {};\n"
+      << "template <class T> struct is_eq_comparable<T, std::enable_if_t<glang::is_c_string_v<T>>> : std::true_type {};\n"
+      << "template <class T> struct is_eq_comparable<T, std::enable_if_t<!glang::is_c_string_v<T> && !is_special_eq<T>::value, std::void_t<decltype(static_cast<bool>(std::declval<const T&>() == std::declval<const T&>()))>>> : std::true_type {};\n"
+      << "template <class T, std::size_t N> struct is_eq_comparable<T[N]> : is_eq_comparable<std::remove_cv_t<T>> {};\n"
+      << "template <class... Ts> struct is_eq_comparable<std::tuple<Ts...>> : std::bool_constant<(is_eq_comparable<std::remove_cv_t<Ts>>::value && ...)> {};\n"
+      << "template <class K, class V, class H, class E, class A> struct is_eq_comparable<std::unordered_map<K, V, H, E, A>> : is_eq_comparable<std::remove_cv_t<V>> {};\n"
+      << "template <class T> inline constexpr bool is_eq_comparable_v = is_eq_comparable<std::remove_cv_t<T>>::value;\n\n"
+      << "struct StructFieldInfo {\n"
+      << "  const char* name;\n"
+      << "  std::uint64_t type_id;\n"
+      << "  std::uint64_t offset;\n"
+      << "  int index;\n"
+      << "  bool is_const;\n"
+      << "  void* (*get_ptr)(void*);\n"
+      << "};\n"
+      << "struct EnumEntryInfo {\n"
+      << "  const char* name;\n"
+      << "  long long value;\n"
+      << "};\n"
+      << "struct MapEntryRef {\n"
+      << "  std::shared_ptr<void> key_owner;\n"
+      << "  void* key_ptr;\n"
+      << "  void* val_ptr;\n"
+      << "};\n"
+      << "struct MapSnapshot {\n"
+      << "  std::vector<MapEntryRef> entries;\n"
+      << "};\n"
+      << "struct TypeInfo {\n"
+      << "  std::uint64_t id{0};\n"
+      << "  int kind{0};\n"
+      << "  const char* name{\"\"};\n"
+      << "  const char* full_name{\"\"};\n"
+      << "  std::uint64_t size{0};\n"
+      << "  std::uint64_t align{0};\n"
+      << "  bool is_const{false};\n"
+      << "  bool comparable{false};\n"
+      << "  std::uint64_t elem_type_id{0};\n"
+      << "  std::uint64_t key_type_id{0};\n"
+      << "  std::uint64_t unqual_type_id{0};\n"
+      << "  int array_len{0};\n"
+      << "  std::vector<StructFieldInfo> fields;\n"
+      << "  std::vector<EnumEntryInfo> enum_entries;\n"
+      << "  std::vector<std::uint64_t> param_type_ids;\n"
+      << "  std::uint64_t return_type_id{0};\n"
+      << "  std::shared_ptr<void> (*make_zero)(){nullptr};\n"
+      << "  std::shared_ptr<void> (*clone_ptr)(const void*){nullptr};\n"
+      << "  bool (*assign_ptr)(void*, const void*){nullptr};\n"
+      << "  bool (*equals_ptr)(const void*, const void*){nullptr};\n"
+      << "  bool (*get_bool)(const void*){nullptr};\n"
+      << "  bool (*set_bool)(void*, bool){nullptr};\n"
+      << "  long long (*get_int)(const void*){nullptr};\n"
+      << "  bool (*set_int)(void*, long long){nullptr};\n"
+      << "  unsigned long long (*get_uint)(const void*){nullptr};\n"
+      << "  bool (*set_uint)(void*, unsigned long long){nullptr};\n"
+      << "  double (*get_float)(const void*){nullptr};\n"
+      << "  bool (*set_float)(void*, double){nullptr};\n"
+      << "  const char* (*get_str)(const void*){nullptr};\n"
+      << "  bool (*set_str)(void*, const char*){nullptr};\n"
+      << "  int (*seq_len)(const void*){nullptr};\n"
+      << "  void* (*seq_elem_ptr)(void*, int){nullptr};\n"
+      << "  bool (*seq_append)(void*, const void*){nullptr};\n"
+      << "  bool (*seq_resize)(void*, int){nullptr};\n"
+      << "  void* (*deref_ptr)(void*){nullptr};\n"
+      << "  bool (*ref_is_null)(const void*){nullptr};\n"
+      << "  bool (*ref_alloc)(void*){nullptr};\n"
+      << "  bool (*opt_is_some)(const void*){nullptr};\n"
+      << "  void* (*opt_val_ptr)(void*){nullptr};\n"
+      << "  bool (*opt_set_some)(void*, const void*){nullptr};\n"
+      << "  bool (*opt_set_none)(void*){nullptr};\n"
+      << "  long long (*enum_get)(const void*){nullptr};\n"
+      << "  bool (*enum_set)(void*, long long){nullptr};\n"
+      << "  int (*map_len)(const void*){nullptr};\n"
+      << "  std::shared_ptr<void> (*map_snapshot)(void*){nullptr};\n"
+      << "  void* (*map_lookup)(void*, const void*){nullptr};\n"
+      << "  bool (*map_set)(void*, const void*, const void*){nullptr};\n"
+      << "  bool (*map_delete)(void*, const void*){nullptr};\n"
+      << "};\n\n"
+      << "inline const TypeInfo& get_rtti(std::uint64_t id);\n"
+      << "inline std::uint64_t type_count();\n"
+      << "inline std::uint64_t type_id_at(int idx);\n\n"
+      << "template <class X> inline void* to_void_ptr(X* p) {\n"
+      << "  return const_cast<void*>(static_cast<const void*>(p));\n"
+      << "}\n"
+      << "template <class X> inline void* to_void_ptr(X& r) {\n"
+      << "  return const_cast<void*>(static_cast<const void*>(&r));\n"
+      << "}\n"
+      << "inline void* to_void_ptr(std::nullptr_t) { return nullptr; }\n"
+      << "template <class T>\n"
+      << "inline std::shared_ptr<void> box_value(const T& val) {\n"
+      << "  if constexpr (std::is_copy_constructible_v<std::remove_cv_t<T>>) {\n"
+      << "    return std::make_shared<std::remove_cv_t<T>>(val);\n"
+      << "  } else {\n"
+      << "    return nullptr;\n"
+      << "  }\n"
+      << "}\n"
+      << "template <class Elem, std::size_t N>\n"
+      << "inline std::shared_ptr<void> box_array(const Elem* src) {\n"
+      << "  using Clean = std::remove_const_t<Elem>;\n"
+      << "  Clean* buf = new Clean[N]();\n"
+      << "  if (src) {\n"
+      << "    for (std::size_t i = 0; i < N; ++i) {\n"
+      << "      if constexpr (std::is_copy_assignable_v<Clean>) buf[i] = src[i];\n"
+      << "    }\n"
+      << "  }\n"
+      << "  return std::shared_ptr<Clean>(buf, [](Clean* p) { delete[] p; });\n"
+      << "}\n"
+      << "template <class T>\n"
+      << "inline T deref_as(const void* ptr) {\n"
+      << "  return *static_cast<const std::remove_const_t<T>*>(ptr);\n"
+      << "}\n"
+      << "}\n\n";
+}
+
+void CppCodeGen::emitReflectRuntimeTable(std::ostringstream& out) const {
+  const std::size_t count = m_rttiEntries.size();
+  out << "namespace glang::reflect {\n"
+      << "inline TypeInfo _rtti_table[" << (count > 0 ? count : 1) << "]{};\n"
+      << "inline void _init_rtti() {\n"
+      << "  static bool initialized = false;\n"
+      << "  if (initialized) return;\n"
+      << "  initialized = true;\n";
+
+  for (std::size_t i = 0; i < count; ++i) {
+    const auto& e = m_rttiEntries[i];
+    const std::string tIdx = "_rtti_table[" + std::to_string(i) + "]";
+    out << "  {\n"
+        << "    auto& t = " << tIdx << ";\n"
+        << "    t.id = " << i << "ULL;\n"
+        << "    t.kind = " << e.kind << ";\n"
+        << "    t.name = " << cppLiteral(e.name, '"') << ";\n"
+        << "    t.full_name = " << cppLiteral(e.fullName, '"') << ";\n"
+        << "    t.is_const = " << (e.isConst ? "true" : "false") << ";\n"
+        << "    t.elem_type_id = " << e.elemTypeId << "ULL;\n"
+        << "    t.key_type_id = " << e.keyTypeId << "ULL;\n"
+        << "    t.unqual_type_id = " << e.unqualTypeId << "ULL;\n"
+        << "    t.array_len = " << e.arrayLen << ";\n"
+        << "    t.return_type_id = " << e.returnTypeId << "ULL;\n";
+
+    if (e.id != 0 && !e.isVoid && !e.cppType.empty()) {
+      out << "    using _T = " << e.cppType << ";\n"
+          << "    using _CleanT = std::remove_const_t<_T>;\n"
+          << "    t.size = sizeof(_T);\n"
+          << "    t.align = alignof(_T);\n"
+          << "    t.comparable = is_eq_comparable_v<_T>;\n";
+    }
+
+    if (!e.paramTypeIds.empty()) {
+      out << "    t.param_type_ids = {";
+      for (size_t k = 0; k < e.paramTypeIds.size(); ++k) {
+        if (k) out << ", ";
+        out << e.paramTypeIds[k] << "ULL";
+      }
+      out << "};\n";
+    }
+
+    if (!e.enumEntries.empty()) {
+      out << "    t.enum_entries = {";
+      for (size_t k = 0; k < e.enumEntries.size(); ++k) {
+        if (k) out << ", ";
+        out << "{" << cppLiteral(e.enumEntries[k].name, '"') << ", "
+            << e.enumEntries[k].value << "LL}";
+      }
+      out << "};\n";
+    }
+
+    if (!e.fields.empty() && !e.cppType.empty()) {
+      for (size_t k = 0; k < e.fields.size(); ++k) {
+        const auto& f = e.fields[k];
+        std::string accessExpr =
+            f.isTuple ? ("std::get<" + std::to_string(f.tupleIndex) + ">(*_obj)")
+                      : ("_obj->" + f.cppName);
+        std::string dummyAccessExpr =
+            f.isTuple ? ("std::get<" + std::to_string(f.tupleIndex) + ">(_d)")
+                      : ("_d." + f.cppName);
+        out << "    t.fields.push_back({" << cppLiteral(f.name, '"') << ", "
+            << f.typeId << "ULL, []() -> std::uint64_t { "
+            << "if constexpr (std::is_default_constructible_v<_CleanT>) { "
+            << "_CleanT _d{}; return static_cast<std::uint64_t>(reinterpret_cast<const char*>(&("
+            << dummyAccessExpr << ")) - reinterpret_cast<const char*>(&_d)); "
+            << "} else { return 0ULL; } }(), " << k << ", "
+            << (f.isConst ? "true" : "false") << ", "
+            << "+[](void* _base) -> void* { auto* _obj = static_cast<_CleanT*>(_base); return const_cast<void*>(static_cast<const void*>(&("
+            << accessExpr << "))); }});\n";
+      }
+    }
+
+    if (e.id != 0 && !e.isVoid && !e.cppType.empty()) {
+      if (e.isArray && !e.elemCppType.empty() && e.arrayLen > 0) {
+        out << "    using _ElemT = std::remove_const_t<" << e.elemCppType << ">;\n"
+            << "    t.make_zero = +[]() -> std::shared_ptr<void> {\n"
+            << "      if constexpr (std::is_default_constructible_v<_ElemT>) {\n"
+            << "        return std::shared_ptr<_ElemT>(new _ElemT[" << e.arrayLen
+            << "](), [](_ElemT* p) { delete[] p; });\n"
+            << "      } else { return nullptr; }\n"
+            << "    };\n"
+            << "    t.clone_ptr = +[](const void* _src) -> std::shared_ptr<void> {\n"
+            << "      return box_array<_ElemT, " << e.arrayLen
+            << ">(static_cast<const _ElemT*>(_src));\n"
+            << "    };\n"
+            << "    t.assign_ptr = +[](void* _dst, const void* _src) -> bool {\n"
+            << "      if (!_dst || !_src) return false;\n"
+            << "      if constexpr (std::is_copy_assignable_v<_ElemT>) {\n"
+            << "        _ElemT* d = static_cast<_ElemT*>(_dst);\n"
+            << "        const _ElemT* s = static_cast<const _ElemT*>(_src);\n"
+            << "        for (int idx = 0; idx < " << e.arrayLen << "; ++idx) d[idx] = s[idx];\n"
+            << "        return true;\n"
+            << "      } else { return false; }\n"
+            << "    };\n"
+            << "    t.equals_ptr = +[](const void* _a, const void* _b) -> bool {\n"
+            << "      if constexpr (is_eq_comparable_v<_ElemT>) {\n"
+            << "        const _ElemT* a = static_cast<const _ElemT*>(_a);\n"
+            << "        const _ElemT* b = static_cast<const _ElemT*>(_b);\n"
+            << "        for (int idx = 0; idx < " << e.arrayLen << "; ++idx) {\n"
+            << "          if (!glang::deep_equal(a[idx], b[idx])) return false;\n"
+            << "        }\n"
+            << "        return true;\n"
+            << "      } else { return false; }\n"
+            << "    };\n"
+            << "    t.seq_len = +[](const void*) -> int { return " << e.arrayLen << "; };\n"
+            << "    t.seq_elem_ptr = +[](void* _p, int idx) -> void* {\n"
+            << "      if (!_p || idx < 0 || idx >= " << e.arrayLen << ") return nullptr;\n"
+            << "      return const_cast<void*>(static_cast<const void*>(static_cast<_ElemT*>(_p) + idx));\n"
+            << "    };\n";
+      } else {
+        if (e.isOption) {
+          out << "    t.make_zero = +[]() -> std::shared_ptr<void> {\n"
+              << "      if constexpr (std::is_default_constructible_v<_CleanT>) {\n"
+              << "        auto sp = std::make_shared<_CleanT>();\n"
+              << "        sp->kind = std__VariantKind::None;\n"
+              << "        return sp;\n"
+              << "      } else { return nullptr; }\n"
+              << "    };\n";
+        } else if (e.isString) {
+          out << "    t.make_zero = +[]() -> std::shared_ptr<void> {\n"
+              << "      auto sp = std::make_shared<String>();\n"
+              << "      sp->capacity = 39u;\n"
+              << "      sp->length = 0u;\n"
+              << "      sp->storage.sso[0] = '\\0';\n"
+              << "      return sp;\n"
+              << "    };\n";
+        } else {
+          out << "    t.make_zero = +[]() -> std::shared_ptr<void> {\n"
+              << "      if constexpr (std::is_default_constructible_v<_CleanT>) {\n"
+              << "        return std::make_shared<_CleanT>();\n"
+              << "      } else { return nullptr; }\n"
+              << "    };\n";
+        }
+        out << "    t.clone_ptr = +[](const void* _src) -> std::shared_ptr<void> {\n"
+            << "      if (!_src) return nullptr;\n"
+            << "      if constexpr (std::is_copy_constructible_v<_CleanT>) {\n"
+            << "        return std::make_shared<_CleanT>(*static_cast<const _CleanT*>(_src));\n"
+            << "      } else { return nullptr; }\n"
+            << "    };\n"
+            << "    t.assign_ptr = +[](void* _dst, const void* _src) -> bool {\n"
+            << "      if (!_dst || !_src) return false;\n"
+            << "      if constexpr (std::is_copy_assignable_v<_CleanT>) {\n"
+            << "        *static_cast<_CleanT*>(_dst) = *static_cast<const _CleanT*>(_src);\n"
+            << "        return true;\n"
+            << "      } else { return false; }\n"
+            << "    };\n"
+            << "    t.equals_ptr = +[](const void* _a, const void* _b) -> bool {\n"
+            << "      if (!_a || !_b) return false;\n"
+            << "      if constexpr (is_eq_comparable_v<_CleanT>) {\n"
+            << "        return glang::deep_equal(*static_cast<const _CleanT*>(_a), *static_cast<const _CleanT*>(_b));\n"
+            << "      } else { return false; }\n"
+            << "    };\n";
+      }
+
+      if (e.isBool) {
+        out << "    t.get_bool = +[](const void* _p) -> bool { return _p ? *static_cast<const bool*>(_p) : false; };\n"
+            << "    t.set_bool = +[](void* _p, bool _v) -> bool { if (!_p) return false; *static_cast<bool*>(_p) = _v; return true; };\n";
+      }
+      if (e.isSignedInt || e.isUnsignedInt) {
+        out << "    t.get_int = +[](const void* _p) -> long long { return _p ? static_cast<long long>(*static_cast<const _CleanT*>(_p)) : 0LL; };\n"
+            << "    t.set_int = +[](void* _p, long long _v) -> bool { if (!_p) return false; *static_cast<_CleanT*>(_p) = static_cast<_CleanT>(_v); return true; };\n"
+            << "    t.get_uint = +[](const void* _p) -> unsigned long long { return _p ? static_cast<unsigned long long>(*static_cast<const _CleanT*>(_p)) : 0ULL; };\n"
+            << "    t.set_uint = +[](void* _p, unsigned long long _v) -> bool { if (!_p) return false; *static_cast<_CleanT*>(_p) = static_cast<_CleanT>(_v); return true; };\n";
+      }
+      if (e.isFloat) {
+        out << "    t.get_float = +[](const void* _p) -> double { return _p ? static_cast<double>(*static_cast<const _CleanT*>(_p)) : 0.0; };\n"
+            << "    t.set_float = +[](void* _p, double _v) -> bool { if (!_p) return false; *static_cast<_CleanT*>(_p) = static_cast<_CleanT>(_v); return true; };\n";
+      }
+      if (e.isString) {
+        out << "    t.get_str = +[](const void* _p) -> const char* {\n"
+            << "      const auto* s = static_cast<const String*>(_p);\n"
+            << "      if (!s) return \"\";\n"
+            << "      return (s->capacity > 39u && s->storage.buffer) ? s->storage.buffer.get() : s->storage.sso;\n"
+            << "    };\n"
+            << "    t.set_str = +[](void* _p, const char* _v) -> bool {\n"
+            << "      if (!_p) return false;\n"
+            << "      String tmp{};\n"
+            << "      std::size_t n = _v ? std::strlen(_v) : 0;\n"
+            << "      if (n <= 39u) {\n"
+            << "        tmp.capacity = 39u;\n"
+            << "        tmp.length = static_cast<unsigned int>(n);\n"
+            << "        if (n > 0) std::memcpy(tmp.storage.sso, _v, n);\n"
+            << "        tmp.storage.sso[n] = '\\0';\n"
+            << "      } else {\n"
+            << "        char* buf = new char[n + 1];\n"
+            << "        std::memcpy(buf, _v, n);\n"
+            << "        buf[n] = '\\0';\n"
+            << "        std::construct_at(&tmp.storage.buffer, std::shared_ptr<char>(buf, [](char* x) { delete[] x; }));\n"
+            << "        tmp.capacity = static_cast<unsigned int>(n);\n"
+            << "        tmp.length = static_cast<unsigned int>(n);\n"
+            << "      }\n"
+            << "      *static_cast<String*>(_p) = tmp;\n"
+            << "      return true;\n"
+            << "    };\n";
+      } else if (e.isCStr) {
+        out << "    t.get_str = +[](const void* _p) -> const char* {\n"
+            << "      if (!_p) return \"\";\n"
+            << "      const char* s = *static_cast<const char* const*>(_p);\n"
+            << "      return s ? s : \"\";\n"
+            << "    };\n"
+            << "    t.set_str = +[](void* _p, const char* _v) -> bool {\n"
+            << "      if (!_p) return false;\n"
+            << "      const char** dst = const_cast<const char**>(static_cast<const char* const*>(_p));\n"
+            << "      if (!_v) { *dst = nullptr; return true; }\n"
+            << "      std::size_t n = std::strlen(_v);\n"
+            << "      char* buf = new char[n + 1];\n"
+            << "      std::memcpy(buf, _v, n + 1);\n"
+            << "      *dst = buf;\n"
+            << "      return true;\n"
+            << "    };\n";
+      }
+      if (e.isPointer) {
+        out << "    t.deref_ptr = +[](void* _p) -> void* {\n"
+            << "      if (!_p) return nullptr;\n"
+            << "      if constexpr (std::is_pointer_v<_CleanT> && !std::is_function_v<std::remove_pointer_t<_CleanT>>) {\n"
+            << "        return const_cast<void*>(static_cast<const void*>(*static_cast<const _CleanT*>(_p)));\n"
+            << "      } else { return nullptr; }\n"
+            << "    };\n";
+      }
+      if (e.isSlice && !e.elemCppType.empty()) {
+        out << "    t.seq_len = +[](const void* _p) -> int { return _p ? static_cast<const " << e.cppType << "*>(_p)->length : 0; };\n"
+            << "    t.seq_elem_ptr = +[](void* _p, int idx) -> void* {\n"
+            << "      auto* s = static_cast<" << e.cppType << "*>(_p);\n"
+            << "      if (!s || !s->data || idx < 0 || idx >= s->length) return nullptr;\n"
+            << "      return const_cast<void*>(static_cast<const void*>(s->data + idx));\n"
+            << "    };\n"
+            << "    t.seq_append = +[](void* _p, const void* _elem) -> bool {\n"
+            << "      auto* s = static_cast<" << e.cppType << "*>(_p);\n"
+            << "      if (!s) return false;\n"
+            << "      using Elem = std::remove_const_t<" << e.elemCppType << ">;\n"
+            << "      if constexpr (std::is_default_constructible_v<Elem> && std::is_copy_assignable_v<Elem>) {\n"
+            << "        Elem* buf = new Elem[s->length + 1]();\n"
+            << "        for (int idx = 0; idx < s->length; ++idx) buf[idx] = s->data[idx];\n"
+            << "        if (_elem) buf[s->length] = *static_cast<const Elem*>(_elem);\n"
+            << "        s->data = buf;\n"
+            << "        s->length = s->length + 1;\n"
+            << "        return true;\n"
+            << "      } else { return false; }\n"
+            << "    };\n"
+            << "    t.seq_resize = +[](void* _p, int n) -> bool {\n"
+            << "      auto* s = static_cast<" << e.cppType << "*>(_p);\n"
+            << "      if (!s || n < 0) return false;\n"
+            << "      using Elem = std::remove_const_t<" << e.elemCppType << ">;\n"
+            << "      if constexpr (std::is_default_constructible_v<Elem> && std::is_copy_assignable_v<Elem>) {\n"
+            << "        Elem* buf = (n > 0) ? new Elem[n]() : nullptr;\n"
+            << "        int copyCount = (s->length < n) ? s->length : n;\n"
+            << "        for (int idx = 0; idx < copyCount; ++idx) buf[idx] = s->data[idx];\n"
+            << "        s->data = buf;\n"
+            << "        s->length = n;\n"
+            << "        return true;\n"
+            << "      } else { return false; }\n"
+            << "    };\n";
+      }
+      if (e.isList && !e.elemCppType.empty()) {
+        out << "    t.seq_len = +[](const void* _p) -> int { return _p ? static_cast<const " << e.cppType << "*>(_p)->length : 0; };\n"
+            << "    t.seq_elem_ptr = +[](void* _p, int idx) -> void* {\n"
+            << "      auto* l = static_cast<" << e.cppType << "*>(_p);\n"
+            << "      if (!l || !l->storage || idx < 0 || idx >= l->length) return nullptr;\n"
+            << "      return const_cast<void*>(static_cast<const void*>(l->storage.get() + idx));\n"
+            << "    };\n"
+            << "    t.seq_append = +[](void* _p, const void* _elem) -> bool {\n"
+            << "      auto* l = static_cast<" << e.cppType << "*>(_p);\n"
+            << "      if (!l) return false;\n"
+            << "      using Elem = std::remove_const_t<" << e.elemCppType << ">;\n"
+            << "      if constexpr (std::is_default_constructible_v<Elem> && std::is_copy_assignable_v<Elem>) {\n"
+            << "        if (l->length >= l->capacity) {\n"
+            << "          int nextCap = l->capacity > 0 ? l->capacity * 2 : 8;\n"
+            << "          Elem* buf = new Elem[nextCap]();\n"
+            << "          if (l->storage) {\n"
+            << "            for (int idx = 0; idx < l->length; ++idx) buf[idx] = l->storage.get()[idx];\n"
+            << "          }\n"
+            << "          l->storage = std::shared_ptr<Elem>(buf, [](Elem* x) { delete[] x; });\n"
+            << "          l->capacity = nextCap;\n"
+            << "        }\n"
+            << "        if (_elem) l->storage.get()[l->length] = *static_cast<const Elem*>(_elem);\n"
+            << "        l->length = l->length + 1;\n"
+            << "        return true;\n"
+            << "      } else { return false; }\n"
+            << "    };\n"
+            << "    t.seq_resize = +[](void* _p, int n) -> bool {\n"
+            << "      auto* l = static_cast<" << e.cppType << "*>(_p);\n"
+            << "      if (!l || n < 0) return false;\n"
+            << "      using Elem = std::remove_const_t<" << e.elemCppType << ">;\n"
+            << "      if constexpr (std::is_default_constructible_v<Elem> && std::is_copy_assignable_v<Elem>) {\n"
+            << "        if (n > l->capacity) {\n"
+            << "          Elem* buf = new Elem[n]();\n"
+            << "          if (l->storage) {\n"
+            << "            for (int idx = 0; idx < l->length; ++idx) buf[idx] = l->storage.get()[idx];\n"
+            << "          }\n"
+            << "          l->storage = std::shared_ptr<Elem>(buf, [](Elem* x) { delete[] x; });\n"
+            << "          l->capacity = n;\n"
+            << "        }\n"
+            << "        l->length = n;\n"
+            << "        return true;\n"
+            << "      } else { return false; }\n"
+            << "    };\n";
+      }
+      if (e.isRef && !e.elemCppType.empty()) {
+        out << "    t.ref_is_null = +[](const void* _p) -> bool { return !_p || !(*static_cast<const " << e.cppType << "*>(_p)); };\n"
+            << "    t.deref_ptr = +[](void* _p) -> void* {\n"
+            << "      if (!_p) return nullptr;\n"
+            << "      auto& r = *static_cast<" << e.cppType << "*>(_p);\n"
+            << "      return const_cast<void*>(static_cast<const void*>(r.get()));\n"
+            << "    };\n"
+            << "    t.ref_alloc = +[](void* _p) -> bool {\n"
+            << "      if (!_p) return false;\n"
+            << "      auto& r = *static_cast<" << e.cppType << "*>(_p);\n"
+            << "      using Elem = std::remove_const_t<" << e.elemCppType << ">;\n"
+            << "      if constexpr (!std::is_void_v<Elem> && std::is_default_constructible_v<Elem>) {\n"
+            << "        if (!r) r = std::make_shared<Elem>();\n"
+            << "        return static_cast<bool>(r);\n"
+            << "      } else { return false; }\n"
+            << "    };\n";
+      }
+      if (e.isOption && !e.elemCppType.empty()) {
+        out << "    t.opt_is_some = +[](const void* _p) -> bool { return _p && static_cast<const " << e.cppType << "*>(_p)->kind == std__VariantKind::Some; };\n"
+            << "    t.opt_val_ptr = +[](void* _p) -> void* {\n"
+            << "      if (!_p) return nullptr;\n"
+            << "      auto* o = static_cast<" << e.cppType << "*>(_p);\n"
+            << "      return o->kind == std__VariantKind::Some ? static_cast<void*>(&o->value) : nullptr;\n"
+            << "    };\n"
+            << "    t.opt_set_some = +[](void* _p, const void* _v) -> bool {\n"
+            << "      if (!_p) return false;\n"
+            << "      auto* o = static_cast<" << e.cppType << "*>(_p);\n"
+            << "      using Elem = std::remove_const_t<" << e.elemCppType << ">;\n"
+            << "      if constexpr (std::is_copy_assignable_v<Elem>) {\n"
+            << "        o->kind = std__VariantKind::Some;\n"
+            << "        if (_v) o->value = *static_cast<const Elem*>(_v);\n"
+            << "        return true;\n"
+            << "      } else { return false; }\n"
+            << "    };\n"
+            << "    t.opt_set_none = +[](void* _p) -> bool {\n"
+            << "      if (!_p) return false;\n"
+            << "      auto* o = static_cast<" << e.cppType << "*>(_p);\n"
+            << "      o->kind = std__VariantKind::None;\n"
+            << "      using Elem = std::remove_const_t<" << e.elemCppType << ">;\n"
+            << "      if constexpr (std::is_default_constructible_v<Elem> && std::is_copy_assignable_v<Elem>) {\n"
+            << "        o->value = Elem{};\n"
+            << "      }\n"
+            << "      return true;\n"
+            << "    };\n";
+      }
+      if (e.isEnum) {
+        out << "    t.enum_get = +[](const void* _p) -> long long { return _p ? static_cast<long long>(*static_cast<const " << e.cppType << "*>(_p)) : 0LL; };\n"
+            << "    t.enum_set = +[](void* _p, long long _v) -> bool { if (!_p) return false; *static_cast<" << e.cppType << "*>(_p) = static_cast<" << e.cppType << ">(_v); return true; };\n"
+            << "    t.get_str = +[](const void* _p) -> const char* {\n"
+            << "      if (!_p) return \"\";\n"
+            << "      long long v = static_cast<long long>(*static_cast<const " << e.cppType << "*>(_p));\n"
+            << "      for (const auto& entry : " << tIdx << ".enum_entries) {\n"
+            << "        if (entry.value == v) return entry.name;\n"
+            << "      }\n"
+            << "      return \"\";\n"
+            << "    };\n"
+            << "    t.set_str = +[](void* _p, const char* _s) -> bool {\n"
+            << "      if (!_p || !_s) return false;\n"
+            << "      for (const auto& entry : " << tIdx << ".enum_entries) {\n"
+            << "        if (std::strcmp(entry.name, _s) == 0) {\n"
+            << "          *static_cast<" << e.cppType << "*>(_p) = static_cast<" << e.cppType << ">(entry.value);\n"
+            << "          return true;\n"
+            << "        }\n"
+            << "      }\n"
+            << "      return false;\n"
+            << "    };\n";
+      }
+      if (e.isMap && !e.mapCppType.empty()) {
+        out << "    using _MapKeyT = std::remove_const_t<" << e.keyCppType << ">;\n"
+            << "    t.map_len = +[](const void* _p) -> int { return _p ? static_cast<int>(static_cast<const " << e.mapCppType << "*>(_p)->size()) : 0; };\n"
+            << "    t.map_snapshot = +[](void* _p) -> std::shared_ptr<void> {\n"
+            << "      auto snap = std::make_shared<MapSnapshot>();\n"
+            << "      if (_p) {\n"
+            << "        for (auto& kv : *static_cast<" << e.mapCppType << "*>(_p)) {\n"
+            << "          std::shared_ptr<void> kOwn;\n"
+            << "          if constexpr (std::is_copy_constructible_v<_MapKeyT>) {\n"
+            << "            kOwn = std::make_shared<_MapKeyT>(kv.first);\n"
+            << "          }\n"
+            << "          snap->entries.push_back({kOwn, kOwn ? kOwn.get() : nullptr, static_cast<void*>(&kv.second)});\n"
+            << "        }\n"
+            << "      }\n"
+            << "      return snap;\n"
+            << "    };\n"
+            << "    t.map_lookup = +[](void* _p, const void* _k) -> void* {\n"
+            << "      if (!_p || !_k) return nullptr;\n"
+            << "      auto* m = static_cast<" << e.mapCppType << "*>(_p);\n"
+            << "      auto it = m->find(*static_cast<const _MapKeyT*>(_k));\n"
+            << "      return it == m->end() ? nullptr : static_cast<void*>(&it->second);\n"
+            << "    };\n"
+            << "    t.map_set = +[](void* _p, const void* _k, const void* _v) -> bool {\n"
+            << "      if (!_p || !_k || !_v) return false;\n"
+            << "      using V = std::remove_const_t<" << e.elemCppType << ">;\n"
+            << "      if constexpr (std::is_copy_constructible_v<_MapKeyT> && std::is_copy_assignable_v<V> && std::is_copy_constructible_v<V>) {\n"
+            << "        static_cast<" << e.mapCppType << "*>(_p)->insert_or_assign(*static_cast<const _MapKeyT*>(_k), *static_cast<const V*>(_v));\n"
+            << "        return true;\n"
+            << "      } else { return false; }\n"
+            << "    };\n"
+            << "    t.map_delete = +[](void* _p, const void* _k) -> bool {\n"
+            << "      if (!_p || !_k) return false;\n"
+            << "      return static_cast<" << e.mapCppType << "*>(_p)->erase(*static_cast<const _MapKeyT*>(_k)) > 0;\n"
+            << "    };\n";
+      }
+    }
+
+    out << "  }\n";
+  }
+
+  out << "}\n"
+      << "inline const TypeInfo& get_rtti(std::uint64_t id) {\n"
+      << "  _init_rtti();\n"
+      << "  if (id >= " << count << "ULL) return _rtti_table[0];\n"
+      << "  return _rtti_table[id];\n"
+      << "}\n"
+      << "inline std::uint64_t type_count() { _init_rtti(); return " << (count > 0 ? count - 1 : 0) << "ULL; }\n"
+      << "inline std::uint64_t type_id_at(int idx) {\n"
+      << "  _init_rtti();\n"
+      << "  if (idx < 0 || static_cast<std::size_t>(idx + 1) >= " << count << "ULL) return 0ULL;\n"
+      << "  return static_cast<std::uint64_t>(idx + 1);\n"
+      << "}\n"
+      << "inline const char* field_name(std::uint64_t id, int idx) {\n"
+      << "  const auto& t = get_rtti(id);\n"
+      << "  if (idx < 0 || static_cast<std::size_t>(idx) >= t.fields.size()) return \"\";\n"
+      << "  return t.fields[idx].name;\n"
+      << "}\n"
+      << "inline std::uint64_t field_type(std::uint64_t id, int idx) {\n"
+      << "  const auto& t = get_rtti(id);\n"
+      << "  if (idx < 0 || static_cast<std::size_t>(idx) >= t.fields.size()) return 0ULL;\n"
+      << "  return t.fields[idx].type_id;\n"
+      << "}\n"
+      << "inline std::uint64_t field_offset(std::uint64_t id, int idx) {\n"
+      << "  const auto& t = get_rtti(id);\n"
+      << "  if (idx < 0 || static_cast<std::size_t>(idx) >= t.fields.size()) return 0ULL;\n"
+      << "  return t.fields[idx].offset;\n"
+      << "}\n"
+      << "inline bool field_is_const(std::uint64_t id, int idx) {\n"
+      << "  const auto& t = get_rtti(id);\n"
+      << "  if (idx < 0 || static_cast<std::size_t>(idx) >= t.fields.size()) return false;\n"
+      << "  return t.fields[idx].is_const;\n"
+      << "}\n"
+      << "inline const char* enum_name(std::uint64_t id, int idx) {\n"
+      << "  const auto& t = get_rtti(id);\n"
+      << "  if (idx < 0 || static_cast<std::size_t>(idx) >= t.enum_entries.size()) return \"\";\n"
+      << "  return t.enum_entries[idx].name;\n"
+      << "}\n"
+      << "inline long long enum_value(std::uint64_t id, int idx) {\n"
+      << "  const auto& t = get_rtti(id);\n"
+      << "  if (idx < 0 || static_cast<std::size_t>(idx) >= t.enum_entries.size()) return 0LL;\n"
+      << "  return t.enum_entries[idx].value;\n"
+      << "}\n"
+      << "inline std::uint64_t param_type(std::uint64_t id, int idx) {\n"
+      << "  const auto& t = get_rtti(id);\n"
+      << "  if (idx < 0 || static_cast<std::size_t>(idx) >= t.param_type_ids.size()) return 0ULL;\n"
+      << "  return t.param_type_ids[idx];\n"
+      << "}\n"
+      << "inline std::shared_ptr<void> make_zero(std::uint64_t id) {\n"
+      << "  const auto& t = get_rtti(id);\n"
+      << "  return t.make_zero ? t.make_zero() : nullptr;\n"
+      << "}\n"
+      << "inline std::shared_ptr<void> clone_ptr(std::uint64_t id, const void* ptr) {\n"
+      << "  const auto& t = get_rtti(id);\n"
+      << "  return (t.clone_ptr && ptr) ? t.clone_ptr(ptr) : nullptr;\n"
+      << "}\n"
+      << "inline bool assign_ptr(std::uint64_t id, void* dst, const void* src) {\n"
+      << "  const auto& t = get_rtti(id);\n"
+      << "  if (t.is_const) return false;\n"
+      << "  return (t.assign_ptr && dst && src) ? t.assign_ptr(dst, src) : false;\n"
+      << "}\n"
+      << "inline bool equals_ptr(std::uint64_t id, const void* a, const void* b) {\n"
+      << "  const auto& t = get_rtti(id);\n"
+      << "  return (t.equals_ptr && a && b) ? t.equals_ptr(a, b) : false;\n"
+      << "}\n"
+      << "inline bool get_bool(std::uint64_t id, const void* p) { const auto& t = get_rtti(id); return (t.get_bool && p) ? t.get_bool(p) : false; }\n"
+      << "inline bool set_bool(std::uint64_t id, void* p, bool v) { const auto& t = get_rtti(id); return (!t.is_const && t.set_bool && p) ? t.set_bool(p, v) : false; }\n"
+      << "inline long long get_int(std::uint64_t id, const void* p) { const auto& t = get_rtti(id); return (t.get_int && p) ? t.get_int(p) : 0LL; }\n"
+      << "inline bool set_int(std::uint64_t id, void* p, long long v) { const auto& t = get_rtti(id); return (!t.is_const && t.set_int && p) ? t.set_int(p, v) : false; }\n"
+      << "inline unsigned long long get_uint(std::uint64_t id, const void* p) { const auto& t = get_rtti(id); return (t.get_uint && p) ? t.get_uint(p) : 0ULL; }\n"
+      << "inline bool set_uint(std::uint64_t id, void* p, unsigned long long v) { const auto& t = get_rtti(id); return (!t.is_const && t.set_uint && p) ? t.set_uint(p, v) : false; }\n"
+      << "inline double get_float(std::uint64_t id, const void* p) { const auto& t = get_rtti(id); return (t.get_float && p) ? t.get_float(p) : 0.0; }\n"
+      << "inline bool set_float(std::uint64_t id, void* p, double v) { const auto& t = get_rtti(id); return (!t.is_const && t.set_float && p) ? t.set_float(p, v) : false; }\n"
+      << "inline const char* get_str(std::uint64_t id, const void* p) { const auto& t = get_rtti(id); return (t.get_str && p) ? t.get_str(p) : \"\"; }\n"
+      << "inline bool set_str(std::uint64_t id, void* p, const char* v) { const auto& t = get_rtti(id); return (!t.is_const && t.set_str && p) ? t.set_str(p, v) : false; }\n"
+      << "inline void* field_ptr(std::uint64_t id, void* p, int idx) {\n"
+      << "  const auto& t = get_rtti(id);\n"
+      << "  if (!p || idx < 0 || static_cast<std::size_t>(idx) >= t.fields.size()) return nullptr;\n"
+      << "  return t.fields[idx].get_ptr ? t.fields[idx].get_ptr(p) : nullptr;\n"
+      << "}\n"
+      << "inline int seq_len(std::uint64_t id, const void* p) { const auto& t = get_rtti(id); return (t.seq_len && p) ? t.seq_len(p) : 0; }\n"
+      << "inline void* seq_elem_ptr(std::uint64_t id, void* p, int idx) { const auto& t = get_rtti(id); return (t.seq_elem_ptr && p) ? t.seq_elem_ptr(p, idx) : nullptr; }\n"
+      << "inline bool seq_append(std::uint64_t id, void* p, const void* e) { const auto& t = get_rtti(id); return (!t.is_const && t.seq_append && p) ? t.seq_append(p, e) : false; }\n"
+      << "inline bool seq_resize(std::uint64_t id, void* p, int n) { const auto& t = get_rtti(id); return (!t.is_const && t.seq_resize && p) ? t.seq_resize(p, n) : false; }\n"
+      << "inline void* deref_ptr(std::uint64_t id, void* p) { const auto& t = get_rtti(id); return (t.deref_ptr && p) ? t.deref_ptr(p) : nullptr; }\n"
+      << "inline bool ref_is_null(std::uint64_t id, const void* p) { const auto& t = get_rtti(id); return (t.ref_is_null && p) ? t.ref_is_null(p) : true; }\n"
+      << "inline bool ref_alloc(std::uint64_t id, void* p) { const auto& t = get_rtti(id); return (!t.is_const && t.ref_alloc && p) ? t.ref_alloc(p) : false; }\n"
+      << "inline bool opt_is_some(std::uint64_t id, const void* p) { const auto& t = get_rtti(id); return (t.opt_is_some && p) ? t.opt_is_some(p) : false; }\n"
+      << "inline void* opt_val_ptr(std::uint64_t id, void* p) { const auto& t = get_rtti(id); return (t.opt_val_ptr && p) ? t.opt_val_ptr(p) : nullptr; }\n"
+      << "inline bool opt_set_some(std::uint64_t id, void* p, const void* v) { const auto& t = get_rtti(id); return (!t.is_const && t.opt_set_some && p) ? t.opt_set_some(p, v) : false; }\n"
+      << "inline bool opt_set_none(std::uint64_t id, void* p) { const auto& t = get_rtti(id); return (!t.is_const && t.opt_set_none && p) ? t.opt_set_none(p) : false; }\n"
+      << "inline long long enum_get(std::uint64_t id, const void* p) { const auto& t = get_rtti(id); return (t.enum_get && p) ? t.enum_get(p) : 0LL; }\n"
+      << "inline bool enum_set(std::uint64_t id, void* p, long long v) { const auto& t = get_rtti(id); return (!t.is_const && t.enum_set && p) ? t.enum_set(p, v) : false; }\n"
+      << "inline int map_len(std::uint64_t id, const void* p) { const auto& t = get_rtti(id); return (t.map_len && p) ? t.map_len(p) : 0; }\n"
+      << "inline std::shared_ptr<void> map_snapshot(std::uint64_t id, void* p) { const auto& t = get_rtti(id); return (t.map_snapshot && p) ? t.map_snapshot(p) : nullptr; }\n"
+      << "inline int map_snapshot_len(const std::shared_ptr<void>& snap) {\n"
+      << "  if (!snap) return 0;\n"
+      << "  return static_cast<int>(static_cast<const MapSnapshot*>(snap.get())->entries.size());\n"
+      << "}\n"
+      << "inline void* map_snapshot_key(const std::shared_ptr<void>& snap, int idx) {\n"
+      << "  if (!snap) return nullptr;\n"
+      << "  const auto& entries = static_cast<const MapSnapshot*>(snap.get())->entries;\n"
+      << "  if (idx < 0 || static_cast<std::size_t>(idx) >= entries.size()) return nullptr;\n"
+      << "  return entries[idx].key_ptr;\n"
+      << "}\n"
+      << "inline void* map_snapshot_val(const std::shared_ptr<void>& snap, int idx) {\n"
+      << "  if (!snap) return nullptr;\n"
+      << "  const auto& entries = static_cast<const MapSnapshot*>(snap.get())->entries;\n"
+      << "  if (idx < 0 || static_cast<std::size_t>(idx) >= entries.size()) return nullptr;\n"
+      << "  return entries[idx].val_ptr;\n"
+      << "}\n"
+      << "inline void* map_lookup(std::uint64_t id, void* p, const void* k) { const auto& t = get_rtti(id); return (t.map_lookup && p && k) ? t.map_lookup(p, k) : nullptr; }\n"
+      << "inline bool map_set(std::uint64_t id, void* p, const void* k, const void* v) { const auto& t = get_rtti(id); return (!t.is_const && t.map_set && p && k && v) ? t.map_set(p, k, v) : false; }\n"
+      << "inline bool map_delete(std::uint64_t id, void* p, const void* k) { const auto& t = get_rtti(id); return (!t.is_const && t.map_delete && p && k) ? t.map_delete(p, k) : false; }\n"
+      << "}\n\n";
 }
 
 }  // namespace Glang

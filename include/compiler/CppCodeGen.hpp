@@ -82,7 +82,71 @@ class CppCodeGen {
       m_structDeclByCppName;
   std::unordered_map<std::string, std::shared_ptr<UnionDeclAST>>
       m_unionDeclByCppName;
+  std::unordered_map<std::string, std::shared_ptr<EnumDeclAST>>
+      m_enumDeclByCppName;
   std::unordered_map<const ExprAST*, std::string> m_addressOfTemporaries;
+
+  struct RttiFieldMeta {
+    std::string name;
+    std::string cppName;
+    std::size_t typeId{0};
+    bool isConst{false};
+    bool isTuple{false};
+    int tupleIndex{0};
+  };
+  struct RttiEnumMeta {
+    std::string name;
+    long long value{0};
+  };
+  struct RttiTypeEntry {
+    std::size_t id{0};
+    int kind{0};
+    std::string name;
+    std::string fullName;
+    std::string cppType;
+    std::string elemCppType;
+    std::string keyCppType;
+    std::string mapCppType;
+    bool isConst{false};
+    bool isVoid{false};
+    bool isNull{false};
+    bool isBool{false};
+    bool isSignedInt{false};
+    bool isUnsignedInt{false};
+    bool isFloat{false};
+    bool isString{false};
+    bool isCStr{false};
+    bool isPointer{false};
+    bool isArray{false};
+    bool isSlice{false};
+    bool isList{false};
+    bool isRef{false};
+    bool isOption{false};
+    bool isMap{false};
+    bool isTuple{false};
+    bool isStruct{false};
+    bool isUnion{false};
+    bool isEnum{false};
+    bool isFunction{false};
+    bool isFunctionPointer{false};
+    std::size_t elemTypeId{0};
+    std::size_t keyTypeId{0};
+    std::size_t unqualTypeId{0};
+    int arrayLen{0};
+    std::vector<RttiFieldMeta> fields;
+    std::vector<RttiEnumMeta> enumEntries;
+    std::vector<std::size_t> paramTypeIds;
+    std::size_t returnTypeId{0};
+  };
+  std::unordered_map<std::string, std::size_t> m_rttiIndexByKey;
+  std::vector<RttiTypeEntry> m_rttiEntries;
+  bool m_hasRuntimeReflection{false};
+
+  std::string rttiKey(TypePtr value) const;
+  std::string reflectTypeArgCpp(TypePtr value) const;
+  std::size_t registerRttiType(TypePtr value);
+  void emitReflectRuntimePreamble(std::ostringstream& out) const;
+  void emitReflectRuntimeTable(std::ostringstream& out) const;
 };
 
 }  // namespace Glang
