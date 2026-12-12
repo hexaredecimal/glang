@@ -215,9 +215,9 @@ private:
                                   TypePtr expectedType = nullptr);
     TypePtr checkNullLiteralExpr(std::shared_ptr<NullLiteralExprAST> expr);
     bool isCoreManagedType(TypePtr type) const;
-    bool isStdListType(TypePtr type) const;
-    bool isCoreLazyType(TypePtr type) const;
-    bool isCoreWeakType(TypePtr type) const;
+    bool canConvertArrayLiteralToContainer(std::shared_ptr<ArrayLiteralExprAST> arrLit,
+                                           TypePtr targetType);
+    bool tryRewriteArrayLiteralToContainer(ExprPtr& expr, TypePtr targetType);
     std::string qualifyImportedFunctionName(const FunctionDeclAST& function,
                                             const std::string& name) const;
 
@@ -247,7 +247,6 @@ private:
     bool m_hasReturnStmt{false};
     int m_loopDepth{0};
     bool m_disallowCustomOperators{false};
-    bool m_inAsyncFunction{false};
 
     // Note:  Template definitions for instantiation
     std::map<std::string, std::shared_ptr<StructDeclAST>> m_allStructDecls;

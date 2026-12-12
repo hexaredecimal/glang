@@ -1,5 +1,6 @@
 #include <filesystem>
 #include <fstream>
+#include <chrono>
 #include <cstdlib>
 #include <iostream>
 #include <sstream>
@@ -9,7 +10,7 @@
 
 #include "args/args.hpp"
 #include "compiler/LSPServer.hpp"
-#include "compiler/CppCodeGen.hpp"
+#include "compiler/GoCodeGen.hpp"
 #include "compiler/Lexer.hpp"
 #include "compiler/Parser.hpp"
 #include "compiler/TypeChecker.hpp"
@@ -24,7 +25,7 @@
 
 using namespace Glang;
 
-bool write_cpp(const std::string& path, const std::string& source) {
+bool write_source(const std::string& path, const std::string& source) {
   std::ofstream outFile(path);
   if (!outFile.is_open()) {
     std::cerr << "error: failed to write to file `" << path << "`" << std::endl;
@@ -125,15 +126,14 @@ bool compile(std::string& filePath, std::string targetOutPath,
   TypeChecker typeChecker;
   TypeCheckResult checkResult = typeChecker.check(ast);
 
-  CppCodeGen codeGen;
-  std::string cppCode;
+  GoCodeGen codeGen;
+  std::string goCode;
 
   bool hasErrors =
       lexer.hasErrors() || parser.hasErrors() || checkResult.hasErrors();
 
   if (!hasErrors && ast) {
-    cppCode = codeGen.generate(checkResult.astNodesToCodeGen, ast->topStatements,
-                               checkResult.usedAttributes);
+    goCode = codeGen.generate(checkResult.astNodesToCodeGen, ast->topStatements);
     if (codeGen.hasErrors()) {
       hasErrors = true;
     }
@@ -189,18 +189,18 @@ bool compile(std::string& filePath, std::string targetOutPath,
     return false;
   }
 
-  if (cppCode.empty()) {
+  if (goCode.empty()) {
     return false;
   }
 
   if (printSource) {
-    std::cout << cppCode;
+    std::cout << goCode;
   } else {
     std::string outPath = targetOutPath;
     if (outPath.empty()) {
-      outPath = "output.cpp";
+      outPath = "output.go";
     }
-    return write_cpp(outPath, cppCode);
+    return write_source(outPath, goCode);
   }
   return true;
 }
@@ -208,23 +208,11 @@ bool compile(std::string& filePath, std::string targetOutPath,
 void build_file(args::Subparser& parser) {
   args::Positional<std::string> file(parser, "FILE", "Source file to build.");
 
-  args::Flag cpp(parser, "cpp", "Generate C++ source", {"cpp"});
+  args::Flag goSource(parser, "go", "Generate Go source", {"go"});
 
   args::ValueFlag<std::string> outfile(parser, "output",
                                        "Output file name or path",
                                        {'o', "output"});
-
-  args::ValueFlagList<std::string> libs_paths(
-      parser, "lib-path", "Add a library search directory.",
-      {'L', "lib-path"});
-
-  args::ValueFlagList<std::string> include_paths(
-      parser, "include-path", "Add a C++ header search directory.",
-      {'I', "include-path"});
-
-  args::ValueFlagList<std::string> lib_names(
-      parser, "lib", "Link with a library (without the -l prefix).",
-      {'l', "lib"});
 
   args::Flag _stdout(parser, "stdout", "Write to stdout", {"so"});
   parser.Parse();
@@ -232,44 +220,45 @@ void build_file(args::Subparser& parser) {
   if (file) {
     std::string& input_path = file.Get();
     const std::string outputPath =
-        outfile ? outfile.Get() : (cpp ? "output.cpp" : "output.exe");
-    if (cpp) {
+        outfile ? outfile.Get() : (goSource ? "output.go" : "output.exe");
+    if (goSource) {
       if (!compile(input_path, outputPath, _stdout.Get())) {
         std::exit(EXIT_FAILURE);
       }
+        if (!_stdout.Get()) {
+          Nob_Cmd format = {};
+          nob_cmd_append(&format, "go", "fmt", outputPath.c_str());
+          if (!nob_cmd_run(&format)) {
+            std::cerr << "error: failed to format generated Go source"
+                      << std::endl;
+            std::exit(EXIT_FAILURE);
+          }
+        }
       return;
     }
 
     std::filesystem::path binaryPath(outputPath);
-    std::filesystem::path cppPath(binaryPath);
-    cppPath.replace_extension(".cpp");
-    const std::string cppPathString = cppPath.string();
+    std::filesystem::path goPath(binaryPath);
+    goPath.replace_extension(".go");
+    const std::string goPathString = goPath.string();
     const std::string binaryPathString = binaryPath.string();
-    if (!compile(input_path, cppPathString, false)) {
+    if (!compile(input_path, goPathString, false)) {
+      std::exit(EXIT_FAILURE);
+    }
+
+    Nob_Cmd format = {};
+    nob_cmd_append(&format, "go", "fmt", goPathString.c_str());
+    if (!nob_cmd_run(&format)) {
+      std::cerr << "error: failed to format generated Go source" << std::endl;
       std::exit(EXIT_FAILURE);
     }
 
     Nob_Cmd cmd = {};
-    nob_cmd_append(&cmd, "g++", "-std=c++26", "-ggdb","-Wno-write-strings", "-Wno-attributes", "-fpermissive",
-                   cppPathString.c_str(), "-o", binaryPathString.c_str());
-    std::vector<std::string> linkerFlags;
-    linkerFlags.reserve(include_paths.Get().size() + libs_paths.Get().size() +
-                        lib_names.Get().size());
-    for (const auto& path : include_paths.Get()) {
-      linkerFlags.push_back("-I" + path);
-    }
-    for (const auto& path : libs_paths.Get()) {
-      linkerFlags.push_back("-L" + path);
-    }
-    for (const auto& name : lib_names.Get()) {
-      linkerFlags.push_back("-l" + name);
-    }
-    for (const auto& linkerFlag : linkerFlags) {
-      nob_cmd_append(&cmd, linkerFlag.c_str());
-    }
+    nob_cmd_append(&cmd, "go", "build", "-o", binaryPathString.c_str(),
+                   goPathString.c_str());
 
     if (!nob_cmd_run(&cmd)) {
-      std::cerr << "Error: failed to build final executable" << std::endl;
+      std::cerr << "error: failed to build Go executable" << std::endl;
       std::exit(EXIT_FAILURE);
     }
   } else
@@ -293,11 +282,45 @@ void run(args::Subparser& parser) {
     return;
   }
 
-  if (file)
-    std::cout << "Running " << args::get(file) << '\n';
-  else
-    std::cout << "Running project\n";
+  if (file) {
+    std::filesystem::path generatedPath =
+        std::filesystem::temp_directory_path() /
+        ("glang_run_" +
+         std::to_string(std::chrono::steady_clock::now()
+                            .time_since_epoch()
+                            .count()) +
+         ".go");
+    const std::string generatedSource = generatedPath.string();
+    if (!compile(args::get(file), generatedSource, false)) {
+      std::exit(EXIT_FAILURE);
+    }
 
+    Nob_Cmd format = {};
+    nob_cmd_append(&format, "go", "fmt", generatedSource.c_str());
+    if (!nob_cmd_run(&format)) {
+      std::cerr << "error: failed to format generated Go source" << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+
+    Nob_Cmd cmd = {};
+    nob_cmd_append(&cmd, "go", "run", generatedSource.c_str());
+    const bool runSucceeded = nob_cmd_run(&cmd);
+    std::error_code cleanupError;
+    std::filesystem::remove(generatedPath, cleanupError);
+    if (cleanupError) {
+      std::cerr << "error: failed to remove generated Go source `"
+                << generatedSource << "`: " << cleanupError.message()
+                << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+    if (!runSucceeded) {
+      std::cerr << "error: compiled Go program exited unsuccessfully"
+                << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+  } else {
+    std::cout << "Running project\n";
+  }
 }
 
 

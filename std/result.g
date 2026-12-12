@@ -1,101 +1,76 @@
-import std.variant;
+import std.prelude;
+import std.string;
 import std.panic;
 
-struct IResultU<T, E> {
+struct std::Ok<T> {
     T value;
-    E error;
 }
 
-struct std::Result<T, E> {
-    type ResultType = T;
-    type ErrorType = E; 
-
-    std::VariantKind kind;
-    IResultU<T, E> u;
+struct std::Err {
+    std::string message;
 }
 
-std::Result<T, E> create_result<T, E>(std::VariantKind kind) {
-    std::Result<T, E> r;
-    r.kind = kind;
-    return r;
+union std::Result<T> { std::Ok<T>, std::Err };
+
+type Result<T> = std::Result<T>;
+
+std::Result<T> std::ok<T>(T value) {
+    std::Result<T> result = std::Ok<T>{value: value};
+    return result;
 }
 
-type Result<T> = std::Result<T, const char*>; 
-
-Result<T> std::ok<T>(T v) {
-    auto r = create_result<T, const char*>(std::VariantKind::Ok);
-    r.u.value = v;
-    return r;
+std::Result<T> std::err<T>(std::string message) {
+    std::Result<T> result = std::Err{message: message};
+    return result;
 }
 
-Result<T> std::error<T>(const char* v) {
-    auto r =  create_result<T, const char*>(std::VariantKind::Err);
-    r.u.error = v;
-    return r;
+bool is_ok<T>(std::Result<T> value) =>
+    switch (value) {
+        case std::Ok<T>{} -> true
+        case std::Err{} -> false
+    };
+
+bool is_error<T>(std::Result<T> value) => !is_ok(value);
+
+T unwrap<T>(std::Result<T> value) {
+    return switch (value) {
+        case std::Ok<T> success -> success.value
+        case std::Err failure -> panic_value<T>(failure.message)
+    };
 }
 
-T unwrap<T>(Result<T> opt) {
-    if (opt.kind == std::VariantKind::Err) {
-        std::panic("Attempt to unwrap a result of std::error<T>()");
-    }
-    return opt.u.value;
+T unwrap_or<T>(std::Result<T> value, T fallback) {
+    return switch (value) {
+        case std::Ok<T> success -> success.value
+        case std::Err{} -> fallback
+    };
 }
 
-T unwrap_or<T>(Result<T> opt, T def) {
-    if (opt.kind == std::VariantKind::Err) {
-        return def;
-    }
-    return opt.u.value;
+T unwrap_or<T>(std::Result<T> value, T (*fallback)()) {
+    return switch (value) {
+        case std::Ok<T> success -> success.value
+        case std::Err{} -> fallback()
+    };
 }
 
-T unwrap_or<T>(Result<T> opt, VariantResultCallback<T> f) {
-    if (opt.kind == std::VariantKind::Err) {
-        return f();
-    }
-    return opt.u.value;
+std::string unwrap_error<T>(std::Result<T> value) {
+    return switch (value) {
+        case std::Ok<T> success -> panic_value<T>("Attempt to unwrap std::Ok")
+        case std::Err failure -> failure.message
+    };
 }
 
-(T, bool)  unwrap_safe<T>(Result<T> opt) {
-    if (opt.kind == std::VariantKind::Err) {
-        T def;
-        return (def, false);
-    }
-    return (opt.u.value, true);
+std::string unwrap_error<T>(std::Result<T> value, std::string fallback) {
+    return switch (value) {
+        case std::Ok<T> -> fallback
+        case std::Err failure -> failure.message
+    };
 }
 
-const char* unwrap_err<T>(Result<T> opt) {
-    if (opt.kind != std::VariantKind::Err) {
-        std::panic("Attempt to unwrap a result of std::error<T>()");
-    }
-    return opt.u.error;
+std::string unwrap_error<T>(std::Result<T> value, std::string (*fallback)()) {
+    return switch (value) {
+        case std::Ok<T> -> fallback
+        case std::Err failure -> failure.message
+    };
 }
 
-const char* unwrap_err_or<T>(Result<T> opt, T def) {
-    if (opt.kind == std::VariantKind::Err) {
-        return def;
-    }
-    return opt.u.error;
-}
-
-const char* unwrap_err_or<T>(Result<T> opt, VariantResultCallback<T> f) {
-    if (opt.kind == std::VariantKind::Err) {
-        return f();
-    }
-    return opt.u.error;
-}
-
-(const char*, bool)  unwrap_err_safe<T>(Result<T> opt) {
-    if (opt.kind == std::VariantKind::Err) {
-        return (nullptr, false);
-    }
-    return (opt.u.error, true);
-}
-
-bool is_ok<T>(Result<T> r) => r.kind == std::VariantKind::Ok;
-bool is_error<T>(Result<T> r) => r.kind == std::VariantKind::Err;
-
-[[postfix_operator]]
-T `?`<T>(Result<T> res) => res.unwrap(); 
-
-[[infix_operator]]
-T `??`<T>(Result<T> res, T def) => res.unwrap_or(def); 

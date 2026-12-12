@@ -185,7 +185,12 @@ bool Parser::parseGenericParamItem(
     }
     if (check(TokenKind::Identifier)) {
         std::string paramName = advance().lexeme;
-        if (allowPack && match(TokenKind::DotDotDot)) paramName += "...";
+        if (match(TokenKind::DotDotDot)) {
+            if (allowPack) {
+                error(previous().loc, "Generic variadic type packs (<T...>) are not supported");
+            }
+            return false;
+        }
         typeParams.push_back(paramName);
         return true;
     }
@@ -206,16 +211,12 @@ TypeASTPtr Parser::parseType() {
         }
         consume(TokenKind::RParen, "Expected ')' in type");
 
-        if (match(TokenKind::Arrow)) {
-            TypeASTPtr retType = parseType();
-            typeAst = std::make_shared<TypeASTNode>(loc, "function");
-            typeAst->isFunctionType = true;
-            typeAst->paramTypes = innerTypes;
-            typeAst->returnType = retType;
-        } else {
-            typeAst = std::make_shared<TypeASTNode>(loc, "tuple");
-            typeAst->isTuple = true;
-            typeAst->tupleElementTypes = innerTypes;
+        typeAst = std::make_shared<TypeASTNode>(loc, "tuple");
+        typeAst->isTuple = true;
+        typeAst->tupleElementTypes = innerTypes;
+        if (check(TokenKind::Arrow)) {
+            error(peek().loc,
+                  "Arrow-style function types are not supported; use a C-style function pointer");
         }
     } else {
         std::string name;
@@ -370,9 +371,18 @@ TypeASTPtr Parser::parseType() {
         consume(TokenKind::RParen, "Expected ')' in function pointer declaration");
         consume(TokenKind::LParen, "Expected '(' for function pointer parameters");
         std::vector<TypeASTPtr> fnParams;
+        bool isVariadic = false;
         while (!isAtEnd() && !check(TokenKind::RParen)) {
+            if (match(TokenKind::DotDotDot)) {
+                isVariadic = true;
+                break;
+            }
             fnParams.push_back(parseType());
             if (!match(TokenKind::Comma)) break;
+            if (check(TokenKind::RParen)) {
+                error(peek().loc, "Expected parameter type after ','");
+                break;
+            }
         }
 
         consume(TokenKind::RParen, "Expected ')' after function pointer parameters");
@@ -380,6 +390,7 @@ TypeASTPtr Parser::parseType() {
         auto fnPtrAst = std::make_shared<TypeASTNode>(fnLoc, "func_ptr");
         fnPtrAst->isFunctionType = true;
         fnPtrAst->isFunctionPointer = true;
+        fnPtrAst->isVariadic = isVariadic;
         fnPtrAst->returnType = typeAst;
         fnPtrAst->paramTypes = fnParams;
         fnPtrAst->declName = dName;
@@ -675,18 +686,19 @@ DeclPtr Parser::parseUnionDecl() {
   }
 
   consume(TokenKind::LBrace, "Expected '{' to start union body");
-  std::vector<StructField> fields;
+  std::vector<TypeASTPtr> variants;
 
   while (!isAtEnd() && !check(TokenKind::RBrace)) {
-    std::string fieldDoc = peek().leadingDoc;
-    TypeASTPtr fType = parseType();
-    Token fName = consume(TokenKind::Identifier, "Expected union field name");
-    consume(TokenKind::Semicolon, "Expected ';' after union field declaration");
-    fields.push_back({fName.lexeme, fType, fieldDoc});
+    TypeASTPtr vType = parseType();
+    if (vType) {
+      variants.push_back(std::move(vType));
+    }
+    if (!match(TokenKind::Comma)) break;
   }
 
   consume(TokenKind::RBrace, "Expected '}' after union body");
-  auto res = std::make_shared<UnionDeclAST>(loc, name, typeParams, fields);
+  match(TokenKind::Semicolon);
+  auto res = std::make_shared<UnionDeclAST>(loc, name, typeParams, std::move(variants));
   res->constParamTypes = std::move(constParamTypes);
   res->doc = declDoc;
   return res;
@@ -893,16 +905,6 @@ DeclPtr Parser::parseFunctionDecl(const std::vector<Attribute>& attributes) {
     funcName = currentName;
   }
 
-  // Parameters
-  std::vector<std::string> packTypeParamNames;
-  for (const auto& typeParam : typeParams) {
-    if (typeParam.size() > 3 &&
-        typeParam.compare(typeParam.size() - 3, 3, "...") == 0) {
-      packTypeParamNames.push_back(
-          typeParam.substr(0, typeParam.size() - 3));
-    }
-  }
-
   consume(TokenKind::LParen, "Expected '(' for function parameter list");
   std::vector<ParamDecl> params;
   while (!isAtEnd() && !check(TokenKind::RParen)) {
@@ -910,22 +912,11 @@ DeclPtr Parser::parseFunctionDecl(const std::vector<Attribute>& attributes) {
 
     TypeASTPtr pType = parseType();
     bool isVariadicParam = match(TokenKind::DotDotDot);
-    bool isPackParam = false;
-    if (isVariadicParam && pType && !pType->isPointer && !pType->isArray &&
-        !pType->isSlice && pType->templateArgs.empty() &&
-        std::find(packTypeParamNames.begin(), packTypeParamNames.end(),
-                  pType->name) != packTypeParamNames.end()) {
-      // `T... args` for a declared `T...` pack: the parameter's concrete type
-      // is a tuple of the trailing argument types.
-      isPackParam = true;
-      pType->name += "...";
-      isVariadicParam = false;
-    }
     if (isVariadicParam) {
       auto variadicType = std::make_shared<TypeASTNode>(
           pType ? pType->loc : peek().loc,
           pType ? (pType->name + "[]") : "auto[]");
-      variadicType->isArray = true;
+      variadicType->isSlice = true;
       variadicType->elementType = pType;
       pType = variadicType;
     }
@@ -942,7 +933,6 @@ DeclPtr Parser::parseFunctionDecl(const std::vector<Attribute>& attributes) {
       pName = pNameTok.lexeme;
     }
     params.push_back({pName, pType, isVariadicParam});
-    params.back().isPack = isPackParam;
     if (!match(TokenKind::Comma)) break;
   }
   consume(TokenKind::RParen, "Expected ')' after function parameters");
@@ -1065,6 +1055,16 @@ StmtPtr Parser::parseStatement() {
   if (check(TokenKind::Identifier) || isPrimitiveTypeKeyword(peek().kind) ||
       check(TokenKind::LParen)) {
     TypeASTPtr candidateType = parseType();
+    if (candidateType && !candidateType->declName.empty()) {
+      std::string varName = candidateType->declName;
+      ExprPtr initExpr = nullptr;
+      if (match(TokenKind::Assign)) {
+        initExpr = parseExpression();
+      }
+      match(TokenKind::Semicolon);
+      return std::make_shared<VarDeclStmtAST>(
+          loc, varName, candidateType, initExpr, candidateType->isConst);
+    }
     if (candidateType &&
         (check(TokenKind::Identifier) || isPrimitiveTypeKeyword(peek().kind))) {
       std::string varName;
@@ -1123,6 +1123,19 @@ StmtPtr Parser::parseVarDeclStmt(bool isConst, bool isStatic) {
                    (typeAst->isArray && typeAst->elementType &&
                     typeAst->elementType->isConst)));
   std::string varName;
+
+  if (typeAst && !typeAst->declName.empty()) {
+    varName = typeAst->declName;
+    ExprPtr initExpr = nullptr;
+    if (match(TokenKind::Assign)) {
+      initExpr = parseExpression();
+    }
+    match(TokenKind::Semicolon);
+    auto varDecl = std::make_shared<VarDeclStmtAST>(
+        loc, varName, typeAst, initExpr, effectiveConst, isStatic);
+    varDecl->doc = doc;
+    return varDecl;
+  }
 
   if (check(TokenKind::LParen)) {
       advance();
@@ -1214,11 +1227,9 @@ StmtPtr Parser::parseForStmt() {
   consume(TokenKind::LParen, "Expected '(' after 'for'");
 
   // Check if this is a range-for loop:
-  // e.g. `for (auto n : args)`, `for (int i : args)`, `for (n : args)`, or legacy `for (n in args)`.
-  // A range-for is characterized by a colon `:` (not part of a ternary `? :`) or keyword `in`
+  // A range-for is characterized by a colon `:` (not part of a ternary `? :`)
   // appearing at paren/bracket/brace depth 0 before any semicolon `;`.
   bool isRangeFor = false;
-  bool isColonSeparator = false;
   int depth = 0;
   bool sawQuestion = false;
   for (size_t i = m_current; i < m_tokens.size(); ++i) {
@@ -1237,12 +1248,6 @@ StmtPtr Parser::parseForStmt() {
       }
       if (k == TokenKind::Colon && !sawQuestion) {
         isRangeFor = true;
-        isColonSeparator = true;
-        break;
-      }
-      if (k == TokenKind::Identifier && m_tokens[i].lexeme == "in") {
-        isRangeFor = true;
-        isColonSeparator = false;
         break;
       }
     }
@@ -1259,9 +1264,7 @@ StmtPtr Parser::parseForStmt() {
                             "Expected identifier after 'auto' in range-for loop");
       elementName = idTok.lexeme;
     } else if (check(TokenKind::Identifier) &&
-               ((isColonSeparator && peekNext().kind == TokenKind::Colon) ||
-                (!isColonSeparator && peekNext().kind == TokenKind::Identifier &&
-                 peekNext().lexeme == "in"))) {
+               peekNext().kind == TokenKind::Colon) {
       elementName = advance().lexeme;
     } else {
       typeAst = parseType();
@@ -1270,11 +1273,7 @@ StmtPtr Parser::parseForStmt() {
       elementName = idTok.lexeme;
     }
 
-    if (isColonSeparator) {
-      consume(TokenKind::Colon, "Expected ':' in range-for loop");
-    } else {
-      consume(TokenKind::Identifier, "Expected 'in' in range-for loop");
-    }
+    consume(TokenKind::Colon, "Expected ':' in range-for loop");
 
     ExprPtr iterable = parseExpression();
     consume(TokenKind::RParen, "Expected ')' after range-for iterable");
@@ -1602,16 +1601,17 @@ ExprPtr Parser::parsePostfix() {
     } else if (match(TokenKind::LParen)) {
       // Function call or UFCS method call
       std::vector<ExprPtr> args;
-      std::vector<bool> spread;
       while (!isAtEnd() && !check(TokenKind::RParen)) {
         args.push_back(parseExpression());
-        spread.push_back(match(TokenKind::DotDotDot));
+        if (match(TokenKind::DotDotDot)) {
+          error(previous().loc,
+                "Argument spreading is not supported; variadic arguments are packed into a slice");
+        }
         if (!match(TokenKind::Comma)) break;
       }
       consume(TokenKind::RParen, "Expected ')' after call arguments");
       auto callExpr = std::make_shared<CallExprAST>(
           loc, expr, std::vector<TypeASTPtr>{}, args);
-      callExpr->argumentSpread = std::move(spread);
       expr = callExpr;
     } else if (check(TokenKind::LBracket)) {
       if (isAttributeNext()) {
@@ -1645,7 +1645,6 @@ ExprPtr Parser::parsePostfix() {
       if (auto callExpr = std::dynamic_pointer_cast<CallExprAST>(expr)) {
         ExprPtr trailing = parseBlockExpression();
         callExpr->arguments.push_back(trailing);
-        callExpr->argumentSpread.push_back(false);
       } else if (isLambdaBlock()) {
         ExprPtr trailing = parseClosureExpression();
         std::vector<ExprPtr> args = {trailing};
@@ -1707,6 +1706,10 @@ ExprPtr Parser::parsePrimary() {
       return call;
     }
     return lit;
+  }
+  if (match(TokenKind::SymbolLiteral)) {
+    Token tok = previous();
+    return std::make_shared<SymbolLiteralExprAST>(loc, tok.lexeme);
   }
   if (match(TokenKind::CharLiteral)) {
     Token tok = previous();
@@ -1882,6 +1885,33 @@ ExprPtr Parser::parsePrimary() {
         consume(TokenKind::Greater, "Expected '>' after template arguments");
       }
 
+      if (match(TokenKind::DoubleColon)) {
+        Token methodName = consume(
+            TokenKind::Identifier, "Expected static method name after '::'");
+        if (match(TokenKind::Less)) {
+          while (!isAtEnd() && !check(TokenKind::Greater)) {
+            tArgs.push_back(parseTemplateArgument());
+            if (!match(TokenKind::Comma)) break;
+          }
+          consume(TokenKind::Greater,
+                  "Expected '>' after static method template arguments");
+        }
+        if (match(TokenKind::LParen)) {
+          std::vector<ExprPtr> args;
+          while (!isAtEnd() && !check(TokenKind::RParen)) {
+            args.push_back(parseExpression());
+            if (!match(TokenKind::Comma)) break;
+          }
+          consume(TokenKind::RParen,
+                  "Expected ')' after arguments in static method call");
+          return std::make_shared<StaticMethodCallExprAST>(
+              loc, scopeName + "::" + memberName, methodName.lexeme, tArgs,
+              args);
+        }
+        return std::make_shared<ScopedIdentifierExprAST>(
+            loc, scopeName + "::" + memberName, methodName.lexeme);
+      }
+
       if (match(TokenKind::LParen)) {
         std::vector<ExprPtr> args;
         while (!isAtEnd() && !check(TokenKind::RParen)) {
@@ -1892,6 +1922,13 @@ ExprPtr Parser::parsePrimary() {
                 "Expected ')' after arguments in static method call");
         return std::make_shared<StaticMethodCallExprAST>(
             loc, scopeName, memberName, tArgs, args);
+      }
+
+      if (check(TokenKind::LBrace)) {
+        std::string fullTypeName = scopeName + "::" + memberName;
+        auto structType = std::make_shared<TypeASTNode>(loc, fullTypeName);
+        structType->templateArgs = tArgs;
+        return parseStructInitExpression(structType);
       }
 
       return std::make_shared<ScopedIdentifierExprAST>(loc, scopeName,
@@ -2030,21 +2067,45 @@ ExprPtr Parser::parseSwitchExpression() {
       consume(TokenKind::Arrow, "Expected '->' after 'default'");
       ExprPtr caseBody = parseExpression();
       match(TokenKind::Semicolon);
-      cases.push_back({nullptr, nullptr, caseBody});
+      cases.push_back({nullptr, nullptr, nullptr, "", caseBody});
     } else {
       consume(TokenKind::KwCase, "Expected 'case' in switch expression");
       bool savedInSwitch = m_inSwitchPattern;
       m_inSwitchPattern = true;
-      ExprPtr pattern = parseExpression();
+      ExprPtr pattern = nullptr;
       ExprPtr rangeEnd = nullptr;
-      if (match(TokenKind::DotDot)) {
-        rangeEnd = parseExpression();
+      TypeASTPtr patternType = nullptr;
+      std::string bindingName;
+
+      // Check for typed binding pattern `case Type name ->`
+      {
+        size_t savedPos = m_current;
+        size_t savedErrs = m_errors.size();
+        TypeASTPtr candidateType = parseType();
+        if (candidateType && m_errors.size() == savedErrs &&
+            check(TokenKind::Identifier) && peekNext().kind == TokenKind::Arrow) {
+          patternType = candidateType;
+          bindingName = advance().lexeme;
+        } else {
+          m_current = savedPos;
+          m_errors.resize(savedErrs);
+        }
       }
+
+      if (!patternType) {
+        pattern = parseExpression();
+        if (check(TokenKind::Identifier) && peekNext().kind == TokenKind::Arrow) {
+          bindingName = advance().lexeme;
+        } else if (match(TokenKind::DotDot)) {
+          rangeEnd = parseExpression();
+        }
+      }
+
       m_inSwitchPattern = savedInSwitch;
       consume(TokenKind::Arrow, "Expected '->' after case pattern");
       ExprPtr caseBody = parseExpression();
       match(TokenKind::Semicolon);
-      cases.push_back({pattern, rangeEnd, caseBody});
+      cases.push_back({pattern, rangeEnd, patternType, bindingName, caseBody});
     }
   }
 
@@ -2187,6 +2248,7 @@ ExprPtr Parser::parseClosureExpression() {
   if (!yieldValue && !stmts.empty()) {
     if (auto eStmt = std::dynamic_pointer_cast<ExprStmtAST>(stmts.back())) {
       yieldValue = eStmt->expr;
+      stmts.pop_back();
     }
   }
 

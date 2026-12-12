@@ -1,0 +1,46 @@
+#ifndef COMPILER_GO_CODEGEN_HPP
+#define COMPILER_GO_CODEGEN_HPP
+
+#include "AST.hpp"
+#include "CompilerError.hpp"
+
+#include <string>
+#include <vector>
+
+namespace Glang {
+
+class GoCodeGen {
+ public:
+  std::string generate(const std::vector<ASTNodePtr>& nodes,
+                       const std::vector<StmtPtr>& topStatements = {});
+
+  const std::vector<Error>& errors() const { return m_errors; }
+  bool hasErrors() const { return !m_errors.empty(); }
+
+ private:
+  std::string identifier(const std::string& value) const;
+  std::string genericParams(const std::vector<std::string>& params,
+                            const std::string& constraint = "any") const;
+  std::string type(TypePtr value) const;
+  std::string type(TypeASTPtr value) const;
+  std::string expression(ExprPtr value);
+  std::string statement(StmtPtr value, int level);
+  std::string block(std::shared_ptr<BlockExprAST> value, int level);
+  std::string function(std::shared_ptr<FunctionDeclAST> value);
+  std::string structDecl(std::shared_ptr<StructDeclAST> value);
+  std::string unionDecl(std::shared_ptr<UnionDeclAST> value);
+  std::string switchExpression(std::shared_ptr<SwitchExprAST> value);
+  std::string convert(ExprPtr value, TypePtr target);
+  std::string indent(int level) const;
+  void error(const Location& location, const std::string& message);
+
+  std::vector<Error> m_errors;
+  std::vector<std::shared_ptr<UnionDeclAST>> m_unions;
+  size_t m_tempId{0};
+  bool m_hasIntMain{false};
+  bool m_hasNumericConstraints{false};
+};
+
+}  // namespace Glang
+
+#endif

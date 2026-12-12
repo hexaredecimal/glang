@@ -42,6 +42,7 @@ class TypeASTNode : public ASTNode {
   bool isTuple{false};
   bool isFunctionType{false};
   bool isFunctionPointer{false};
+  bool isVariadic{false};
   bool isConstValue{false};
   long long constIntValue{0};
   std::string constValueLiteral;
@@ -143,6 +144,14 @@ public:
     std::string toTreeString(int indent = 0) const override;
 };
 
+class SymbolLiteralExprAST : public ExprAST {
+public:
+    std::string value;
+    SymbolLiteralExprAST(Location l, std::string val)
+        : ExprAST(std::move(l)), value(std::move(val)) {}
+    std::string toTreeString(int indent = 0) const override;
+};
+
 class CharLiteralExprAST : public ExprAST {
 public:
     std::string value;
@@ -166,6 +175,7 @@ public:
 class IdentifierExprAST : public ExprAST {
 public:
     std::string name;
+    std::string targetMangledName;
     IdentifierExprAST(Location l, std::string n) : ExprAST(std::move(l)), name(std::move(n)) {}
     std::string toTreeString(int indent = 0) const override;
 };
@@ -250,10 +260,6 @@ public:
     std::vector<TypePtr> targetParamTypes;
     TypePtr targetReturnType{nullptr};
     bool targetVariadic{false};
-    bool targetPack{false};
-    // Parallel to arguments: true when the argument was written with a spread
-    // suffix (`args...`) and forwards a tuple-backed type pack.
-    std::vector<bool> argumentSpread;
     CallExprAST(Location l, ExprPtr cal, std::vector<TypeASTPtr> tArgs, std::vector<ExprPtr> args)
         : ExprAST(std::move(l)), callee(std::move(cal)), templateArgs(std::move(tArgs)), arguments(std::move(args)) {}
     CallExprAST(Location l, ExprPtr cal, std::vector<ExprPtr> args)
@@ -317,8 +323,10 @@ public:
 };
 
 struct SwitchCase {
-  ExprPtr pattern;  // NOTE: nullptr if default
+  ExprPtr pattern;  // NOTE: nullptr if default or type-only pattern
   ExprPtr rangeEnd; // NOTE: nullptr for a single-value pattern
+  TypeASTPtr patternType{nullptr};
+  std::string bindingName;
   ExprPtr body;     // NOTE: Expr or BlockExpr
 };
 
@@ -574,9 +582,10 @@ public:
     std::string name;
     std::vector<std::string> typeParams;
     std::map<std::string, TypeASTPtr> constParamTypes;
+    std::vector<TypeASTPtr> variants;
     std::vector<StructField> fields;
-    UnionDeclAST(Location l, std::string n, std::vector<std::string> tParams, std::vector<StructField> f)
-        : DeclAST(std::move(l)), name(std::move(n)), typeParams(std::move(tParams)), fields(std::move(f)) {}
+    UnionDeclAST(Location l, std::string n, std::vector<std::string> tParams, std::vector<TypeASTPtr> v)
+        : DeclAST(std::move(l)), name(std::move(n)), typeParams(std::move(tParams)), variants(std::move(v)) {}
     std::string toTreeString(int indent = 0) const override;
 };
 
@@ -600,9 +609,6 @@ struct ParamDecl {
     std::string name;
     TypeASTPtr typeAst;
     bool isVariadic{false};
-    // True for a variadic *type pack* parameter such as `T... args`. The
-    // parameter's type is a tuple of the concrete argument types.
-    bool isPack{false};
     std::string doc;
 };
 

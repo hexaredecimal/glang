@@ -1,4 +1,6 @@
 #include "compiler/Lexer.hpp"
+
+#include <algorithm>
 #include <cctype>
 
 namespace Glang {
@@ -509,10 +511,32 @@ Token Lexer::lexOperator() {
         tok = Token(TokenKind::Pipe, "|", loc);
       break;
     case ':':
-      if (match(':'))
+      if (match(':')) {
         tok = Token(TokenKind::DoubleColon, "::", loc);
-      else
+      } else {
+        const char previous =
+            m_cursor >= 2 ? m_source[m_cursor - 2] : '\0';
+        const bool expressionBoundary =
+            m_cursor < 2 || std::isspace(static_cast<unsigned char>(previous)) ||
+            std::string("([{,=>?;").find(previous) != std::string::npos;
+        const size_t closing = m_source.find(':', m_cursor);
+        const size_t newline = m_source.find('\n', m_cursor);
+        if (expressionBoundary && closing != std::string::npos &&
+            (newline == std::string::npos || closing < newline)) {
+          const std::string contents =
+              m_source.substr(m_cursor, closing - m_cursor);
+          const bool hasTerm = std::any_of(
+              contents.begin(), contents.end(), [](unsigned char ch) {
+                return !std::isspace(ch);
+              });
+          if (hasTerm) {
+            while (m_cursor <= closing) advance();
+            tok = Token(TokenKind::SymbolLiteral, contents, loc);
+            break;
+          }
+        }
         tok = Token(TokenKind::Colon, ":", loc);
+      }
       break;
     case '.':
       if (match('.')) {

@@ -1,0 +1,1338 @@
+#include "compiler/GoCodeGen.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <functional>
+#include <sstream>
+#include <unordered_set>
+
+namespace Glang {
+
+namespace {
+
+std::string quoteGo(const std::string& value) {
+  std::ostringstream out;
+  out << '"';
+  for (unsigned char c : value) {
+    switch (c) {
+      case '\\': out << "\\\\"; break;
+      case '"': out << "\\\""; break;
+      case '\n': out << "\\n"; break;
+      case '\r': out << "\\r"; break;
+      case '\t': out << "\\t"; break;
+      case '\0': out << "\\x00"; break;
+      default:
+        if (c < 0x20 || c == 0x7f) {
+          static const char digits[] = "0123456789abcdef";
+          out << "\\x" << digits[c >> 4] << digits[c & 0xf];
+        } else {
+          out << static_cast<char>(c);
+        }
+    }
+  }
+  out << '"';
+  return out.str();
+}
+
+bool isVoid(TypePtr value) {
+  auto normalized = value ? value->underlyingType() : nullptr;
+  return normalized && normalized->isVoid();
+}
+
+bool needsDeepEquality(TypePtr type) {
+  auto normalized = type ? type->underlyingType() : nullptr;
+  if (!normalized) return false;
+  if (normalized->name == "std::any") return true;
+  return normalized->isArray() || normalized->isHashMap() ||
+         normalized->isUnion() || normalized->isTuple() ||
+         (normalized->isStruct() && normalized->name != "std::string");
+}
+
+std::string sourceTypeName(TypeASTPtr value) {
+  if (!value) return "?";
+  if (value->isPointer) return sourceTypeName(value->pointerBase) + "*";
+  if (value->isArray && !value->isRuntimeSizedArray) {
+    std::string size = std::to_string(value->arraySize);
+    if (value->arraySizeExpr) {
+      if (auto identifier =
+              std::dynamic_pointer_cast<IdentifierExprAST>(value->arraySizeExpr)) {
+        size = identifier->name;
+      } else if (auto literal =
+                     std::dynamic_pointer_cast<IntegerLiteralExprAST>(
+                         value->arraySizeExpr)) {
+        size = literal->value;
+      }
+    }
+    return sourceTypeName(value->elementType) + "[" + size + "]";
+  }
+  if (value->isSlice || value->isRuntimeSizedArray) {
+    return sourceTypeName(value->elementType) + "[]";
+  }
+  const std::string name =
+      value->resolvedName.empty() ? value->name : value->resolvedName;
+  if (value->isConstValue) return value->constValueLiteral;
+  if (value->templateArgs.empty()) return name;
+  std::string result = name + "<";
+  for (size_t i = 0; i < value->templateArgs.size(); ++i) {
+    if (i) result += ", ";
+    result += sourceTypeName(value->templateArgs[i]);
+  }
+  return result + ">";
+}
+
+bool needsNumericConstraint(const std::shared_ptr<FunctionDeclAST>& function) {
+  if (!function || function->typeParams.empty()) return false;
+  auto isTypeParameter = [&](TypePtr type) {
+    auto normalized = type ? type->underlyingType() : nullptr;
+    return normalized &&
+           std::find(function->typeParams.begin(), function->typeParams.end(),
+                     normalized->name) != function->typeParams.end();
+  };
+  std::function<bool(ExprPtr)> expressionNeedsNumber;
+  std::function<bool(StmtPtr)> statementNeedsNumber;
+  expressionNeedsNumber = [&](ExprPtr expression) -> bool {
+    if (!expression) return false;
+    if (auto binary = std::dynamic_pointer_cast<BinaryExprAST>(expression)) {
+      static const std::unordered_set<std::string> numericOperators = {
+          "+", "-", "*", "/", "%", "<", "<=", ">", ">="};
+      if (numericOperators.count(binary->op) &&
+          (isTypeParameter(binary->left ? binary->left->inferredType : nullptr) ||
+           isTypeParameter(binary->right ? binary->right->inferredType : nullptr))) {
+        return true;
+      }
+      return expressionNeedsNumber(binary->left) ||
+             expressionNeedsNumber(binary->right);
+    }
+    if (auto assignment =
+            std::dynamic_pointer_cast<AssignExprAST>(expression)) {
+      if (assignment->op != "=" &&
+          isTypeParameter(assignment->target
+                              ? assignment->target->inferredType
+                              : nullptr)) {
+        return true;
+      }
+      return expressionNeedsNumber(assignment->target) ||
+             expressionNeedsNumber(assignment->value);
+    }
+    if (auto unary = std::dynamic_pointer_cast<UnaryExprAST>(expression)) {
+      if ((unary->op == "-" || unary->op == "+") &&
+          isTypeParameter(unary->operand ? unary->operand->inferredType
+                                         : nullptr)) {
+        return true;
+      }
+      return expressionNeedsNumber(unary->operand);
+    }
+    if (auto postfix =
+            std::dynamic_pointer_cast<PostfixUnaryExprAST>(expression)) {
+      return expressionNeedsNumber(postfix->operand);
+    }
+    if (auto call = std::dynamic_pointer_cast<CallExprAST>(expression)) {
+      for (const auto& argument : call->arguments) {
+        if (expressionNeedsNumber(argument)) return true;
+      }
+      return false;
+    }
+    if (auto member =
+            std::dynamic_pointer_cast<MemberAccessExprAST>(expression)) {
+      return expressionNeedsNumber(member->object);
+    }
+    if (auto access = std::dynamic_pointer_cast<IndexExprAST>(expression)) {
+      return expressionNeedsNumber(access->target) ||
+             expressionNeedsNumber(access->index);
+    }
+    if (auto slice = std::dynamic_pointer_cast<SliceExprAST>(expression)) {
+      return expressionNeedsNumber(slice->target) ||
+             expressionNeedsNumber(slice->startExpr) ||
+             expressionNeedsNumber(slice->endExpr);
+    }
+    if (auto conditional = std::dynamic_pointer_cast<IfExprAST>(expression)) {
+      return expressionNeedsNumber(conditional->condition) ||
+             expressionNeedsNumber(conditional->thenBranch) ||
+             expressionNeedsNumber(conditional->elseBranch);
+    }
+    if (auto block = std::dynamic_pointer_cast<BlockExprAST>(expression)) {
+      for (const auto& statement : block->statements) {
+        if (statementNeedsNumber(statement)) return true;
+      }
+      return expressionNeedsNumber(block->yieldExpr);
+    }
+    if (auto switched = std::dynamic_pointer_cast<SwitchExprAST>(expression)) {
+      if (expressionNeedsNumber(switched->targetExpr)) return true;
+      for (const auto& item : switched->cases) {
+        if (expressionNeedsNumber(item.pattern) ||
+            expressionNeedsNumber(item.body)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    if (auto array = std::dynamic_pointer_cast<ArrayLiteralExprAST>(expression)) {
+      for (const auto& item : array->elements) {
+        if (expressionNeedsNumber(item)) return true;
+      }
+      return false;
+    }
+    if (auto map = std::dynamic_pointer_cast<MapLiteralExprAST>(expression)) {
+      for (const auto& entry : map->entries) {
+        if (expressionNeedsNumber(entry.first) ||
+            expressionNeedsNumber(entry.second)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    if (auto tuple =
+            std::dynamic_pointer_cast<TupleLiteralExprAST>(expression)) {
+      for (const auto& item : tuple->elements) {
+        if (expressionNeedsNumber(item)) return true;
+      }
+      return false;
+    }
+    if (auto initializer =
+            std::dynamic_pointer_cast<StructInitExprAST>(expression)) {
+      for (const auto& field : initializer->fieldInits) {
+        if (expressionNeedsNumber(field.second)) return true;
+      }
+      return false;
+    }
+    if (auto cast = std::dynamic_pointer_cast<CastExprAST>(expression)) {
+      return expressionNeedsNumber(cast->expr);
+    }
+    if (auto closure =
+            std::dynamic_pointer_cast<ClosureExprAST>(expression)) {
+      return expressionNeedsNumber(closure->body);
+    }
+    return false;
+  };
+  statementNeedsNumber = [&](StmtPtr statement) -> bool {
+    if (!statement) return false;
+    if (auto declaration =
+            std::dynamic_pointer_cast<VarDeclStmtAST>(statement)) {
+      return expressionNeedsNumber(declaration->initializer);
+    }
+    if (auto declaration =
+            std::dynamic_pointer_cast<StructuralBindingStmtAST>(statement)) {
+      return expressionNeedsNumber(declaration->initializer);
+    }
+    if (auto expression =
+            std::dynamic_pointer_cast<ExprStmtAST>(statement)) {
+      return expressionNeedsNumber(expression->expr);
+    }
+    if (auto returned = std::dynamic_pointer_cast<ReturnStmtAST>(statement)) {
+      return expressionNeedsNumber(returned->value);
+    }
+    if (auto yielded = std::dynamic_pointer_cast<YieldStmtAST>(statement)) {
+      return expressionNeedsNumber(yielded->value);
+    }
+    if (auto loop = std::dynamic_pointer_cast<WhileStmtAST>(statement)) {
+      return expressionNeedsNumber(loop->condition) ||
+             statementNeedsNumber(loop->body);
+    }
+    if (auto loop = std::dynamic_pointer_cast<DoWhileStmtAST>(statement)) {
+      return statementNeedsNumber(loop->body) ||
+             expressionNeedsNumber(loop->condition);
+    }
+    if (auto loop = std::dynamic_pointer_cast<ForStmtAST>(statement)) {
+      return statementNeedsNumber(loop->init) ||
+             expressionNeedsNumber(loop->condition) ||
+             expressionNeedsNumber(loop->post) ||
+             statementNeedsNumber(loop->body);
+    }
+    if (auto loop = std::dynamic_pointer_cast<ForEachStmtAST>(statement)) {
+      return expressionNeedsNumber(loop->iterable) ||
+             statementNeedsNumber(loop->body);
+    }
+    if (auto deferred = std::dynamic_pointer_cast<DeferStmtAST>(statement)) {
+      return statementNeedsNumber(deferred->deferredStmt);
+    }
+    return false;
+  };
+  return expressionNeedsNumber(function->body);
+}
+
+std::string quoteGoRune(const std::string& value) {
+  const std::string quoted = quoteGo(value);
+  std::string contents = quoted.substr(1, quoted.size() - 2);
+  std::string escaped;
+  for (char c : contents) {
+    if (c == '\'') escaped += '\\';
+    escaped += c;
+  }
+  return "'" + escaped + "'";
+}
+
+}  // namespace
+
+void GoCodeGen::error(const Location& location, const std::string& message) {
+  m_errors.emplace_back(location, message, DiagnosticSeverity::Error);
+}
+
+std::string GoCodeGen::indent(int level) const {
+  return std::string(static_cast<size_t>(level * 2), ' ');
+}
+
+std::string GoCodeGen::genericParams(
+    const std::vector<std::string>& params,
+    const std::string& constraint) const {
+  if (params.empty()) return "";
+  std::string result = "[";
+  for (size_t i = 0; i < params.size(); ++i) {
+    if (i) result += ", ";
+    result += identifier(params[i]) + " " + constraint;
+  }
+  return result + "]";
+}
+
+std::string GoCodeGen::identifier(const std::string& value) const {
+  std::string result;
+  result.reserve(value.size() + 2);
+  for (unsigned char c : value) {
+    result += (std::isalnum(c) || c == '_') ? static_cast<char>(c) : '_';
+  }
+  if (result.empty() || std::isdigit(static_cast<unsigned char>(result[0]))) {
+    result.insert(result.begin(), '_');
+  }
+  static const std::unordered_set<std::string> keywords = {
+      "break", "default", "func", "interface", "select", "case", "defer",
+      "go", "map", "struct", "chan", "else", "goto", "package", "switch",
+      "const", "fallthrough", "if", "range", "type", "continue", "for",
+      "import", "return", "var"};
+  if (keywords.count(result)) result = "glang_" + result;
+  return result;
+}
+
+std::string GoCodeGen::type(TypePtr value) const {
+  if (!value) return "any";
+  auto normalized = value->underlyingType();
+  if (!normalized) return "any";
+  if (normalized->name == "std::any") return "any";
+  if (normalized->name == "std::string") return "string";
+  switch (normalized->kind) {
+    case TypeKind::Null: return "any";
+    case TypeKind::Primitive:
+      if (normalized->name == "void") return "";
+      if (normalized->name == "char") return "rune";
+      if (normalized->name == "uchar") return "uint8";
+      if (normalized->name == "short") return "int16";
+      if (normalized->name == "ushort") return "uint16";
+      if (normalized->name == "int") return "int32";
+      if (normalized->name == "uint") return "uint32";
+      if (normalized->name == "long") return "int64";
+      if (normalized->name == "ulong") return "uint64";
+      if (normalized->name == "size_t") return "uint";
+      if (normalized->name == "float") return "float32";
+      if (normalized->name == "double") return "float64";
+      if (normalized->name == "nullptr_t") return "any";
+      return normalized->name;
+    case TypeKind::Pointer:
+      return "*" + type(normalized->pointerBase);
+    case TypeKind::Array:
+      return "[" + std::to_string(normalized->arraySize) + "]" +
+             type(normalized->elementType);
+    case TypeKind::HashMap:
+      return "__GlangMap[" + type(normalized->keyType) + ", " +
+             type(normalized->elementType) + "]";
+    case TypeKind::Tuple: {
+      std::string result = "struct { ";
+      for (size_t i = 0; i < normalized->tupleElementTypes.size(); ++i) {
+        result += "F" + std::to_string(i) + " " +
+                  type(normalized->tupleElementTypes[i]) + "; ";
+      }
+      return result + "}";
+    }
+    case TypeKind::Function:
+    case TypeKind::Closure: {
+      std::string result = "func(";
+      for (size_t i = 0; i < normalized->paramTypes.size(); ++i) {
+        if (i) result += ", ";
+        result += type(normalized->paramTypes[i]);
+      }
+      result += ")";
+      if (normalized->returnType && !isVoid(normalized->returnType)) {
+        result += " " + type(normalized->returnType);
+      }
+      return result;
+    }
+    case TypeKind::Struct:
+      if (normalized->name == "Slice" && normalized->typeArgs.size() == 1) {
+        return "[]" + type(normalized->typeArgs[0]);
+      }
+      if (normalized->name == "std::string") return "string";
+      if (normalized->name == "std::any") return "any";
+      return normalized->typeArgs.empty()
+                 ? identifier(normalized->name)
+                 : identifier(normalized->toString());
+    case TypeKind::Union:
+    case TypeKind::Enum: {
+      return normalized->typeArgs.empty()
+                 ? identifier(normalized->name)
+                 : identifier(normalized->toString());
+    }
+    case TypeKind::GenericParam:
+      return identifier(normalized->name);
+    case TypeKind::ConstValue:
+      return type(normalized->constValueType);
+    case TypeKind::Alias:
+      return type(normalized->aliasTarget);
+    case TypeKind::Unknown:
+    case TypeKind::Error:
+      return "any";
+  }
+  return "any";
+}
+
+std::string GoCodeGen::type(TypeASTPtr value) const {
+  if (!value) return "any";
+  if (value->isPointer) return "*" + type(value->pointerBase);
+  if (value->isArray && !value->isRuntimeSizedArray) {
+    std::string size = std::to_string(value->arraySize);
+    if (value->arraySizeExpr) {
+      if (auto id =
+              std::dynamic_pointer_cast<IdentifierExprAST>(value->arraySizeExpr)) {
+        size = identifier(id->name);
+      } else if (auto literal =
+                     std::dynamic_pointer_cast<IntegerLiteralExprAST>(
+                         value->arraySizeExpr)) {
+        size = literal->value;
+      }
+    }
+    return "[" + size + "]" + type(value->elementType);
+  }
+  if (value->isSlice || value->isRuntimeSizedArray) {
+    return "[]" + type(value->elementType);
+  }
+  if (value->isMap) {
+    return "__GlangMap[" + type(value->keyType) + ", " +
+           type(value->elementType) + "]";
+  }
+  if (value->isTuple) {
+    std::string result = "struct { ";
+    for (size_t i = 0; i < value->tupleElementTypes.size(); ++i) {
+      result += "F" + std::to_string(i) + " " + type(value->tupleElementTypes[i]) +
+                "; ";
+    }
+    return result + "}";
+  }
+  if (value->isFunctionType) {
+    std::string result = "func(";
+    for (size_t i = 0; i < value->paramTypes.size(); ++i) {
+      if (i) result += ", ";
+      result += type(value->paramTypes[i]);
+    }
+    if (value->isVariadic) {
+      if (!value->paramTypes.empty()) result += ", ";
+      result += "[]any";
+    }
+    result += ")";
+    if (value->returnType && type(value->returnType) != "void") {
+      result += " " + type(value->returnType);
+    }
+    return result;
+  }
+  const std::string name =
+      value->resolvedName.empty() ? value->name : value->resolvedName;
+  if (name == "std::any") return "any";
+  if (name == "std::string") return "string";
+  if (name == "Slice" && value->templateArgs.size() == 1) {
+    return "[]" + type(value->templateArgs.front());
+  }
+  if (name == "void") return "";
+  if (name == "char") return "rune";
+  if (name == "uchar") return "uint8";
+  if (name == "short") return "int16";
+  if (name == "ushort") return "uint16";
+  if (name == "int") return "int32";
+  if (name == "uint") return "uint32";
+  if (name == "long") return "int64";
+  if (name == "ulong") return "uint64";
+  if (name == "float") return "float32";
+  if (name == "double") return "float64";
+  if (name == "size_t") return "uint";
+  return value->templateArgs.empty()
+             ? identifier(name)
+             : identifier(sourceTypeName(value));
+}
+
+std::string GoCodeGen::convert(ExprPtr value, TypePtr target) {
+  if (!value || !target) return expression(value);
+  auto targetType = target->underlyingType();
+  auto sourceType = value->inferredType ? value->inferredType->underlyingType()
+                                        : nullptr;
+  if (targetType && targetType->isUnion() && sourceType &&
+      sourceType->isStruct()) {
+    return "make_" + type(targetType) + "(" + expression(value) +
+           ")";
+  }
+  if (targetType && sourceType && targetType->isPrimitive() &&
+      sourceType->isPrimitive() && targetType->name != sourceType->name) {
+    return type(targetType) + "(" + expression(value) + ")";
+  }
+  return expression(value);
+}
+
+std::string GoCodeGen::structDecl(std::shared_ptr<StructDeclAST> value) {
+  if (!value) return "";
+  if (value->name == "std" || value->name == "std::any" ||
+      value->name == "std::string") {
+    return "";
+  }
+  std::ostringstream out;
+  out << "type " << identifier(value->name)
+      << genericParams(value->typeParams) << " struct {\n";
+  for (const auto& field : value->fields) {
+    out << "  " << identifier(field.name) << " " << type(field.typeAst)
+        << "\n";
+  }
+  out << "}\n\n";
+  for (const auto& alias : value->typeAliases) {
+    if (alias) {
+      out << "type " << identifier(value->name + "_" + alias->aliasName)
+          << genericParams(alias->typeParams) << " = "
+          << type(alias->targetTypeAst) << "\n";
+    }
+  }
+  return out.str();
+}
+
+std::string GoCodeGen::unionDecl(std::shared_ptr<UnionDeclAST> value) {
+  if (!value) return "";
+  std::ostringstream out;
+  const std::string name = identifier(value->name);
+  out << "type " << name << genericParams(value->typeParams)
+      << " struct { tag int; value any }\n";
+  out << "func make_" << name << genericParams(value->typeParams)
+      << "(value any) " << name << genericParams(value->typeParams) << " {\n"
+      << "  switch value.(type) {\n";
+  for (size_t i = 0; i < value->variants.size(); ++i) {
+    const auto& variant = value->variants[i];
+    out << "  case " << type(variant) << ":\n"
+        << "    return " << name << "{tag: " << i << ", value: value}\n";
+  }
+  out << "  default:\n"
+      << "    panic(\"invalid value for tagged union " << name << "\")\n"
+      << "  }\n"
+      << "}\n\n";
+  return out.str();
+}
+
+std::string GoCodeGen::function(std::shared_ptr<FunctionDeclAST> value) {
+  if (!value) return "";
+  if (!value->body) return "";
+  std::ostringstream out;
+  const std::string constraint =
+      needsNumericConstraint(value) ? "__GlangNumber" : "any";
+  const std::string name =
+      value->name == "main"
+          ? (value->returnTypeAst && type(value->returnTypeAst) != ""
+                 ? "_glang_main"
+                 : "main")
+          : identifier(value->mangledName.empty() ? value->name
+                                                   : value->mangledName);
+  out << "func " << name << genericParams(value->typeParams, constraint)
+      << "(";
+  for (size_t i = 0; i < value->parameters.size(); ++i) {
+    if (i) out << ", ";
+    const auto& param = value->parameters[i];
+    std::string paramType = type(param.typeAst);
+    out << identifier(param.name) << " " << paramType;
+  }
+  out << ")";
+  if (value->returnTypeAst && type(value->returnTypeAst) != "") {
+    out << " " << type(value->returnTypeAst);
+  }
+  out << " {\n";
+  for (const auto& param : value->parameters) {
+    out << indent(1) << "_ = " << identifier(param.name) << "\n";
+  }
+  if (value->name == "main" &&
+      (!value->returnTypeAst || type(value->returnTypeAst).empty())) {
+    if (auto body = std::dynamic_pointer_cast<BlockExprAST>(value->body)) {
+      out << block(body, 1);
+    } else {
+      out << indent(1) << expression(value->body) << "\n";
+    }
+  } else if (auto body = std::dynamic_pointer_cast<BlockExprAST>(value->body)) {
+    out << block(body, 1);
+  } else if (value->returnTypeAst && type(value->returnTypeAst) != "") {
+    out << indent(1) << "return " << expression(value->body) << "\n";
+  } else {
+    out << indent(1) << expression(value->body) << "\n";
+  }
+  out << "}\n\n";
+  if (value->name == "main" && name == "_glang_main") {
+    out << "func main() { os.Exit(int(_glang_main())) }\n\n";
+  }
+  return out.str();
+}
+
+std::string GoCodeGen::switchExpression(
+    std::shared_ptr<SwitchExprAST> value) {
+  const std::string resultName = "_glang_switch_" + std::to_string(m_tempId++);
+  const std::string targetName = "_glang_target_" + std::to_string(m_tempId++);
+  const auto targetType =
+      value->targetExpr && value->targetExpr->inferredType
+          ? value->targetExpr->inferredType->underlyingType()
+          : nullptr;
+  std::ostringstream out;
+  out << "func() " << type(value->inferredType) << " { " << targetName << " := "
+      << expression(value->targetExpr) << "; var " << resultName << " "
+      << type(value->inferredType) << "; ";
+  if (targetType && targetType->isUnion()) {
+    out << "switch " << targetName << ".tag { ";
+    for (const auto& item : value->cases) {
+      if (!item.pattern && !item.patternType) {
+        out << "default: ";
+      } else {
+        TypePtr patternType = item.patternType
+                                  ? nullptr
+                                  : (item.pattern ? item.pattern->inferredType
+                                                  : nullptr);
+        if (!patternType && item.patternType) {
+          auto unionDecl = std::find_if(
+              m_unions.begin(), m_unions.end(), [&](const auto& decl) {
+                return decl &&
+                       (identifier(decl->name) ==
+                            identifier(targetType->toString()) ||
+                        decl->name == targetType->name);
+              });
+          size_t tag = 0;
+          if (unionDecl != m_unions.end()) {
+            for (; tag < (*unionDecl)->variants.size(); ++tag) {
+              const auto& variant = (*unionDecl)->variants[tag];
+              if (type(variant) == type(item.patternType)) {
+                break;
+              }
+            }
+          }
+          out << "case " << tag << ": ";
+        } else {
+          size_t tag = 0;
+          auto unionDecl = std::find_if(
+              m_unions.begin(), m_unions.end(), [&](const auto& decl) {
+                return decl &&
+                       (identifier(decl->name) ==
+                            identifier(targetType->toString()) ||
+                        decl->name == targetType->name);
+              });
+          if (unionDecl != m_unions.end()) {
+            for (; tag < (*unionDecl)->variants.size(); ++tag) {
+              TypeASTPtr variant = (*unionDecl)->variants[tag];
+              if (variant && type(variant) == type(patternType)) {
+                break;
+              }
+            }
+          }
+          out << "case " << tag << ": ";
+        }
+      }
+      if (!item.bindingName.empty()) {
+        TypePtr bindingType = item.pattern ? item.pattern->inferredType : nullptr;
+        const std::string bindingTypeName =
+            item.patternType ? type(item.patternType) : type(bindingType);
+        out << identifier(item.bindingName) << ", _ := " << targetName
+            << ".value.(" << bindingTypeName << "); ";
+      }
+      if (auto body = std::dynamic_pointer_cast<BlockExprAST>(item.body)) {
+        out << block(body, 1) << " ";
+        if (body->yieldExpr) {
+          out << resultName << " = " << expression(body->yieldExpr) << "; ";
+        }
+      } else if (item.body) {
+        out << resultName << " = " << expression(item.body) << "; ";
+      }
+    }
+    out << "}; ";
+  } else if (targetType && targetType->isStruct() &&
+             targetType->name == "std::symbol") {
+    bool hasCondition = false;
+    for (const auto& item : value->cases) {
+      if (item.pattern) {
+        out << (hasCondition ? "else if " : "if ")
+            << "reflect.DeepEqual(" << targetName << ", "
+            << expression(item.pattern) << ") ";
+        hasCondition = true;
+      } else {
+        out << (hasCondition ? "else " : "");
+      }
+      out << "{ ";
+      if (auto body = std::dynamic_pointer_cast<BlockExprAST>(item.body)) {
+        for (const auto& statementNode : body->statements) {
+          out << statement(statementNode, 1);
+        }
+        if (body->yieldExpr) {
+          out << resultName << " = " << expression(body->yieldExpr) << "; ";
+        }
+      } else if (item.body) {
+        out << resultName << " = " << expression(item.body) << "; ";
+      }
+      out << "} ";
+    }
+    out << "; ";
+  } else {
+    out << "switch " << targetName << " { ";
+    for (const auto& item : value->cases) {
+      if (!item.pattern) out << "default: ";
+      else out << "case " << expression(item.pattern) << ": ";
+      if (item.body) out << resultName << " = " << expression(item.body)
+                         << "; ";
+    }
+    out << "}; ";
+  }
+  out << "return " << resultName << "; }()";
+  return out.str();
+}
+
+std::string GoCodeGen::expression(ExprPtr value) {
+  if (!value) return "";
+  if (auto node = std::dynamic_pointer_cast<IntegerLiteralExprAST>(value))
+    return node->value;
+  if (auto node = std::dynamic_pointer_cast<FloatLiteralExprAST>(value))
+    return node->value;
+  if (auto node = std::dynamic_pointer_cast<StringLiteralExprAST>(value))
+    return quoteGo(node->value);
+  if (auto node = std::dynamic_pointer_cast<SymbolLiteralExprAST>(value)) {
+    auto symbolType =
+        node->inferredType ? node->inferredType->underlyingType() : nullptr;
+    if (!symbolType || !symbolType->isStruct()) {
+      error(node->loc, "symbol literal has no resolved std::symbol type");
+      return "nil";
+    }
+    auto partsField = std::find_if(
+        symbolType->fields.begin(), symbolType->fields.end(),
+        [](const Type::Field& field) { return field.name == "parts"; });
+    auto listType = partsField == symbolType->fields.end()
+                        ? nullptr
+                        : partsField->type
+                              ? partsField->type->underlyingType()
+                              : nullptr;
+    if (!listType || !listType->isStruct() || listType->typeArgs.size() != 1) {
+      error(node->loc, "std::symbol.parts must be a std::List<T>");
+      return "nil";
+    }
+    std::istringstream input(node->value);
+    std::vector<std::string> parts;
+    std::string part;
+    while (input >> part) parts.push_back(part);
+    std::ostringstream result;
+    result << type(node->inferredType) << "{parts: " << type(partsField->type)
+           << "{items: []" << type(listType->typeArgs.front()) << "{";
+    for (size_t i = 0; i < parts.size(); ++i) {
+      if (i) result << ", ";
+      result << quoteGo(parts[i]);
+    }
+    result << "}}}";
+    return result.str();
+  }
+  if (auto node = std::dynamic_pointer_cast<CharLiteralExprAST>(value))
+    return quoteGoRune(node->value);
+  if (auto node = std::dynamic_pointer_cast<BoolLiteralExprAST>(value))
+    return node->value ? "true" : "false";
+  if (std::dynamic_pointer_cast<NullLiteralExprAST>(value)) return "nil";
+  if (auto node = std::dynamic_pointer_cast<IdentifierExprAST>(value))
+    return identifier(node->targetMangledName.empty()
+                          ? node->name
+                          : node->targetMangledName);
+  if (auto node = std::dynamic_pointer_cast<ScopedIdentifierExprAST>(value))
+    return identifier(node->scopeName + "_" + node->memberName);
+  if (auto node = std::dynamic_pointer_cast<BinaryExprAST>(value)) {
+    if (node->isOverloadedOperator && !node->targetMangledName.empty()) {
+      const std::string left =
+          node->targetParamTypes.size() > 0
+              ? convert(node->left, node->targetParamTypes[0])
+              : expression(node->left);
+      const std::string right =
+          node->targetParamTypes.size() > 1
+              ? convert(node->right, node->targetParamTypes[1])
+              : expression(node->right);
+      return identifier(node->targetMangledName) + "(" + left + ", " + right +
+             ")";
+    }
+    if ((node->op == "==" || node->op == "!=") &&
+        (needsDeepEquality(node->left ? node->left->inferredType : nullptr) ||
+         needsDeepEquality(node->right ? node->right->inferredType : nullptr))) {
+      const std::string comparison =
+          "reflect.DeepEqual(" + expression(node->left) + ", " +
+          expression(node->right) + ")";
+      return node->op == "==" ? comparison : "(!" + comparison + ")";
+    }
+    return "(" + expression(node->left) + " " + node->op + " " +
+           expression(node->right) + ")";
+  }
+  if (auto node = std::dynamic_pointer_cast<UnaryExprAST>(value)) {
+    if (node->op == "sizeof") {
+      const std::string operand =
+          node->typeOperand
+              ? "*new(" + type(node->typeOperand) + ")"
+              : expression(node->operand);
+      return "uint64(unsafe.Sizeof(" + operand + "))";
+    }
+    return node->op + expression(node->operand);
+  }
+  if (auto node = std::dynamic_pointer_cast<PostfixUnaryExprAST>(value))
+    return expression(node->operand) + node->op;
+  if (auto node = std::dynamic_pointer_cast<MemberAccessExprAST>(value)) {
+    auto tupleType = node->object && node->object->inferredType
+                         ? node->object->inferredType->underlyingType()
+                         : nullptr;
+    if (node->memberName == "length" && tupleType &&
+        (tupleType->isArray() ||
+         (tupleType->isStruct() &&
+          ((tupleType->name == "Slice" && tupleType->typeArgs.size() == 1) ||
+           (tupleType->name == "std::Array" &&
+            tupleType->typeArgs.size() == 2) ||
+           tupleType->name == "std::string")))) {
+      if (tupleType->name == "std::Array") {
+        return "int32(len(" + expression(node->object) + ".items))";
+      }
+      return "int32(len(" + expression(node->object) + "))";
+    }
+    if (tupleType && tupleType->isTuple()) {
+      return expression(node->object) + ".F" + node->memberName;
+    }
+    return expression(node->object) + "." + identifier(node->memberName);
+  }
+  if (auto node = std::dynamic_pointer_cast<CallExprAST>(value)) {
+    auto callee = std::dynamic_pointer_cast<IdentifierExprAST>(node->callee);
+    const std::string intrinsicName =
+        node->targetMangledName.empty()
+            ? (callee ? callee->name : std::string())
+            : node->targetMangledName;
+    auto intrinsicArgument = [&](size_t index) {
+      return index < node->arguments.size() ? expression(node->arguments[index])
+                                            : std::string();
+    };
+    if (intrinsicName.find("__go_append") != std::string::npos &&
+        intrinsicName.find("__go_append_file") == std::string::npos &&
+        node->arguments.size() == 2) {
+      return "append(" + intrinsicArgument(0) + ", " + intrinsicArgument(1) +
+             ")";
+    }
+    if (intrinsicName.find("__go_slice_get") != std::string::npos &&
+        node->arguments.size() == 2) {
+      return intrinsicArgument(0) + "[" + intrinsicArgument(1) + "]";
+    }
+    if (intrinsicName.find("__go_slice_set") != std::string::npos &&
+        node->arguments.size() == 3) {
+      return intrinsicArgument(0) + "[" + intrinsicArgument(1) + "] = " +
+             intrinsicArgument(2);
+    }
+    if (intrinsicName.find("__go_slice_len") != std::string::npos &&
+        node->arguments.size() == 1) {
+      return "int32(len(" + intrinsicArgument(0) + "))";
+    }
+    if (intrinsicName.find("__go_equal") != std::string::npos &&
+        node->arguments.size() == 2) {
+      return "reflect.DeepEqual(" + intrinsicArgument(0) + ", " +
+             intrinsicArgument(1) + ")";
+    }
+    if (intrinsicName.find("__go_map_len") != std::string::npos &&
+        node->arguments.size() == 1) {
+      return "int32(len(" + intrinsicArgument(0) + ".entries))";
+    }
+    if (intrinsicName.find("__go_map_delete") != std::string::npos &&
+        node->arguments.size() == 2) {
+      TypePtr mapType = node->arguments[0] && node->arguments[0]->inferredType
+                            ? node->arguments[0]->inferredType->underlyingType()
+                            : nullptr;
+      const std::string mapArgument =
+          mapType && mapType->isPointer()
+              ? intrinsicArgument(0)
+              : "&(" + intrinsicArgument(0) + ")";
+      return "__glang_map_delete(" + mapArgument + ", " +
+             intrinsicArgument(1) + ")";
+    }
+    if (intrinsicName.find("__go_map_keys") != std::string::npos &&
+        node->arguments.size() == 1) {
+      return "__glang_map_keys(" + intrinsicArgument(0) + ")";
+    }
+    if (intrinsicName.find("__go_panic") != std::string::npos &&
+        node->arguments.size() == 1) {
+      return "panic(" + intrinsicArgument(0) + ")";
+    }
+    if (intrinsicName.find("__go_exit") != std::string::npos &&
+        node->arguments.size() == 1) {
+      return "os.Exit(int(" + intrinsicArgument(0) + "))";
+    }
+    if ((intrinsicName.find("__go_panic") != std::string::npos ||
+         intrinsicName.find("__go_panic_string") != std::string::npos) &&
+        node->arguments.size() == 1) {
+      return "panic(" + intrinsicArgument(0) + ")";
+    }
+    auto memberCallee =
+        std::dynamic_pointer_cast<MemberAccessExprAST>(node->callee);
+    std::string result;
+    if (!node->targetMangledName.empty()) {
+      result = identifier(node->targetMangledName);
+    } else if (callee) {
+      result = identifier(callee->name);
+    } else {
+      result = expression(node->callee);
+    }
+    result += "(";
+    bool hasReceiver = false;
+    if (memberCallee && !node->targetMangledName.empty()) {
+      std::string receiver = expression(memberCallee->object);
+      TypePtr receiverType = memberCallee->object
+                                 ? memberCallee->object->inferredType
+                                 : nullptr;
+      TypePtr parameterType =
+          node->targetParamTypes.empty() ? nullptr
+                                         : node->targetParamTypes.front();
+      TypePtr normalizedParameter =
+          parameterType ? parameterType->underlyingType() : nullptr;
+      TypePtr normalizedReceiver =
+          receiverType ? receiverType->underlyingType() : nullptr;
+      if (normalizedParameter && normalizedParameter->isPointer() &&
+          (!normalizedReceiver || !normalizedReceiver->isPointer())) {
+        receiver = "&(" + receiver + ")";
+      }
+      result += receiver;
+      hasReceiver = true;
+    }
+    for (size_t i = 0; i < node->arguments.size(); ++i) {
+      if (i || hasReceiver) result += ", ";
+      result += expression(node->arguments[i]);
+    }
+    return result + ")";
+  }
+  if (auto node = std::dynamic_pointer_cast<StaticMethodCallExprAST>(value)) {
+    const bool inlineAsm =
+        node->methodName == "asm" &&
+        (node->targetType == "std" || node->targetType == "std::low");
+    if (inlineAsm) {
+      if (node->arguments.size() != 1) {
+        error(node->loc, "std::asm expects one Go source string literal");
+        return "";
+      }
+      auto source =
+          std::dynamic_pointer_cast<StringLiteralExprAST>(node->arguments[0]);
+      if (!source) {
+        error(node->loc,
+              "std::asm requires a compile-time Go source string literal");
+        return "";
+      }
+      if (node->targetType == "std" && !node->templateArgs.empty()) {
+        error(node->loc, "std::asm does not take a type argument");
+        return "";
+      }
+      if (node->targetType == "std::low" &&
+          node->templateArgs.size() != 1) {
+        error(node->loc,
+              "std::low::asm requires an explicit result type argument");
+        return "";
+      }
+      return source->value;
+    }
+    std::string result = identifier(node->targetMangledName.empty()
+                                        ? node->targetType + "_" +
+                                              node->methodName
+                                        : node->targetMangledName);
+    result += "(";
+    for (size_t i = 0; i < node->arguments.size(); ++i) {
+      if (i) result += ", ";
+      result += expression(node->arguments[i]);
+    }
+    return result + ")";
+  }
+  if (auto node = std::dynamic_pointer_cast<AssignExprAST>(value)) {
+    auto index = std::dynamic_pointer_cast<IndexExprAST>(node->target);
+    auto indexTargetType =
+        index && index->target && index->target->inferredType
+            ? index->target->inferredType->underlyingType()
+            : nullptr;
+    if (node->op == "=" && index && indexTargetType &&
+        indexTargetType->isHashMap()) {
+      return "__glang_map_set(&(" + expression(index->target) + "), " +
+             expression(index->index) + ", " + expression(node->value) + ")";
+    }
+    if (node->isIndexAssignOperator &&
+        node->targetMangledName.find("__go_slice_set") != std::string::npos &&
+        index) {
+      return expression(index->target) + "[" + expression(index->index) +
+             "] = " + expression(node->value);
+    }
+    if (node->isOverloadedOperator && !node->targetMangledName.empty()) {
+      std::string receiver = expression(node->target);
+      if (node->targetPassByAddress) {
+        receiver = "&(" + receiver + ")";
+      }
+      const std::string value =
+          node->targetParamTypes.size() > 1
+              ? convert(node->value, node->targetParamTypes[1])
+              : expression(node->value);
+      return identifier(node->targetMangledName) + "(" + receiver + ", " +
+             value + ")";
+    }
+    return expression(node->target) + " " + node->op + " " +
+           convert(node->value,
+                   node->target ? node->target->inferredType : nullptr);
+  }
+  if (auto node = std::dynamic_pointer_cast<IndexExprAST>(value)) {
+    auto targetType = node->target && node->target->inferredType
+                          ? node->target->inferredType->underlyingType()
+                          : nullptr;
+    if (targetType && targetType->isHashMap()) {
+      return "__glang_map_get(&(" + expression(node->target) + "), " +
+             expression(node->index) + ")";
+    }
+    return expression(node->target) + "[" + expression(node->index) + "]";
+  }
+  if (auto node = std::dynamic_pointer_cast<SliceExprAST>(value)) {
+    return expression(node->target) + "[" +
+           (node->startExpr ? expression(node->startExpr) : "") + ":" +
+           (node->endExpr ? expression(node->endExpr) : "") + "]";
+  }
+  if (auto node = std::dynamic_pointer_cast<ArrayLiteralExprAST>(value)) {
+    std::string result = type(node->inferredType) + "{";
+    for (size_t i = 0; i < node->elements.size(); ++i) {
+      if (i) result += ", ";
+      result += expression(node->elements[i]);
+    }
+    return result + "}";
+  }
+  if (auto node = std::dynamic_pointer_cast<MapLiteralExprAST>(value)) {
+    auto mapType = node->inferredType ? node->inferredType->underlyingType()
+                                      : nullptr;
+    if (!mapType || !mapType->isHashMap()) {
+      error(node->loc, "map literal has no resolved hashmap type");
+      return "__GlangMap[any, any]{}";
+    }
+    const std::string keyType = type(mapType->keyType);
+    const std::string valueType = type(mapType->elementType);
+    std::string result = "__GlangMap[" + keyType + ", " + valueType +
+                         "]{entries: []__GlangMapEntry[" + keyType + ", " +
+                         valueType + "]{";
+    for (size_t i = 0; i < node->entries.size(); ++i) {
+      if (i) result += ", ";
+      result += "{key: " + expression(node->entries[i].first) +
+                ", value: " + expression(node->entries[i].second) + "}";
+    }
+    return result + "}}";
+  }
+  if (auto node = std::dynamic_pointer_cast<TupleLiteralExprAST>(value)) {
+    std::string result = type(node->inferredType) + "{";
+    for (size_t i = 0; i < node->elements.size(); ++i) {
+      if (i) result += ", ";
+      result += expression(node->elements[i]);
+    }
+    return result + "}";
+  }
+  if (auto node = std::dynamic_pointer_cast<StructInitExprAST>(value)) {
+    auto valueType = node->inferredType ? node->inferredType->underlyingType()
+                                        : nullptr;
+    if (valueType && valueType->isUnion()) {
+      if (node->fieldInits.empty()) return type(value->inferredType) + "{}";
+      const std::string constructor = "make_" + type(valueType);
+      return constructor + "(" +
+             expression(node->fieldInits.front().second) + ")";
+    }
+    std::string result = type(value->inferredType) + "{";
+    size_t index = 0;
+    for (const auto& field : node->fieldInits) {
+      if (index++) result += ", ";
+      if (field.first.rfind("_pos_", 0) != 0) {
+        result += identifier(field.first) + ": ";
+      }
+      result += expression(field.second);
+    }
+    return result + "}";
+  }
+  if (auto node = std::dynamic_pointer_cast<IfExprAST>(value)) {
+    const std::string temp = "_glang_if_" + std::to_string(m_tempId++);
+    std::string result = "func() " + type(node->inferredType) + " { if " +
+                         expression(node->condition) + " { return " +
+                         expression(node->thenBranch) + " }; ";
+    if (node->elseBranch) result += "return " + expression(node->elseBranch);
+    else result += "var " + temp + " " + type(node->inferredType) +
+                   "; return " + temp;
+    return result + " }()";
+  }
+  if (auto node = std::dynamic_pointer_cast<SwitchExprAST>(value))
+    return switchExpression(node);
+  if (auto node = std::dynamic_pointer_cast<CastExprAST>(value))
+    return type(node->targetTypeAst) + "(" + expression(node->expr) + ")";
+  if (auto node = std::dynamic_pointer_cast<ClosureExprAST>(value)) {
+    std::string result = "func(";
+    for (size_t i = 0; i < node->params.size(); ++i) {
+      if (i) result += ", ";
+      result += identifier(node->params[i].name) + " " +
+                type(node->params[i].typeAst);
+    }
+    result += ")";
+    TypePtr inferredType =
+        node->inferredType ? node->inferredType->underlyingType() : nullptr;
+    TypePtr inferredReturn =
+        inferredType && (inferredType->isClosure() || inferredType->isFunction())
+            ? inferredType->returnType
+            : nullptr;
+    if (node->returnTypeAst && type(node->returnTypeAst) != "") {
+      result += " " + type(node->returnTypeAst);
+    } else if (inferredReturn && !inferredReturn->isVoid()) {
+      result += " " + type(inferredReturn);
+    }
+    if (auto body = std::dynamic_pointer_cast<BlockExprAST>(node->body)) {
+      result += " " + block(body, 0);
+    } else {
+      result += " { return " + expression(node->body) + " }";
+    }
+    return result;
+  }
+  if (auto node = std::dynamic_pointer_cast<BlockExprAST>(value)) {
+    const std::string resultName = "_glang_block_" + std::to_string(m_tempId++);
+    return "func() " + type(node->inferredType) + " { var " + resultName + " " +
+           type(node->inferredType) + "; " + block(node, 0) + " return " +
+           resultName + " }()";
+  }
+  if (std::dynamic_pointer_cast<YieldExprAST>(value)) {
+    error(value->loc, "yield expressions require an async runtime");
+    return "nil";
+  }
+  error(value->loc, "expression is not supported by the Go backend");
+  return "nil";
+}
+
+std::string GoCodeGen::statement(StmtPtr value, int level) {
+  if (!value) return "";
+  const std::string pad = indent(level);
+  if (auto node = std::dynamic_pointer_cast<VarDeclStmtAST>(value)) {
+    std::string result = pad + "var " + identifier(node->name) + " " +
+                         type(node->inferredType);
+    if (node->initializer) {
+      result += " = " + convert(node->initializer, node->inferredType);
+    }
+    return result + "\n" + pad + "_ = " + identifier(node->name) + "\n";
+  }
+  if (auto node = std::dynamic_pointer_cast<ReturnStmtAST>(value)) {
+    if (node->value) {
+      auto returnType = node->value->inferredType;
+      return pad + "return " + expression(node->value) + "\n";
+    }
+    return pad + "return\n";
+  }
+  if (auto node = std::dynamic_pointer_cast<BreakStmtAST>(value)) {
+    (void)node;
+    return pad + "break\n";
+  }
+  if (std::dynamic_pointer_cast<ContinueStmtAST>(value)) return pad + "continue\n";
+  if (auto node = std::dynamic_pointer_cast<DeferStmtAST>(value)) {
+    return pad + "defer func() {\n" + statement(node->deferredStmt, level + 1) +
+           pad + "}()\n";
+  }
+  if (auto node = std::dynamic_pointer_cast<WhileStmtAST>(value)) {
+    return pad + "for " + expression(node->condition) + " " +
+           statement(node->body, level);
+  }
+  if (auto node = std::dynamic_pointer_cast<DoWhileStmtAST>(value)) {
+    return pad + "for {\n" + statement(node->body, level + 1) + pad +
+           "  if !(" + expression(node->condition) + ") { break }\n" + pad +
+           "}\n";
+  }
+  if (auto node = std::dynamic_pointer_cast<ForStmtAST>(value)) {
+    std::string init;
+    if (auto var = std::dynamic_pointer_cast<VarDeclStmtAST>(node->init)) {
+      std::string initialValue =
+          var->initializer ? convert(var->initializer, var->inferredType)
+                           : "nil";
+      if (var->initializer && var->typeAst) {
+        const std::string declaredType = type(var->typeAst);
+        static const std::unordered_set<std::string> integerTypes = {
+            "int8", "int16", "int32", "int64", "int", "uint8", "uint16",
+            "uint32", "uint64", "uint"};
+        if (integerTypes.count(declaredType)) {
+          initialValue = declaredType + "(" + expression(var->initializer) +
+                         ")";
+        }
+      }
+      init = identifier(var->name) + " := " + initialValue;
+    } else if (auto expr = std::dynamic_pointer_cast<ExprStmtAST>(node->init)) {
+      init = expression(expr->expr);
+    }
+    return pad + "for " + init + "; " +
+           (node->condition ? expression(node->condition) : "") + "; " +
+           (node->post ? expression(node->post) : "") + " " +
+           statement(node->body, level);
+  }
+  if (auto node = std::dynamic_pointer_cast<ForEachStmtAST>(value)) {
+    if (node->loweredLoop) return statement(node->loweredLoop, level);
+    return pad + "for _, " + identifier(node->elementName) + " := range " +
+           expression(node->iterable) + " " + statement(node->body, level);
+  }
+  if (auto node = std::dynamic_pointer_cast<ExprStmtAST>(value)) {
+    if (auto blockExpr = std::dynamic_pointer_cast<BlockExprAST>(node->expr))
+      return block(blockExpr, level);
+    if (auto ifExpr = std::dynamic_pointer_cast<IfExprAST>(node->expr)) {
+      std::string result = pad + "if " + expression(ifExpr->condition) + " ";
+      if (auto body = std::dynamic_pointer_cast<BlockExprAST>(ifExpr->thenBranch))
+        result += block(body, level);
+      else
+        result += "{\n" + statement(
+            std::make_shared<ExprStmtAST>(ifExpr->thenBranch->loc,
+                                          ifExpr->thenBranch),
+            level + 1) + pad + "}\n";
+      if (ifExpr->elseBranch) {
+        if (!result.empty() && result.back() == '\n') result.pop_back();
+        result += " else ";
+        if (auto body =
+                std::dynamic_pointer_cast<BlockExprAST>(ifExpr->elseBranch))
+          result += block(body, level);
+        else
+          result += "{\n" + statement(
+              std::make_shared<ExprStmtAST>(ifExpr->elseBranch->loc,
+                                            ifExpr->elseBranch),
+              level + 1) + pad + "}\n";
+      }
+      return result;
+    }
+    return pad + expression(node->expr) + "\n";
+  }
+  error(value->loc, "statement is not supported by the Go backend");
+  return "";
+}
+
+std::string GoCodeGen::block(std::shared_ptr<BlockExprAST> value, int level) {
+  if (!value) return "{ }\n";
+  std::string result = "{\n";
+  for (const auto& item : value->statements) result += statement(item, level + 1);
+  if (value->yieldExpr) {
+    result += indent(level + 1) + "return " + expression(value->yieldExpr) +
+              "\n";
+  }
+  return result + indent(level) + "}\n";
+}
+
+std::string GoCodeGen::generate(const std::vector<ASTNodePtr>& nodes,
+                                const std::vector<StmtPtr>& topStatements) {
+  m_errors.clear();
+  m_unions.clear();
+  m_tempId = 0;
+  m_hasIntMain = false;
+  m_hasNumericConstraints = false;
+  for (const auto& node : nodes) {
+    if (auto declaration = std::dynamic_pointer_cast<UnionDeclAST>(node))
+      m_unions.push_back(declaration);
+    if (auto declaration = std::dynamic_pointer_cast<FunctionDeclAST>(node)) {
+      if (declaration->name == "main" && declaration->returnTypeAst &&
+          type(declaration->returnTypeAst) != "") {
+        m_hasIntMain = true;
+      }
+      m_hasNumericConstraints =
+          m_hasNumericConstraints || needsNumericConstraint(declaration);
+    }
+  }
+  std::ostringstream out;
+  out << "package main\n\n";
+  for (const auto& node : nodes) {
+    if (auto declaration = std::dynamic_pointer_cast<StructDeclAST>(node)) {
+      out << structDecl(declaration);
+    } else if (auto declaration =
+                   std::dynamic_pointer_cast<UnionDeclAST>(node)) {
+      out << unionDecl(declaration);
+    } else if (auto declaration =
+                   std::dynamic_pointer_cast<EnumDeclAST>(node)) {
+      out << "type " << identifier(declaration->name) << " int\nconst (\n";
+      for (size_t i = 0; i < declaration->enumerators.size(); ++i) {
+        out << "  " << identifier(declaration->name + "_" +
+                                  declaration->enumerators[i])
+            << " " << identifier(declaration->name) << " = " << i << "\n";
+      }
+      out << ")\n\n";
+    } else if (auto declaration =
+                   std::dynamic_pointer_cast<TypeAliasDeclAST>(node)) {
+      out << "type " << identifier(declaration->aliasName) << " = "
+          << type(declaration->targetTypeAst) << "\n\n";
+    } else if (auto declaration =
+                   std::dynamic_pointer_cast<FunctionDeclAST>(node)) {
+      out << function(declaration);
+    }
+  }
+  if (!topStatements.empty()) {
+    bool hasMain = false;
+    for (const auto& node : nodes) {
+      auto declaration = std::dynamic_pointer_cast<FunctionDeclAST>(node);
+      hasMain = hasMain || (declaration && declaration->name == "main");
+    }
+    out << (hasMain ? "func init() {\n" : "func main() {\n");
+    for (const auto& item : topStatements) out << statement(item, 1);
+    out << "}\n";
+  }
+  std::string generated = out.str();
+  const size_t bodyStart = generated.find("\n\n");
+  if (bodyStart == std::string::npos) return generated;
+  const std::string body = generated.substr(bodyStart + 2);
+  const bool usesOs = body.find("os.") != std::string::npos;
+  const bool usesFilepath = body.find("filepath.") != std::string::npos;
+  const bool usesFmt = body.find("fmt.") != std::string::npos;
+  const bool usesUnicode = body.find("unicode.") != std::string::npos;
+  const bool usesUtf8 = body.find("utf8.") != std::string::npos;
+  const bool usesStrings = body.find("strings.") != std::string::npos;
+  const bool usesReflect = body.find("reflect.") != std::string::npos;
+  const bool usesUnsafe = body.find("unsafe.Sizeof(") != std::string::npos;
+  const bool usesHashMap = body.find("__GlangMap[") != std::string::npos;
+  std::ostringstream result;
+  result << "package main\n\n";
+  std::vector<std::string> imports;
+  if (m_hasIntMain || usesOs ||
+      body.find("os.Exit(") != std::string::npos) {
+    imports.push_back("os");
+  }
+  if (usesFilepath) imports.push_back("path/filepath");
+  if (usesFmt) imports.push_back("fmt");
+  if (usesUnicode) imports.push_back("unicode");
+  if (usesUtf8) imports.push_back("unicode/utf8");
+  if (usesStrings) imports.push_back("strings");
+  if (usesReflect || usesHashMap) imports.push_back("reflect");
+  if (usesUnsafe) imports.push_back("unsafe");
+  if (!imports.empty()) {
+    result << "import (\n";
+    for (const auto& imported : imports) {
+      result << "  \"" << imported << "\"\n";
+    }
+    result << ")\n\n";
+  }
+  if (m_hasNumericConstraints) {
+    result << "type __GlangNumber interface {\n"
+           << "  ~int8 | ~int16 | ~int32 | ~int64 | ~int | ~uint8 | ~uint16 | "
+              "~uint32 | ~uint64 | ~uint | ~float32 | ~float64\n"
+           << "}\n\n";
+  }
+  if (usesHashMap) {
+    result << "type __GlangMapEntry[K any, V any] struct { key K; value V }\n"
+           << "type __GlangMap[K any, V any] struct { "
+              "entries []__GlangMapEntry[K, V] }\n"
+           << "func __glang_map_get[K any, V any](m *__GlangMap[K, V], "
+              "key K) struct { F0 V; F1 bool } {\n"
+           << "  for _, entry := range m.entries {\n"
+           << "    if reflect.DeepEqual(entry.key, key) { "
+              "return struct { F0 V; F1 bool }{F0: entry.value, F1: true} }\n"
+           << "  }\n"
+           << "  return struct { F0 V; F1 bool }{}\n"
+           << "}\n"
+           << "func __glang_map_keys[K any, V any](m __GlangMap[K, V]) []K {\n"
+           << "  keys := make([]K, 0, len(m.entries))\n"
+           << "  for _, entry := range m.entries { keys = append(keys, entry.key) }\n"
+           << "  return keys\n"
+           << "}\n"
+           << "func __glang_map_set[K any, V any](m *__GlangMap[K, V], "
+              "key K, value V) {\n"
+           << "  for i := range m.entries {\n"
+           << "    if reflect.DeepEqual(m.entries[i].key, key) { "
+              "m.entries[i].value = value; return }\n"
+           << "  }\n"
+           << "  m.entries = append(m.entries, __GlangMapEntry[K, V]{"
+              "key: key, value: value})\n"
+           << "}\n"
+           << "func __glang_map_delete[K any, V any](m *__GlangMap[K, V], "
+              "key K) {\n"
+           << "  for i := range m.entries {\n"
+           << "    if reflect.DeepEqual(m.entries[i].key, key) {\n"
+           << "      m.entries = append(m.entries[:i], m.entries[i+1:]...)\n"
+           << "      return\n"
+           << "    }\n"
+           << "  }\n"
+           << "}\n\n";
+  }
+  result << body;
+  return result.str();
+}
+
+}  // namespace Glang

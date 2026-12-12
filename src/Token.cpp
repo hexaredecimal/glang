@@ -51,6 +51,7 @@ std::string tokenKindToString(TokenKind kind) {
         case TokenKind::FloatLiteral: return "FloatLiteral";
         case TokenKind::CharLiteral: return "CharLiteral";
         case TokenKind::StringLiteral: return "StringLiteral";
+        case TokenKind::SymbolLiteral: return "SymbolLiteral";
 
         case TokenKind::CustomOperator: return "operator";
         case TokenKind::QuotedOperator: return "quoted operator";

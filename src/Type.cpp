@@ -61,6 +61,10 @@ TypePtr substituteType(
         result->fields[i].type = substituteType(
             type->fields[i].type.get(), typeBindings, substitutedTypes);
     }
+    for (size_t i = 0; i < type->unionVariants.size(); ++i) {
+        result->unionVariants[i] = substituteType(
+            type->unionVariants[i].get(), typeBindings, substitutedTypes);
+    }
     for (size_t i = 0; i < type->paramTypes.size(); ++i) {
         result->paramTypes[i] = substituteType(
             type->paramTypes[i].get(), typeBindings, substitutedTypes);
@@ -152,10 +156,12 @@ TypePtr Type::makeEnum(std::string name, std::vector<std::string> enums) {
     return t;
 }
 
-TypePtr Type::makeFunction(std::vector<TypePtr> params, TypePtr ret) {
+TypePtr Type::makeFunction(std::vector<TypePtr> params, TypePtr ret,
+                           bool isVariadic) {
     auto t = std::make_shared<Type>(TypeKind::Function);
     t->paramTypes = std::move(params);
     t->returnType = std::move(ret);
+    t->isVariadic = isVariadic;
     return t;
 }
 
@@ -261,6 +267,10 @@ std::string Type::toString() const {
                 if (i > 0) res += ", ";
                 res += paramTypes[i] ? paramTypes[i]->toString() : "?";
             }
+            if (isVariadic) {
+                if (!paramTypes.empty()) res += ", ";
+                res += "...";
+            }
             res += ")" + (returnType ? returnType->toString() : "void");
             break;
         }
@@ -337,6 +347,7 @@ bool Type::equals(const TypePtr& other, bool checkTopLevelConst) const {
         return true;
     }
     if (a->kind == TypeKind::Function || a->kind == TypeKind::Closure) {
+        if (a->isVariadic != b->isVariadic) return false;
         if (a->paramTypes.size() != b->paramTypes.size()) return false;
         for (size_t i = 0; i < a->paramTypes.size(); ++i) {
             if (!a->paramTypes[i] || !b->paramTypes[i]) {
@@ -449,6 +460,7 @@ std::string mangleType(TypePtr type, bool includeConst) {
             for (const auto& p : cur->paramTypes) {
                 res += mangleType(p, false) + "_";
             }
+            if (cur->isVariadic) res += "V_";
             res += mangleType(cur->returnType, false);
             return res;
         }

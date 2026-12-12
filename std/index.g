@@ -1,14 +1,12 @@
-// Built-in value/addressable indexing for raw pointers and fixed-size arrays
-// implemented via standard library index_operator overloads.
+[[extern]]
+T __go_slice_get<T>(T[] values, int index);
+[[extern]]
+void __go_slice_set<T>(T[] values, int index, T value);
 
-[[index_operator]] T* `&[]`<T>(T* ptr, int index) => ptr + index;
-[[index_operator]] T* `&[]`<T>(T* ptr, uint index) => ptr + index;
-[[index_operator]] T* `&[]`<T>(T* ptr, long index) => ptr + index;
-[[index_operator]] T* `&[]`<T>(T* ptr, ulong index) => ptr + index;
-[[index_operator]] T* `&[]`<T>(T* ptr, size_t index) => ptr + index;
+[[index_operator]]
+T `[]`(T[] values, int index) =>
+    __go_slice_get(values, index);
 
-[[index_operator]] T* `&[]`<T, const ulong N>(T[N] arr, int index) => (arr as T*) + index;
-[[index_operator]] T* `&[]`<T, const ulong N>(T[N] arr, uint index) => (arr as T*) + index;
-[[index_operator]] T* `&[]`<T, const ulong N>(T[N] arr, long index) => (arr as T*) + index;
-[[index_operator]] T* `&[]`<T, const ulong N>(T[N] arr, ulong index) => (arr as T*) + index;
-[[index_operator]] T* `&[]`<T, const ulong N>(T[N] arr, size_t index) => (arr as T*) + index;
+[[index_operator]]
+void `[]=`(T[] values, int index, T value) =>
+    __go_slice_set(values, index, value);

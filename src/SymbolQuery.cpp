@@ -911,8 +911,8 @@ void SymbolQueryEngine::visitDecl(const DeclPtr& decl, int scopeId) {
             std::vector<TypePtr> tParams;
             for (const auto& tp : uDecl->typeParams) tParams.push_back(Type::makeGenericParam(tp));
             uType = Type::makeUnion(uDecl->name, tParams);
-            for (const auto& f : uDecl->fields) {
-                uType->fields.push_back({f.name, resolveTypeAstFallback(f.typeAst)});
+            for (const auto& v : uDecl->variants) {
+                uType->unionVariants.push_back(resolveTypeAstFallback(v));
             }
         }
 

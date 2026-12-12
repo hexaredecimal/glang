@@ -28,7 +28,7 @@ static const char *compiler_sources[] = {
     "src/Type.cpp",
     "src/SymbolTable.cpp",
     "src/TypeChecker.cpp",
-    "src/CppCodeGen.cpp",
+    "src/GoCodeGen.cpp",
     "src/SymbolQuery.cpp",
     "src/LSPServer.cpp",
 };
@@ -298,8 +298,9 @@ static void build_cui_library() {
 
 void build_config(args::Subparser& parser) {
   args::Flag glang(parser, "glang", "Build glang compiler", {"g", "glang"});
-  args::Flag test_runner(parser, "test_runner", "Build the test runner",
-                         {"t", "tests"});
+  args::ValueFlag<std::string> output(parser, "output",
+                                      "Compiler executable output path",
+                                      {'o', "output"});
   args::Flag cui(parser, "cui", "Build the vendored CUI static library",
                  {"cui"});
 
@@ -335,33 +336,107 @@ void build_config(args::Subparser& parser) {
     return;
   }
 
-  if (!glang && !test_runner) {
-    build_target("build/gcli", "src/main.cpp");
-    build_target("build/test_runner", "tools/test-runner.cpp");
-    return;
+  const std::string target = output ? output.Get() : "build/gcli";
+  build_target(target.c_str(), "src/main.cpp");
+}
+
+static bool run_test_case(const std::filesystem::path& source,
+                          bool expectCompileFailure) {
+  const std::string sourcePath = source.string();
+  std::filesystem::path outputPath =
+      std::filesystem::path("build/tests") / source.stem();
+#if defined(_WIN32) || defined(_WIN64)
+  outputPath += ".exe";
+#endif
+  const std::string output = outputPath.string();
+  const std::string compiler =
+#if defined(_WIN32) || defined(_WIN64)
+      "build/gcli_go_test.exe";
+#else
+      "build/gcli_go_test";
+#endif
+
+  Nob_Cmd build = {0};
+  nob_cmd_append(&build, compiler.c_str(), "build", "--output", output.c_str(),
+                 sourcePath.c_str());
+  const bool compiled = nob_cmd_run(&build);
+  if (expectCompileFailure) {
+    if (compiled) {
+      nob_log(NOB_ERROR, "Expected %s to fail compilation",
+              sourcePath.c_str());
+      return false;
+    }
+    nob_log(NOB_INFO, "PASS (expected compile failure): %s",
+            sourcePath.c_str());
+    return true;
+  }
+  if (!compiled) {
+    nob_log(NOB_ERROR, "Test failed to compile: %s", sourcePath.c_str());
+    return false;
   }
 
-  if (test_runner) {
-    build_target("build/test_runner", "tools/test-runner.cpp");
-    return;
+  Nob_Cmd run = {0};
+  nob_cmd_append(&run, output.c_str());
+  if (!nob_cmd_run(&run)) {
+    nob_log(NOB_ERROR, "Test executable failed: %s", sourcePath.c_str());
+    return false;
   }
-
-  build_target("build/gcli", "src/main.cpp");
+  nob_log(NOB_INFO, "PASS: %s", sourcePath.c_str());
+  return true;
 }
 
 void run_tests(args::Subparser& parser) {
   parser.Parse();
-
-  Nob_Cmd cmd = {0};
 #if defined(_WIN32) || defined(_WIN64)
-  nob_cmd_append(&cmd, "build/test_runner.exe");
+  const char* compiler = "build/gcli_go_test.exe";
 #else
-  nob_cmd_append(&cmd, "build/test_runner");
+  const char* compiler = "build/gcli_go_test";
 #endif
+  build_target(compiler, "src/main.cpp");
 
-  if (!nob_cmd_run(&cmd)) {
-    nob_log(NOB_ERROR, "Failed to run tests");
-    return;
+  std::error_code error;
+  std::filesystem::create_directories("build/tests", error);
+  if (error) {
+    nob_log(NOB_ERROR, "Could not create build/tests: %s",
+            error.message().c_str());
+    exit(1);
+  }
+
+  std::vector<std::filesystem::path> tests;
+  for (const auto& entry : std::filesystem::directory_iterator("tests", error)) {
+    if (error) break;
+    if (entry.is_regular_file() && entry.path().extension() == ".g") {
+      tests.push_back(entry.path());
+    }
+  }
+  if (error) {
+    nob_log(NOB_ERROR, "Could not enumerate tests: %s",
+            error.message().c_str());
+    exit(1);
+  }
+  std::sort(tests.begin(), tests.end());
+  tests.push_back("examples/tagged_union.g");
+
+  for (const auto& test : tests) {
+    if (!run_test_case(test, false)) exit(1);
+  }
+
+  std::vector<std::filesystem::path> compileFailures;
+  for (const auto& entry :
+       std::filesystem::directory_iterator("tests/compile_fail", error)) {
+    if (error) break;
+    if (entry.is_regular_file() && entry.path().extension() == ".g") {
+      compileFailures.push_back(entry.path());
+    }
+  }
+  if (error) {
+    nob_log(NOB_ERROR, "Could not enumerate compile-failure tests: %s",
+            error.message().c_str());
+    exit(1);
+  }
+  std::sort(compileFailures.begin(), compileFailures.end());
+  for (const auto& test : compileFailures) {
+    if (!run_test_case(test, true)) exit(1);
   }
 }
 

@@ -57,6 +57,7 @@ enum class TokenKind {
     FloatLiteral,
     CharLiteral,
     StringLiteral,
+    SymbolLiteral,
 
     // Operators & Symbols
     CustomOperator,// User-defined operator symbol, e.g. ??

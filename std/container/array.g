@@ -1,70 +1,36 @@
 import std.prelude;
+import std.index;
+import std.panic;
 import std.iter;
 
-struct std::array {}
-
-/// A fixed-size stack-allocated generic array wrapper of `N` elements of type `T`.
-struct Array<T, const ulong N> {
-    T[N] data;
+struct std::Array<T, const int N> {
+    T[N] items;
 }
 
-/// Create a zero-initialized `Array<T, N>`.
-Array<T, N> Array<T, const ulong N>::new() => Array<T, N>{};
+std::Array<T, N> std::Array<T, N>::new() => std::Array<T, N>{};
 
-/// Create an `Array<T, N>` filled with `value`.
-Array<T, N> Array<T, const ulong N>::filled(T value) {
-    Array<T, N> arr;
-    for (ulong i = 0 as ulong; i < N; i += (1 as ulong)) {
-        arr.data[i] = value;
+std::Iterator<T> iter<T, const int N>(const std::Array<T, N>* self) =>
+    std::Iterator<T>{values: self.items[0..], index: 0};
+
+int length<T, const int N>(const std::Array<T, N>* self) =>
+    self.items.length;
+
+int size<T, const int N>(const std::Array<T, N>* self) =>
+    length(self);
+
+bool is_empty<T, const int N>(const std::Array<T, N>* self) =>
+    length(self) == 0;
+
+T get<T, const int N>(const std::Array<T, N>* self, int index) {
+    if (index < 0 || index >= length(self)) {
+        panic("Array index out of bounds");
     }
-    return arr;
+    return self.items[index];
 }
 
-/// Number of elements in the array (`N`).
-ulong std::array::len<T, const ulong N>(Array<T, N>* self) => N;
-
-/// Pointer to the first element of the array.
-T* std::array::data<T, const ulong N>(Array<T, N>* self) => &self.data[0];
-T[N] std::array::to_static<T, const ulong N>(Array<T, N>* self) => self.data;
-
-
-
-/// Fill every element in the array with `value`.
-void std::array::fill<T, const ulong N>(Array<T, N>* self, T value) {
-    for (ulong i = 0 as ulong; i < N; i += (1 as ulong)) {
-        self.data[i] = value;
+void set<T, const int N>(std::Array<T, N>* self, int index, T value) {
+    if (index < 0 || index >= length(self)) {
+        panic("Array index out of bounds");
     }
+    self.items[index] = value;
 }
-
-/// Read element at `index`.
-T std::array::get<T, const ulong N>(Array<T, N>* self, ulong index) => self.data[index];
-
-/// Write `value` at `index`.
-void std::array::set<T, const ulong N>(Array<T, N>* self, ulong index, T value) {
-    self.data[index] = value;
-}
-
-/// Iterator over elements of an `Array<T, N>`.
-Iterator<T> iter<T, const ulong N>(Array<T, N>* self) {
-    return Iterator<T>::new(&self.data[0], N as int);
-}
-
-// Free-function forms keep every operation usable through UFCS.
-ulong length<T, const ulong N>(Array<T, N>* self) => std::array::len(self);
-T* data<T, const ulong N>(Array<T, N>* self) => std::array::data(self);
-T[N] to_static<T, const ulong N>(Array<T, N>* self) => std::array::to_static(self);
-void fill<T, const ulong N>(Array<T, N>* self, T value) => std::array::fill(self, value);
-T get<T, const ulong N>(Array<T, N>* self, ulong index) => std::array::get(self, index);
-void set<T, const ulong N>(Array<T, N>* self, ulong index, T value) => std::array::set(self, index, value);
-
-[[index_operator]] T* `&[]`<T, const ulong N>(Array<T, N>* self, int index) => (&self.data[0]) + index;
-[[index_operator]] T* `&[]`<T, const ulong N>(Array<T, N>* self, uint index) => (&self.data[0]) + index;
-[[index_operator]] T* `&[]`<T, const ulong N>(Array<T, N>* self, long index) => (&self.data[0]) + index;
-[[index_operator]] T* `&[]`<T, const ulong N>(Array<T, N>* self, ulong index) => (&self.data[0]) + index;
-[[index_operator]] T* `&[]`<T, const ulong N>(Array<T, N>* self, size_t index) => (&self.data[0]) + index;
-
-[[index_operator]] const T* `&[]`<T, const ulong N>(const Array<T, N>* self, int index) => (&self.data[0]) + index;
-[[index_operator]] const T* `&[]`<T, const ulong N>(const Array<T, N>* self, uint index) => (&self.data[0]) + index;
-[[index_operator]] const T* `&[]`<T, const ulong N>(const Array<T, N>* self, long index) => (&self.data[0]) + index;
-[[index_operator]] const T* `&[]`<T, const ulong N>(const Array<T, N>* self, ulong index) => (&self.data[0]) + index;
-[[index_operator]] const T* `&[]`<T, const ulong N>(const Array<T, N>* self, size_t index) => (&self.data[0]) + index;

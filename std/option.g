@@ -1,57 +1,73 @@
-
-import std.lib; 
-import std.variant;
+import std.prelude;
 import std.panic;
 
-struct std::Option<T> {
-    std::VariantKind kind;
+struct std::None {}
+
+struct std::Some<T> {
     T value;
 }
 
-type Option<T> = std::Option<T>;
+union std::Option<T> { std::None, std::Some<T> };
 
-std::Option<T> std::some<T>(T value) => std::Option{std::VariantKind::Some, value};
-std::Option<T> std::none<T>() {
-    T def;
-    return std::Option{std::VariantKind::None, def};
+std::Option<T> some<T>(T value) {
+    std::Option<T> result = std::Some<T>{value: value};
+    return result;
+}
+
+std::Option<T> none<T>() {
+    std::Option<T> result = std::None{};
+    return result;
+}
+
+bool is_some<T>(std::Option<T> value) =>
+    switch (value) {
+        case std::Some<T>{} -> true
+        case std::None{} -> false
+    };
+
+bool is_none<T>(std::Option<T> value) => !is_some(value);
+
+T unwrap<T>(std::Option<T> value) {
+    return switch (value) {
+        case std::Some<T> some_value -> some_value.value
+        case std::None{} -> panic_value<T>("unwrap_option called on none")
+    };
+}
+
+T unwrap_or<T>(std::Option<T> value, T fallback) {
+    return switch (value) {
+        case std::Some<T> success -> success.value
+        case std::None{} -> fallback
+    };
+}
+
+T unwrap_or<T>(std::Option<T> value, T (*fallback)()) {
+    return switch (value) {
+        case std::Some<T> success -> success.value
+        case std::None{} -> fallback()
+    };
+}
+
+std::string unwrap_error<T>(std::Option<T> value) {
+    return switch (value) {
+        case std::Some<T> success -> panic_value<T>("Attempt to unwrap std::Some")
+        case std::None failure -> failure.message
+    };
+}
+
+std::string unwrap_error<T>(std::Option<T> value, std::string fallback) {
+    return switch (value) {
+        case std::Some<T> -> fallback
+        case std::None failure -> failure.message
+    };
+}
+
+std::string unwrap_error<T>(std::Option<T> value, std::string (*fallback)()) {
+    return switch (value) {
+        case std::Some<T> -> fallback
+        case std::None failure -> failure.message
+    };
 }
 
 
-T unwrap<T>(std::Option<T> opt) {
-    if (opt.kind == std::VariantKind::None) {
-        std::panic("Attempt to unwrap a result of std::none<T>()");
-    }
-    return opt.value;
-}
 
-T unwrap_or<T>(std::Option<T> opt, T def) {
-    if (opt.kind == std::VariantKind::None) {
-        return def;
-    }
-    return opt.value;
-}
-
-T unwrap_or<T>(std::Option<T> opt, VariantResultCallback<T> f) {
-    if (opt.kind == std::VariantKind::None) {
-        return f();
-    }
-    return opt.value;
-}
-
-bool is_some<T>(std::Option<T> opt) => opt.kind == std::VariantKind::Some;
-bool is_none<T>(std::Option<T> opt) => opt.kind == std::VariantKind::None;
-
-
-(T, bool)  unwrap_safe<T>(std::Option<T> opt) {
-    if (opt.kind == std::VariantKind::None) {
-        T def;
-        return (def, false);
-    }
-    return (opt.value, true);
-}
-
-[[postfix_operator]]
-T `?`<T>(std::Option<T> res) => res.unwrap(); 
-
-[[infix_operator]]
-T `??`<T>(std::Option<T> res, T def) => res.unwrap_or(def); 

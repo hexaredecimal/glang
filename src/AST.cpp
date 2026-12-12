@@ -104,6 +104,11 @@ std::string StringLiteralExprAST::toTreeString(int indent) const {
     return makeIndent(indent) + "StringLiteral(\"" + value + "\")" + typeAnnot(inferredType);
 }
 
+std::string SymbolLiteralExprAST::toTreeString(int indent) const {
+    return makeIndent(indent) + "SymbolLiteral(:" + value + ":)" +
+           typeAnnot(inferredType);
+}
+
 std::string CharLiteralExprAST::toTreeString(int indent) const {
     return makeIndent(indent) + "CharLiteral('" + value + "')" + typeAnnot(inferredType);
 }
@@ -404,8 +409,8 @@ std::string StructDeclAST::toTreeString(int indent) const {
 
 std::string UnionDeclAST::toTreeString(int indent) const {
     std::string res = makeIndent(indent) + "UnionDecl(" + name + ")";
-    for (const auto& f : fields) {
-        res += "\n" + makeIndent(indent + 1) + f.name + " : " + (f.typeAst ? f.typeAst->toTreeString(0) : "auto");
+    for (const auto& v : variants) {
+        res += "\n" + makeIndent(indent + 1) + (v ? v->toTreeString(0) : "auto");
     }
     return res;
 }

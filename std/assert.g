@@ -1,15 +1,14 @@
-import std.prelude;
-import std.lib;
-import std.io.print;
+import std.panic;
+import std.string;
 
-void assert(bool condition, const char* message) {
+void assert(bool condition) {
     if (!condition) {
-        printf("Assertion failed: %s\n", message);
-        std::abort();
+        panic("assertion failed");
     }
 }
 
-void assert(bool condition) => assert(condition, "Assertion failed");
-
-void std::assert(bool condition, const char* message) => assert(condition, message);
-void std::assert(bool condition) => assert(condition);
+void assert(bool condition, std::string message) {
+    if (!condition) {
+        panic(message);
+    }
+}

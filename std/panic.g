@@ -1,12 +1,13 @@
+import std.prelude;
 
-import std.lib;
-import std.io.print; 
+[[extern]]
+void __go_panic(std::string message);
 
-/// Prints a message to the console and aborts
-void std::panic(const char* message) {
-    if (message) {
-        printf("std::panic: %s", message);
-    }
-    std::abort();
+void panic(std::string message) {
+    __go_panic(message);
 }
 
+T panic_value<T>(std::string message) {
+    __go_panic(message);
+    return panic_value<T>(message);
+}

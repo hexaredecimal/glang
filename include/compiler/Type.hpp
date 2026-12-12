@@ -38,6 +38,7 @@ public:
     bool isConst{false};
     bool isConstGeneric{false};
     bool isFunctionPointer{false};
+    bool isVariadic{false};
 
     // Note:  Pointer type details
     TypePtr pointerBase{nullptr};
@@ -63,6 +64,7 @@ public:
         TypePtr type;
     };
     std::vector<Field> fields;
+    std::vector<TypePtr> unionVariants;
 
     // Note:  Enum enumerators
     std::vector<std::string> enumerators;
@@ -91,7 +93,8 @@ public:
     static TypePtr makeStruct(std::string name, std::vector<TypePtr> typeArgs = {});
     static TypePtr makeUnion(std::string name, std::vector<TypePtr> typeArgs = {});
     static TypePtr makeEnum(std::string name, std::vector<std::string> enums = {});
-    static TypePtr makeFunction(std::vector<TypePtr> params, TypePtr ret);
+    static TypePtr makeFunction(std::vector<TypePtr> params, TypePtr ret,
+                                bool isVariadic = false);
     static TypePtr makeClosure(std::vector<TypePtr> params, TypePtr ret);
     static TypePtr makeTuple(std::vector<TypePtr> elementTypes);
     static TypePtr makeAlias(const std::string& aliasName, TypePtr target);
