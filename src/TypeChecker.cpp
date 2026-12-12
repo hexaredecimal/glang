@@ -1023,7 +1023,7 @@ void TypeChecker::instantiateType(TypePtr type, const Location& loc) {
       std::vector<StructField> instFields;
       for (const auto& field : realFields)
         instFields.push_back(
-            {field.name, makeTypeASTFromType(field.type, loc)});
+            {field.name, makeTypeASTFromType(field.type, loc), "", field.type});
       m_symbolTable.exitScope();
 
       auto instStruct = std::make_shared<StructDeclAST>(
@@ -1072,7 +1072,7 @@ void TypeChecker::instantiateType(TypePtr type, const Location& loc) {
       std::vector<StructField> instFields;
       for (const auto& field : realFields)
         instFields.push_back(
-            {field.name, makeTypeASTFromType(field.type, loc)});
+            {field.name, makeTypeASTFromType(field.type, loc), "", field.type});
       m_symbolTable.exitScope();
 
       auto instUnion = std::make_shared<UnionDeclAST>(
@@ -1416,6 +1416,9 @@ void TypeChecker::substituteGenericExpressionTypes(
       for (auto& typeArg : node->templateArgs) {
         substituteAnnotation(typeArg);
       }
+      for (auto& tArg : node->resolvedTemplateArgs) {
+        if (tArg) tArg = tArg->substitute(bindings);
+      }
       for (auto& paramType : node->targetParamTypes) {
         if (paramType) paramType = paramType->substitute(bindings);
       }
@@ -1569,6 +1572,7 @@ void TypeChecker::registerTypes(std::shared_ptr<ProgramAST> program) {
         sym->type->fields.clear();
         for (auto& f : sDecl->fields) {
           TypePtr fType = resolveTypeAST(f.typeAst);
+          f.resolvedType = fType;
           sym->type->fields.push_back({f.name, fType});
           if (sDecl->typeParams.empty() && fType &&
               fType->kind != TypeKind::Error &&
@@ -1596,6 +1600,7 @@ void TypeChecker::registerTypes(std::shared_ptr<ProgramAST> program) {
         sym->type->fields.clear();
         for (auto& f : uDecl->fields) {
           TypePtr fType = resolveTypeAST(f.typeAst);
+          f.resolvedType = fType;
           sym->type->fields.push_back({f.name, fType});
           if (uDecl->typeParams.empty() && fType &&
               fType->kind != TypeKind::Error &&
@@ -1642,12 +1647,18 @@ void TypeChecker::registerTypes(std::shared_ptr<ProgramAST> program) {
             syncShallowAggregates(syncShallowAggregates, f.type, visited);
           }
         }
+        for (auto& f : sDecl->fields) {
+          syncShallowAggregates(syncShallowAggregates, f.resolvedType, visited);
+        }
       } else if (auto uDecl = std::dynamic_pointer_cast<UnionDeclAST>(decl)) {
         Symbol* sym = m_symbolTable.lookupType(uDecl->name);
         if (sym && sym->type) {
           for (auto& f : sym->type->fields) {
             syncShallowAggregates(syncShallowAggregates, f.type, visited);
           }
+        }
+        for (auto& f : uDecl->fields) {
+          syncShallowAggregates(syncShallowAggregates, f.resolvedType, visited);
         }
       }
     }
@@ -3074,71 +3085,13 @@ void TypeChecker::checkDeclaration(DeclPtr decl) {
       fDecl->parameters[i].typeAst = makeTypeASTFromType(pTypes[i], fDecl->loc);
     }
 
-    const bool isDestructor = hasAttribute(fDecl->attributes, "destructor");
-    const bool isCopyCtor = hasAttribute(fDecl->attributes, "copy_constructor");
-    const bool isMoveCtor = hasAttribute(fDecl->attributes, "move_constructor");
-    const bool isEqHook = hasAttribute(fDecl->attributes, "eq");
-    const bool isHashHook = hasAttribute(fDecl->attributes, "hash");
-    if (isDestructor || isCopyCtor || isMoveCtor || isEqHook || isHashHook) {
-      TypePtr ownerType = nullptr;
-      if (fDecl->ownerTypeName.empty()) {
-        error(fDecl->loc, "Lifecycle/hash/eq attribute requires a struct method like 'Type::method'");
-      } else if (Symbol* ownerSym = m_symbolTable.lookupType(baseTypeName(fDecl->ownerTypeName));
-                 ownerSym && ownerSym->isType && ownerSym->type) {
-        ownerType = ownerSym->type->underlyingType();
-      }
-      auto isPointerToOwner = [&](TypePtr paramType, bool requireMutable) {
-        if (!paramType || !ownerType) return false;
-        TypePtr eff = paramType->underlyingType();
-        if (!eff || !eff->isPointer() || !eff->pointerBase) return false;
-        TypePtr base = eff->pointerBase->underlyingType();
-        if (!base) return false;
-        if (requireMutable && base->isConst) return false;
-        return base->equals(ownerType, false);
-      };
-      if (isDestructor) {
-        if (pTypes.size() != 1 || !isPointerToOwner(pTypes[0], true) ||
-            !expectedRet || !expectedRet->isVoid()) {
-          error(fDecl->loc, "[[destructor]] method must have signature 'void Type::fn(Type* self)'");
-        }
-      }
-      if (isCopyCtor) {
-        if (pTypes.size() != 2 || !isPointerToOwner(pTypes[0], true) ||
-            !isPointerToOwner(pTypes[1], false) ||
-            !expectedRet || !expectedRet->isVoid()) {
-          error(fDecl->loc, "[[copy_constructor]] method must have signature 'void Type::fn(Type* self, const Type* other)'");
-        }
-      }
-      if (isMoveCtor) {
-        if (pTypes.size() != 2 || !isPointerToOwner(pTypes[0], true) ||
-            !isPointerToOwner(pTypes[1], true) ||
-            !expectedRet || !expectedRet->isVoid()) {
-          error(fDecl->loc, "[[move_constructor]] method must have signature 'void Type::fn(Type* self, Type* other)'");
-        }
-      }
-      if (isEqHook) {
-        if (pTypes.size() != 2 || !isPointerToOwner(pTypes[0], false) ||
-            !isPointerToOwner(pTypes[1], false) ||
-            !expectedRet || !expectedRet->isPrimitive() || expectedRet->name != "bool") {
-          error(fDecl->loc, "[[eq]] method must have signature 'bool Type::fn(const Type* self, const Type* other)'");
-        }
-      }
-      if (isHashHook) {
-        if (pTypes.size() != 1 || !isPointerToOwner(pTypes[0], false) ||
-            !expectedRet || !expectedRet->isPrimitive() ||
-            (expectedRet->name != "size_t" && expectedRet->name != "ulong" &&
-             expectedRet->name != "uint" && expectedRet->name != "long" &&
-             expectedRet->name != "int")) {
-          error(fDecl->loc, "[[hash]] method must have signature 'size_t Type::fn(const Type* self)'");
-        }
-      }
-    }
-
     TypePtr oldRet = m_currentReturnType;
     bool oldHasReturn = m_hasReturnStmt;
     bool oldDisallowCustomOperators = m_disallowCustomOperators;
+    bool oldInAsyncFunction = m_inAsyncFunction;
     m_currentReturnType = expectedRet;
     m_hasReturnStmt = false;
+    m_inAsyncFunction = hasAttribute(fDecl->attributes, "async");
     m_disallowCustomOperators =
         oldDisallowCustomOperators ||
         hasAttribute(fDecl->attributes, "no_custom_operators");
@@ -3200,6 +3153,7 @@ void TypeChecker::checkDeclaration(DeclPtr decl) {
     m_hasReturnStmt = oldHasReturn;
     m_currentReturnType = oldRet;
     m_disallowCustomOperators = oldDisallowCustomOperators;
+    m_inAsyncFunction = oldInAsyncFunction;
     m_symbolTable.exitScope();
   } else if (decl) {
     std::string targetName;
@@ -4547,21 +4501,29 @@ TypePtr TypeChecker::checkUnaryExpr(std::shared_ptr<UnaryExprAST> expr) {
     return Type::makePrimitive("ulong");
   }
 
+  if (expr->op == "await" && !m_inAsyncFunction) {
+    error(expr->loc, "'await' can only be used inside an async function");
+    checkExpression(expr->operand);
+    return Type::makeError();
+  }
   TypePtr subType = checkExpression(expr->operand);
   if (!subType || subType->kind == TypeKind::Error) return Type::makeError();
 
   TypePtr overloadedType;
   std::shared_ptr<CallExprAST> overloadedCall;
   bool customOperatorDisabled = false;
-  if (resolveOperatorOverload(expr->op, "prefix", {expr->operand}, expr->loc,
-                              false, overloadedType, overloadedCall,
-                              customOperatorDisabled) &&
-      overloadedCall) {
-    expr->targetMangledName = overloadedCall->targetMangledName;
-    expr->targetParamTypes = overloadedCall->targetParamTypes;
-    expr->targetReturnType = overloadedCall->targetReturnType;
-    expr->isOverloadedOperator = true;
-    return overloadedType;
+  const bool hasOperatorOverload = resolveOperatorOverload(
+      expr->op, "prefix", {expr->operand}, expr->loc, expr->op == "await",
+      overloadedType, overloadedCall, customOperatorDisabled);
+  if (hasOperatorOverload) {
+    if (overloadedCall) {
+      expr->targetMangledName = overloadedCall->targetMangledName;
+      expr->targetParamTypes = overloadedCall->targetParamTypes;
+      expr->targetReturnType = overloadedCall->targetReturnType;
+      expr->isOverloadedOperator = true;
+      return overloadedType;
+    }
+    if (expr->op == "await") return Type::makeError();
   }
 
   auto index_ast = std::dynamic_pointer_cast<IndexExprAST>(expr->operand);
@@ -5392,6 +5354,9 @@ TypePtr TypeChecker::resolveMatchedFunctionReturnType(
     TypePtr ret = matchedFn->funcAST->returnTypeAst
                       ? resolveTypeAST(matchedFn->funcAST->returnTypeAst)
                       : Type::makePrimitive("void");
+    if (ret && hasAttribute(matchedFn->funcAST->attributes, "async")) {
+      ret = Type::makeStruct("Task", {ret});
+    }
     m_symbolTable.exitScope();
     return ret ? ret : Type::makePrimitive("void");
   }
@@ -5406,6 +5371,18 @@ void TypeChecker::setMatchedFunctionTarget(
     const std::map<std::string, TypePtr>& bindings) {
   if (!matchedFn) return;
 
+  expr->resolvedTemplateArgs.clear();
+  if (matchedFn->funcAST && !matchedFn->funcAST->typeParams.empty()) {
+    for (const auto& tp : matchedFn->funcAST->typeParams) {
+      auto bIt = bindings.find(tp);
+      expr->resolvedTemplateArgs.push_back(
+          bIt != bindings.end() ? bIt->second : nullptr);
+    }
+  } else if (!expr->templateArgs.empty()) {
+    for (const auto& ta : expr->templateArgs) {
+      expr->resolvedTemplateArgs.push_back(resolveTypeAST(ta));
+    }
+  }
   if (!matchedFn->mangledName.empty()) {
     expr->targetMangledName = matchedFn->mangledName;
   }
@@ -8070,11 +8047,10 @@ bool TypeChecker::isBuiltInAttributeName(const std::string& name) const {
   return name == "attribute" || name == "extern" || name == "c_abi" ||
          name == "core" || name == "private" || name == "user_literal" ||
          name == "userLiteral" || name == "no_custom_operators" ||
+         name == "async" ||
          name == "infix_operator" || name == "prefix_operator" ||
          name == "postfix_operator" || name == "assign_operator" ||
-         name == "index_operator" || name == "destructor" ||
-         name == "copy_constructor" || name == "move_constructor" ||
-         name == "eq" || name == "hash" || name == "cpp_include" ||
+         name == "index_operator" || name == "cpp_include" ||
          name == "link_name";
 }
 
@@ -8454,9 +8430,7 @@ void TypeChecker::checkAndRecordAttributes(
           "attribute",    "extern",     "c_abi",      "core",
           "private",      "user_literal", "no_custom_operators",
           "infix_operator", "prefix_operator", "postfix_operator",
-          "assign_operator", "index_operator", "destructor",
-          "copy_constructor", "move_constructor", "eq", "hash",
-          "cpp_include",  "link_name"};
+          "assign_operator", "index_operator", "cpp_include", "link_name"};
       for (const auto& kv : m_attributeStructDecls) {
         knownAttrs.push_back(kv.first);
       }

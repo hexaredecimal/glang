@@ -1,17 +1,16 @@
 // A builder-pattern GUI library for Glang, rendered by CUI.
 //
-// Widgets are immutable-by-convention values connected with `|>`:
+// Widgets are immutable-by-convention values configured with UFCS chaining:
 //
 //   import std.gui;
-//   import std.pipe;
 //
 //   auto window = Window::new()
-//     |> set_size(960px, 640px)
-//     |> set_title("Hello, world");
+//     .set_size(960px, 640px)
+//     .set_title("Hello, world");
 //
 //   auto button = Button::new()
-//     |> set_text("Click Me")
-//     |> on_click() { -> ...; return; };
+//     .set_text("Click Me")
+//     .on_click() { -> ...; return; };
 //
 //   window.add(button);
 //   gui::run(window);

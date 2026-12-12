@@ -334,6 +334,12 @@ Token Lexer::lexQuotedOperator() {
     return Token(TokenKind::Invalid, name, startLoc);
   }
 
+  if (name == "|>") {
+    m_errors.emplace_back("Operator '|>' is not supported", startLoc.line,
+                          startLoc.column, m_filename, value);
+    return Token(TokenKind::Invalid, name, startLoc);
+  }
+
   return Token(TokenKind::QuotedOperator, std::move(name), startLoc);
 }
 
@@ -366,7 +372,7 @@ Token Lexer::lexOperator() {
   if (c == '@' || c == '$' || c == '#' || c == '\\') {
     return custom(std::string(1, c));
   }
-  // Unknown combinations such as `|>`, `??`, or `<=>` must stay a single
+  // Unknown combinations such as `??` or `<=>` must stay a single
   // token so the parser can treat them as one infix/postfix operator.  The
   // first character of a custom operator may also be a built-in operator
   // character; only sequences that are not themselves built-in tokens are
@@ -381,9 +387,11 @@ Token Lexer::lexOperator() {
       case '|': case '~': case '?': case '@': case '$': case '#':
       case '\\':
         return true;
-      case '<': case '>':
+      case '<':
         return first == '|' || first == '~' || first == '?' ||
                first == '=';
+      case '>':
+        return first == '~' || first == '?' || first == '=';
       case '%': case '^':
         return next == first;
       default:

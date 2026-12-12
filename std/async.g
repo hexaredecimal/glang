@@ -1,4 +1,6 @@
-// Coroutine helpers: `import std.async;`
+struct Task<T> {}
 
 [[prefix_operator]]
-T await<T>(T task);
+T await<T>(Task<T> task);
+
+T block_on<T>(Task<T> task);

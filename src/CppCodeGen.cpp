@@ -456,6 +456,10 @@ std::string CppCodeGen::type(TypePtr value) const {
     std::string id = identifier(t->name);
     return t->isConst ? "const " + id : id;
   }
+  if (t->name == "Task" && t->typeArgs.size() == 1) {
+    std::string res = "glang::Task<" + type(t->typeArgs[0]) + ">";
+    return t->isConst ? "const " + res : res;
+  }
   if (m_lazyTypes.count(t->name) && t->typeArgs.size() == 1) {
     std::string res = "glang::Lazy<" + type(t->typeArgs[0]) + ">";
     return t->isConst ? "const " + res : res;
@@ -559,6 +563,10 @@ std::string CppCodeGen::type(TypeASTPtr ast) const {
   if (astName == "nullptr_t") {
     return ast->isConst ? "const std::nullptr_t" : "std::nullptr_t";
   }
+  if (astName == "Task" && ast->templateArgs.size() == 1) {
+    std::string res = "glang::Task<" + type(ast->templateArgs[0]) + ">";
+    return ast->isConst ? "const " + res : res;
+  }
   std::string primitive = cppPrimitive(astName);
   if (!primitive.empty())
     return ast->isConst ? "const " + primitive : primitive;
@@ -640,64 +648,6 @@ std::string CppCodeGen::declarator(TypeASTPtr ast,
   return type(ast) + " " + name;
 }
 
-bool CppCodeGen::hasNonTrivialMember(TypeASTPtr ast,
-                                     std::set<std::string>& visiting) const {
-  if (!ast) return false;
-  if (ast->isPointer || ast->isFunctionPointer) return false;
-  if (ast->isFunctionType || ast->isMap) return true;
-  if (ast->isArray) return hasNonTrivialMember(ast->elementType, visiting);
-  if (ast->isTuple) {
-    for (const auto& elem : ast->tupleElementTypes) {
-      if (hasNonTrivialMember(elem, visiting)) return true;
-    }
-    return false;
-  }
-  const std::string& astName =
-      ast->resolvedName.empty() ? ast->name : ast->resolvedName;
-  if (m_coreTypes.count(astName)) return true;
-  std::string cppName = type(ast);
-  if (!visiting.insert(cppName).second) return false;
-  bool result = false;
-  if (auto hooksIt = m_structHooks.find(cppName); hooksIt != m_structHooks.end()) {
-    const auto& h = hooksIt->second;
-    if (h.destructor || h.copyConstructor || h.moveConstructor) {
-      result = true;
-    }
-  }
-  if (!result) {
-    if (auto sIt = m_structDeclByCppName.find(cppName);
-        sIt != m_structDeclByCppName.end() && sIt->second) {
-      for (const auto& f : sIt->second->fields) {
-        if (hasNonTrivialMember(f.typeAst, visiting)) {
-          result = true;
-          break;
-        }
-      }
-    } else if (auto uIt = m_unionDeclByCppName.find(cppName);
-               uIt != m_unionDeclByCppName.end() && uIt->second) {
-      for (const auto& f : uIt->second->fields) {
-        if (hasNonTrivialMember(f.typeAst, visiting)) {
-          result = true;
-          break;
-        }
-      }
-    }
-  }
-  visiting.erase(cppName);
-  return result;
-}
-
-bool CppCodeGen::unionHasNonTrivialMember(
-    std::shared_ptr<UnionDeclAST> decl) const {
-  if (!decl) return false;
-  std::set<std::string> visiting;
-  visiting.insert(identifier(cppSpecializedName(decl->name)));
-  for (const auto& field : decl->fields) {
-    if (hasNonTrivialMember(field.typeAst, visiting)) return true;
-  }
-  return false;
-}
-
 std::string CppCodeGen::structDeclaration(std::shared_ptr<StructDeclAST> decl) {
   if (!decl) return "";
   for (const auto& attr : decl->attributes) {
@@ -724,54 +674,22 @@ std::string CppCodeGen::structDeclaration(std::shared_ptr<StructDeclAST> decl) {
     return out.str();
   }
 
-  auto hooksIt = m_structHooks.find(structName);
-  const StructHooks* hooks =
-      (hooksIt != m_structHooks.end()) ? &hooksIt->second : nullptr;
-  const bool hasLifecycleHooks =
-      hooks &&
-      (hooks->destructor || hooks->copyConstructor || hooks->moveConstructor);
-  if (hasLifecycleHooks) {
-    out << "  " << structName << "() noexcept = default;\n";
-    if (hooks->destructor) {
-      out << "  ~" << structName << "();\n";
-    }
-    if (hooks->copyConstructor) {
-      out << "  " << structName << "(const " << structName << "& other);\n";
-      out << "  " << structName << "& operator=(const " << structName
-          << "& other);\n";
-    }
-    if (hooks->moveConstructor) {
-      out << "  " << structName << "(" << structName << "&& other) noexcept;\n";
-      out << "  " << structName << "& operator=(" << structName
-          << "&& other) noexcept;\n";
-    }
+  out << "  bool operator==(const " << structName << "& other) const {\n";
+  for (const auto& field : decl->fields) {
+    out << "    if (!glang::deep_equal(" << identifier(field.name)
+        << ", other." << identifier(field.name) << ")) return false;\n";
   }
-
-  if (hooks && hooks->eq) {
-    out << "  bool operator==(const " << structName << "& other) const;\n";
-  } else {
-    out << "  bool operator==(const " << structName << "& other) const {\n";
-    for (const auto& field : decl->fields) {
-      out << "    if (!glang::deep_equal(" << identifier(field.name)
-          << ", other." << identifier(field.name) << ")) return false;\n";
-    }
-    out << "    return true;\n"
-        << "  }\n";
+  out << "    return true;\n"
+      << "  }\n"
+      << "  std::size_t glang_hash() const {\n"
+      << "    std::size_t seed = 0;\n";
+  for (const auto& field : decl->fields) {
+    out << "    glang::hash_combine(seed, glang::deep_hash("
+        << identifier(field.name) << "));\n";
   }
-
-  if (hooks && hooks->hash) {
-    out << "  std::size_t glang_hash() const;\n";
-  } else {
-    out << "  std::size_t glang_hash() const {\n"
-        << "    std::size_t seed = 0;\n";
-    for (const auto& field : decl->fields) {
-      out << "    glang::hash_combine(seed, glang::deep_hash("
-          << identifier(field.name) << "));\n";
-    }
-    out << "    return seed;\n"
-        << "  }\n";
-  }
-  out << "};\n\n";
+  out << "    return seed;\n"
+      << "  }\n"
+      << "};\n\n";
   return out.str();
 }
 
@@ -779,19 +697,9 @@ std::string CppCodeGen::unionDeclaration(std::shared_ptr<UnionDeclAST> decl) {
   if (!decl || !decl->typeParams.empty()) return "";
   std::ostringstream out;
   auto unionName = identifier(cppSpecializedName(decl->name));
-  const bool nonTrivial = unionHasNonTrivialMember(decl);
   out << "union " << unionName << " {\n";
   for (const auto& field : decl->fields) {
     out << "  " << declarator(field.typeAst, identifier(field.name)) << ";\n";
-  }
-  if (nonTrivial) {
-    if (!decl->fields.empty()) {
-      out << "  " << unionName << "() noexcept : "
-          << identifier(decl->fields.front().name) << "{} {}\n";
-    } else {
-      out << "  " << unionName << "() noexcept {}\n";
-    }
-    out << "  ~" << unionName << "() noexcept {}\n";
   }
   out << "  bool operator==(const " << unionName
       << "& other) const {\n"
@@ -820,20 +728,27 @@ std::string CppCodeGen::declaration(
       isExtern && !function->parameters.empty() &&
       function->parameters.back().isVariadic;
   std::string name =
-      function->name == "main"
+      function->name == "main" &&
+              !hasFunctionAttribute(*function, "async")
           ? "main"
-          : identifier(function->mangledName.empty() ? function->name
-                                                      : function->mangledName);
+          : (function->name == "main"
+                 ? "_glang_async_main"
+                 : identifier(function->mangledName.empty()
+                                  ? function->name
+                                  : function->mangledName));
   std::ostringstream out;
   if (isExtern) out << "extern " << (isCLinkage ? "\"C\"" : "") << " ";
-  if (function->name == "main") {
+  const bool isAsync = hasFunctionAttribute(*function, "async");
+  if (function->name == "main" && !isAsync) {
     out << "int main(";
     if (function->parameters.empty()) {
       out << "int _glang_argc, char** _glang_argv)";
       return out.str();
     }
   } else {
-    out << type(function->returnTypeAst) << " " << name << "(";
+    out << (isAsync ? "glang::Task<" + type(function->returnTypeAst) + ">"
+                    : type(function->returnTypeAst))
+        << " " << name << "(";
   }
   for (size_t i = 0; i < function->parameters.size(); ++i) {
     if (i) out << ", ";
@@ -871,7 +786,8 @@ std::string CppCodeGen::definition(
   }
   std::ostringstream out;
   out << declaration(function) << " {\n";
-  if (function->name == "main") {
+  const bool isAsync = hasFunctionAttribute(*function, "async");
+  if (function->name == "main" && !isAsync) {
     if (function->parameters.empty()) {
       out << "  glang::set_args(_glang_argc, _glang_argv);\n";
     } else if (function->parameters.size() >= 2) {
@@ -888,20 +804,41 @@ std::string CppCodeGen::definition(
   m_inMainFunction = function->name == "main";
   TypeASTPtr previousReturnType = m_currentReturnTypeAst;
   m_currentReturnTypeAst = function->returnTypeAst;
+  const bool previousAsyncCoroutine = m_inAsyncCoroutine;
+  TypeASTPtr previousAsyncValueType = m_currentAsyncValueTypeAst;
+  m_inAsyncCoroutine = isAsync;
+  m_currentAsyncValueTypeAst = isAsync ? function->returnTypeAst : nullptr;
   if (auto body = std::dynamic_pointer_cast<BlockExprAST>(function->body)) {
     out << block(body, 1, true);
-  } else if (function->name == "main") {
+  } else if (function->name == "main" && !isAsync) {
     out << "  " << expression(function->body) << ";\n";
     out << "  return 0;\n";
+  } else if (isAsync) {
+    out << "  co_return "
+        << convertValue(function->body, expression(function->body),
+                        function->body->inferredType, m_currentReturnTypeAst)
+        << ";\n";
   } else {
     out << "  return "
         << convertValue(function->body, expression(function->body),
                         function->body->inferredType, m_currentReturnTypeAst)
         << ";\n";
   }
+  m_inAsyncCoroutine = previousAsyncCoroutine;
+  m_currentAsyncValueTypeAst = previousAsyncValueType;
   m_currentReturnTypeAst = previousReturnType;
   m_inMainFunction = previousMainFunction;
   out << "}\n";
+  if (isAsync && function->name == "main") {
+    out << "int main(int _glang_argc, char** _glang_argv) {\n"
+        << "  glang::set_args(_glang_argc, _glang_argv);\n"
+        << "  return _glang_async_main(";
+    for (size_t i = 0; i < function->parameters.size(); ++i) {
+      if (i) out << ", ";
+      out << (i == 0 ? "_glang_argc" : "_glang_argv");
+    }
+    out << ").get();\n}\n";
+  }
   return out.str();
 }
 
@@ -1100,7 +1037,8 @@ std::string CppCodeGen::statement(StmtPtr stmt, int level) {
     } else if (m_inMainFunction) {
       value = " 0";
     }
-    return pad + "return" + value + ";\n";
+    return pad + (m_inAsyncCoroutine ? "co_return" : "return") + value +
+           ";\n";
   }
   if (auto yield = std::dynamic_pointer_cast<YieldStmtAST>(stmt)) {
     if (m_suppressYieldReturn) {
@@ -1203,6 +1141,21 @@ std::string CppCodeGen::statement(StmtPtr stmt, int level) {
         }
       }
       return result;
+    }
+    if (m_inAsyncCoroutine) {
+      if (auto yExpr = std::dynamic_pointer_cast<YieldExprAST>(exprStmt->expr)) {
+        if (yExpr->yieldedExpr) {
+          TypeASTPtr targetYield = m_currentAsyncValueTypeAst
+                                       ? m_currentAsyncValueTypeAst
+                                       : m_currentReturnTypeAst;
+          std::string value = convertValue(yExpr->yieldedExpr,
+                                           expression(yExpr->yieldedExpr),
+                                           yExpr->yieldedExpr->inferredType,
+                                           targetYield);
+          return pad + "co_yield " + value + ";\n";
+        }
+        return "";
+      }
     }
     return pad + expression(exprStmt->expr) + ";\n";
   }
@@ -1569,16 +1522,15 @@ std::string CppCodeGen::call(std::shared_ptr<CallExprAST> expr) {
                               hasIntrinsicSuffix("__adopt_ref_raw");
     const bool newRefArrayCall = hasIntrinsicSuffix("__new_ref_array");
     const bool refUseCountCall = hasIntrinsicSuffix("__ref_use_count");
-    const bool refPlacementInitCall =
-        hasIntrinsicSuffix("__ref_placement_init");
-    const bool refPlacementMoveCall =
-        hasIntrinsicSuffix("__ref_placement_move");
-    const bool refDestroyCall = hasIntrinsicSuffix("__ref_destroy");
     const bool weakFromRefCall = hasIntrinsicSuffix("__weak_from_ref");
     const bool weakLockCall = hasIntrinsicSuffix("__weak_lock");
     const bool weakExpiredCall = hasIntrinsicSuffix("__weak_expired");
     const bool weakUseCountCall = hasIntrinsicSuffix("__weak_use_count");
     const bool weakResetCall = hasIntrinsicSuffix("__weak_reset");
+
+    if (hasIntrinsicSuffix("block_on") && expr->arguments.size() == 1) {
+      return "(" + expression(expr->arguments[0]) + ").get()";
+    }
 
     auto coreTypeArgument = [&]() -> TypePtr {
       TypePtr result = expr->targetReturnType
@@ -1631,20 +1583,6 @@ std::string CppCodeGen::call(std::shared_ptr<CallExprAST> expr) {
     }
     if (refUseCountCall && expr->arguments.size() == 1) {
       return "(" + expression(expr->arguments[0]) + ")->use_count()";
-    }
-    if (refPlacementInitCall && expr->arguments.size() == 2) {
-      return "([](auto* _dst, auto&& _src) { if (_dst) std::construct_at(_dst, std::forward<decltype(_src)>(_src)); })(" +
-             expression(expr->arguments[0]) + ", " +
-             expression(expr->arguments[1]) + ")";
-    }
-    if (refPlacementMoveCall && expr->arguments.size() == 2) {
-      return "([](auto* _dst, auto* _src) { if (_dst && _src) { std::construct_at(_dst, std::move(*_src)); std::destroy_at(_src); } })(" +
-             expression(expr->arguments[0]) + ", " +
-             expression(expr->arguments[1]) + ")";
-    }
-    if (refDestroyCall && expr->arguments.size() == 1) {
-      return "([](auto* _ref) { if (_ref) std::destroy_at(_ref); })(" +
-             expression(expr->arguments[0]) + ")";
     }
     if (weakFromRefCall && expr->arguments.size() == 1) {
       TypePtr inner = coreTypeArgument();
@@ -1958,8 +1896,25 @@ std::string CppCodeGen::expression(ExprPtr expr) {
     auto functions = m_functionNames.find(value->name);
     if (functions != m_functionNames.end()) {
       for (const auto& candidate : functions->second) {
-        if (value->inferredType && candidate.second &&
-            value->inferredType->equals(candidate.second)) {
+        bool matches = value->inferredType && candidate.second &&
+                       value->inferredType->equals(candidate.second);
+        if (!matches && value->inferredType && candidate.second &&
+            value->inferredType->isFunction() &&
+            candidate.second->isFunction() &&
+            value->inferredType->paramTypes.size() ==
+                candidate.second->paramTypes.size()) {
+          matches = true;
+          for (size_t i = 0; i < value->inferredType->paramTypes.size(); ++i) {
+            if (!value->inferredType->paramTypes[i] ||
+                !candidate.second->paramTypes[i] ||
+                !value->inferredType->paramTypes[i]->equals(
+                    candidate.second->paramTypes[i], true)) {
+              matches = false;
+              break;
+            }
+          }
+        }
+        if (matches) {
           return identifier(candidate.first);
         }
       }
@@ -2021,6 +1976,9 @@ std::string CppCodeGen::expression(ExprPtr expr) {
     }
 
     if (value->isOverloadedOperator && !value->targetMangledName.empty()) {
+      if (value->op == "await") {
+        return "co_await (" + expression(value->operand) + ")";
+      }
       CallTemporaries temporaries;
       const std::string argument = callArgument(
           value->operand,
@@ -2644,8 +2602,12 @@ std::string CppCodeGen::expression(ExprPtr expr) {
   if (auto value = std::dynamic_pointer_cast<ClosureExprAST>(expr)) {
     const bool prevMain = m_inMainFunction;
     TypeASTPtr previousReturnType = m_currentReturnTypeAst;
+    const bool previousAsyncCoroutine = m_inAsyncCoroutine;
+    TypeASTPtr previousAsyncValueType = m_currentAsyncValueTypeAst;
     const bool prevSuppressYield = m_suppressYieldReturn;
     m_inMainFunction = false;
+    m_inAsyncCoroutine = false;
+    m_currentAsyncValueTypeAst = nullptr;
     m_currentReturnTypeAst = value->returnTypeAst;
     TypePtr effClosure =
         value->inferredType ? value->inferredType->underlyingType() : nullptr;
@@ -2671,6 +2633,8 @@ std::string CppCodeGen::expression(ExprPtr expr) {
       result += "{\nreturn " + expression(value->body) + ";\n}\n";
     }
     m_suppressYieldReturn = prevSuppressYield;
+    m_inAsyncCoroutine = previousAsyncCoroutine;
+    m_currentAsyncValueTypeAst = previousAsyncValueType;
     m_currentReturnTypeAst = previousReturnType;
     m_inMainFunction = prevMain;
     return result;
@@ -2688,11 +2652,12 @@ std::string CppCodeGen::generate(
     m_errors.clear();
     m_nextDeferId = 0;
     m_nextArrayId = 0;
+    m_inAsyncCoroutine = false;
+    m_currentAsyncValueTypeAst = nullptr;
     m_coreTypes.clear();
     m_lazyTypes.clear();
     m_weakTypes.clear();
     m_functionNames.clear();
-    m_structHooks.clear();
     m_structDeclByCppName.clear();
     m_unionDeclByCppName.clear();
     m_enumDeclByCppName.clear();
@@ -2706,7 +2671,8 @@ std::string CppCodeGen::generate(
         << "#include <string>\n#include <string_view>\n"
         << "#include <tuple>\n#include <unordered_map>\n#include <utility>\n"
         << "#include <vector>\n#include <iterator>\n#include <type_traits>\n"
-        << "#include <concepts>\n#include <cstring>\n#include <initializer_list>\n\n"
+        << "#include <concepts>\n#include <cstring>\n#include <initializer_list>\n"
+        << "#include <coroutine>\n#include <optional>\n#include <exception>\n\n"
         << "#include <stdexcept>\n"
         << "#include <cstdio>\n#include <cstdlib>\n\n"
         ;
@@ -2727,6 +2693,114 @@ std::string CppCodeGen::generate(
         }
     }
     if (!cppIncludes.empty()) out << "\n";
+
+    out << "namespace glang {\n"
+        << "template<class T> class Task {\n"
+        << " public:\n"
+        << "  struct promise_type;\n"
+        << "  using handle_type = std::coroutine_handle<promise_type>;\n"
+        << "  struct promise_type {\n"
+        << "    std::optional<T> value;\n"
+        << "    std::exception_ptr exception;\n"
+        << "    std::coroutine_handle<> continuation{};\n"
+        << "    Task get_return_object() { return Task(handle_type::from_promise(*this)); }\n"
+        << "    std::suspend_never initial_suspend() noexcept { return {}; }\n"
+        << "    struct final_awaiter {\n"
+        << "      bool await_ready() noexcept { return false; }\n"
+        << "      std::coroutine_handle<> await_suspend(handle_type handle) noexcept {\n"
+        << "        auto next = handle.promise().continuation;\n"
+        << "        return next ? next : std::noop_coroutine();\n"
+        << "      }\n"
+        << "      void await_resume() noexcept {}\n"
+        << "    };\n"
+        << "    final_awaiter final_suspend() noexcept { return {}; }\n"
+        << "    template<class U> void return_value(U&& result) {\n"
+        << "      value.emplace(std::forward<U>(result));\n"
+        << "    }\n"
+        << "    void unhandled_exception() noexcept { exception = std::current_exception(); }\n"
+        << "  };\n"
+        << "  explicit Task(handle_type handle) noexcept : handle_(handle) {}\n"
+        << "  Task(const Task&) = delete;\n"
+        << "  Task& operator=(const Task&) = delete;\n"
+        << "  Task(Task&& other) noexcept : handle_(std::exchange(other.handle_, {})) {}\n"
+        << "  Task& operator=(Task&& other) noexcept {\n"
+        << "    if (this != &other) {\n"
+        << "      if (handle_) handle_.destroy();\n"
+        << "      handle_ = std::exchange(other.handle_, {});\n"
+        << "    }\n"
+        << "    return *this;\n"
+        << "  }\n"
+        << "  ~Task() { if (handle_) handle_.destroy(); }\n"
+        << "  bool await_ready() const noexcept { return !handle_ || handle_.done(); }\n"
+        << "  std::coroutine_handle<> await_suspend(std::coroutine_handle<> awaiting) noexcept {\n"
+        << "    handle_.promise().continuation = awaiting;\n"
+        << "    return handle_;\n"
+        << "  }\n"
+        << "  T await_resume() {\n"
+        << "    if (!handle_) throw std::logic_error(\"awaiting an empty task\");\n"
+        << "    auto& promise = handle_.promise();\n"
+        << "    if (promise.exception) std::rethrow_exception(promise.exception);\n"
+        << "    if (!promise.value) throw std::logic_error(\"task completed without a value\");\n"
+        << "    return std::move(*promise.value);\n"
+        << "  }\n"
+        << "  T get() {\n"
+        << "    if (!handle_ || !handle_.done()) throw std::logic_error(\"task is not complete\");\n"
+        << "    return await_resume();\n"
+        << "  }\n"
+        << " private:\n"
+        << "  handle_type handle_{};\n"
+        << "};\n"
+        << "template<> class Task<void> {\n"
+        << " public:\n"
+        << "  struct promise_type;\n"
+        << "  using handle_type = std::coroutine_handle<promise_type>;\n"
+        << "  struct promise_type {\n"
+        << "    std::exception_ptr exception;\n"
+        << "    std::coroutine_handle<> continuation{};\n"
+        << "    Task get_return_object() { return Task(handle_type::from_promise(*this)); }\n"
+        << "    std::suspend_never initial_suspend() noexcept { return {}; }\n"
+        << "    struct final_awaiter {\n"
+        << "      bool await_ready() noexcept { return false; }\n"
+        << "      std::coroutine_handle<> await_suspend(handle_type handle) noexcept {\n"
+        << "        auto next = handle.promise().continuation;\n"
+        << "        return next ? next : std::noop_coroutine();\n"
+        << "      }\n"
+        << "      void await_resume() noexcept {}\n"
+        << "    };\n"
+        << "    final_awaiter final_suspend() noexcept { return {}; }\n"
+        << "    void return_void() noexcept {}\n"
+        << "    void unhandled_exception() noexcept { exception = std::current_exception(); }\n"
+        << "  };\n"
+        << "  explicit Task(handle_type handle) noexcept : handle_(handle) {}\n"
+        << "  Task(const Task&) = delete;\n"
+        << "  Task& operator=(const Task&) = delete;\n"
+        << "  Task(Task&& other) noexcept : handle_(std::exchange(other.handle_, {})) {}\n"
+        << "  Task& operator=(Task&& other) noexcept {\n"
+        << "    if (this != &other) {\n"
+        << "      if (handle_) handle_.destroy();\n"
+        << "      handle_ = std::exchange(other.handle_, {});\n"
+        << "    }\n"
+        << "    return *this;\n"
+        << "  }\n"
+        << "  ~Task() { if (handle_) handle_.destroy(); }\n"
+        << "  bool await_ready() const noexcept { return !handle_ || handle_.done(); }\n"
+        << "  std::coroutine_handle<> await_suspend(std::coroutine_handle<> awaiting) noexcept {\n"
+        << "    handle_.promise().continuation = awaiting;\n"
+        << "    return handle_;\n"
+        << "  }\n"
+        << "  void await_resume() {\n"
+        << "    if (!handle_) throw std::logic_error(\"awaiting an empty task\");\n"
+        << "    auto exception = handle_.promise().exception;\n"
+        << "    if (exception) std::rethrow_exception(exception);\n"
+        << "  }\n"
+        << "  void get() {\n"
+        << "    if (!handle_ || !handle_.done()) throw std::logic_error(\"task is not complete\");\n"
+        << "    await_resume();\n"
+        << "  }\n"
+        << " private:\n"
+        << "  handle_type handle_{};\n"
+        << "};\n"
+        << "}\n\n";
 
     out << "namespace glang {\n"
         << "template<class SliceT, class Ptr>\n"
@@ -3413,35 +3487,6 @@ std::string CppCodeGen::generate(
             m_functionNames[decl->name].emplace_back(
                 decl->mangledName.empty() ? decl->name : decl->mangledName,
                 decl->inferredType);
-            if (!decl->ownerTypeName.empty() && decl->body &&
-                !hasFunctionAttribute(*decl, "extern")) {
-              std::string ownerKey =
-                  identifier(cppSpecializedName(decl->ownerTypeName));
-              if (!decl->parameters.empty() && decl->parameters[0].typeAst &&
-                  decl->parameters[0].typeAst->isPointer &&
-                  decl->parameters[0].typeAst->pointerBase) {
-                ownerKey = type(decl->parameters[0].typeAst->pointerBase);
-                if (ownerKey.rfind("const ", 0) == 0) {
-                  ownerKey = ownerKey.substr(6);
-                }
-              }
-              auto& hooks = m_structHooks[ownerKey];
-              if (hasFunctionAttribute(*decl, "destructor")) {
-                hooks.destructor = decl;
-              }
-              if (hasFunctionAttribute(*decl, "copy_constructor")) {
-                hooks.copyConstructor = decl;
-              }
-              if (hasFunctionAttribute(*decl, "move_constructor")) {
-                hooks.moveConstructor = decl;
-              }
-              if (hasFunctionAttribute(*decl, "eq")) {
-                hooks.eq = decl;
-              }
-              if (hasFunctionAttribute(*decl, "hash")) {
-                hooks.hash = decl;
-              }
-            }
         } else if (auto variable =
                    std::dynamic_pointer_cast<VarDeclStmtAST>(node)) {
             globalVariables.push_back(variable);
@@ -3604,9 +3649,6 @@ std::string CppCodeGen::generate(
                                        "__adopt_ref_raw",
                                        "__new_ref_array",
                                        "__ref_use_count",
-                                       "__ref_placement_init",
-                                       "__ref_placement_move",
-                                       "__ref_destroy",
                                        "__weak_from_ref",
                                        "__weak_lock",
                                        "__weak_expired",
@@ -3644,88 +3686,6 @@ std::string CppCodeGen::generate(
                    hasFunctionAttribute(*function, "extern")) {
             out << declaration(function) << ";\n";
         }
-    }
-    auto funcCppName = [&](const std::shared_ptr<FunctionDeclAST>& fn) {
-      return identifier(fn->mangledName.empty() ? fn->name : fn->mangledName);
-    };
-    for (size_t idx : sortedAggs) {
-      if (!aggregates[idx].isStruct || !aggregates[idx].structDecl) continue;
-      const std::string& structName = aggregates[idx].cppName;
-      auto hooksIt = m_structHooks.find(structName);
-      if (hooksIt == m_structHooks.end()) continue;
-      const auto& hooks = hooksIt->second;
-      if (hooks.destructor) {
-        out << "inline " << structName << "::~" << structName << "() {\n"
-            << "  " << funcCppName(hooks.destructor) << "(this);\n"
-            << "}\n";
-      }
-      if (hooks.copyConstructor) {
-        std::string copyFn = funcCppName(hooks.copyConstructor);
-        out << "inline " << structName << "::" << structName << "(const "
-            << structName << "& other) {\n"
-            << "  " << copyFn << "(this, &other);\n"
-            << "}\n";
-        if (hooks.destructor && hooks.moveConstructor) {
-          std::string destroyFn = funcCppName(hooks.destructor);
-          std::string moveFn = funcCppName(hooks.moveConstructor);
-          out << "inline " << structName << "& " << structName
-              << "::operator=(const " << structName << "& other) {\n"
-              << "  if (this != &other) {\n"
-              << "    " << structName << " copy(other);\n"
-              << "    " << destroyFn << "(this);\n"
-              << "    " << moveFn << "(this, &copy);\n"
-              << "  }\n"
-              << "  return *this;\n"
-              << "}\n";
-        } else {
-          out << "inline " << structName << "& " << structName
-              << "::operator=(const " << structName << "& other) {\n"
-              << "  if (this != &other) {\n"
-              << "    std::destroy_at(this);\n"
-              << "    std::construct_at(this, other);\n"
-              << "  }\n"
-              << "  return *this;\n"
-              << "}\n";
-        }
-      }
-      if (hooks.moveConstructor) {
-        std::string moveFn = funcCppName(hooks.moveConstructor);
-        out << "inline " << structName << "::" << structName << "("
-            << structName << "&& other) noexcept {\n"
-            << "  " << moveFn << "(this, &other);\n"
-            << "}\n";
-        if (hooks.destructor) {
-          std::string destroyFn = funcCppName(hooks.destructor);
-          out << "inline " << structName << "& " << structName
-              << "::operator=(" << structName << "&& other) noexcept {\n"
-              << "  if (this != &other) {\n"
-              << "    " << destroyFn << "(this);\n"
-              << "    " << moveFn << "(this, &other);\n"
-              << "  }\n"
-              << "  return *this;\n"
-              << "}\n";
-        } else {
-          out << "inline " << structName << "& " << structName
-              << "::operator=(" << structName << "&& other) noexcept {\n"
-              << "  if (this != &other) {\n"
-              << "    " << moveFn << "(this, &other);\n"
-              << "  }\n"
-              << "  return *this;\n"
-              << "}\n";
-        }
-      }
-      if (hooks.eq) {
-        out << "inline bool " << structName << "::operator==(const "
-            << structName << "& other) const {\n"
-            << "  return " << funcCppName(hooks.eq) << "(this, &other);\n"
-            << "}\n";
-      }
-      if (hooks.hash) {
-        out << "inline std::size_t " << structName << "::glang_hash() const {\n"
-            << "  return static_cast<std::size_t>(" << funcCppName(hooks.hash)
-            << "(this));\n"
-            << "}\n";
-      }
     }
     emitReflectRuntimePreamble(out);
 
@@ -4445,7 +4405,7 @@ void CppCodeGen::emitReflectRuntimeTable(std::ostringstream& out) const {
               << "      auto sp = std::make_shared<String>();\n"
               << "      sp->capacity = 39u;\n"
               << "      sp->length = 0u;\n"
-              << "      sp->storage.sso[0] = '\\0';\n"
+              << "      sp->sso[0] = '\\0';\n"
               << "      return sp;\n"
               << "    };\n";
         } else {
@@ -4494,7 +4454,7 @@ void CppCodeGen::emitReflectRuntimeTable(std::ostringstream& out) const {
         out << "    t.get_str = +[](const void* _p) -> const char* {\n"
             << "      const auto* s = static_cast<const String*>(_p);\n"
             << "      if (!s) return \"\";\n"
-            << "      return (s->capacity > 39u && s->storage.buffer) ? s->storage.buffer.get() : s->storage.sso;\n"
+            << "      return (s->capacity > 39u && s->buffer) ? s->buffer.get() : s->sso;\n"
             << "    };\n"
             << "    t.set_str = +[](void* _p, const char* _v) -> bool {\n"
             << "      if (!_p) return false;\n"
@@ -4503,13 +4463,13 @@ void CppCodeGen::emitReflectRuntimeTable(std::ostringstream& out) const {
             << "      if (n <= 39u) {\n"
             << "        tmp.capacity = 39u;\n"
             << "        tmp.length = static_cast<unsigned int>(n);\n"
-            << "        if (n > 0) std::memcpy(tmp.storage.sso, _v, n);\n"
-            << "        tmp.storage.sso[n] = '\\0';\n"
+            << "        if (n > 0) std::memcpy(tmp.sso, _v, n);\n"
+            << "        tmp.sso[n] = '\\0';\n"
             << "      } else {\n"
             << "        char* buf = new char[n + 1];\n"
             << "        std::memcpy(buf, _v, n);\n"
             << "        buf[n] = '\\0';\n"
-            << "        std::construct_at(&tmp.storage.buffer, std::shared_ptr<char>(buf, [](char* x) { delete[] x; }));\n"
+            << "        tmp.buffer = std::shared_ptr<char>(buf, [](char* x) { delete[] x; });\n"
             << "        tmp.capacity = static_cast<unsigned int>(n);\n"
             << "        tmp.length = static_cast<unsigned int>(n);\n"
             << "      }\n"

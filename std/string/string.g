@@ -6,21 +6,16 @@ import std.memory.c.mem;
 // terminating NUL, so a 40-byte inline buffer holds at most 39 characters.
 const int std::string::SSO_CAPACITY = 39;
 
-union StringStorage {
-    char[40] sso;
-    Ref<char> buffer;
-}
-
 /// A growable, NUL-terminated UTF-8/byte string with small-string
 /// optimization.
 ///
-/// Up to 39 bytes live inline in `storage.sso`. Longer strings switch `storage`
-/// to `storage.buffer`, which is reference counted by `Ref<char>`. Both modes
-/// share the same 40-byte union slot (`sizeof(String) == 48`). Copies are
-/// cheap and use copy-on-write: any operation that mutates a shared heap
-/// buffer first detaches it, so value copies never observe each other's writes.
+/// Up to 39 bytes live inline in `sso`. Longer strings allocate a
+/// reference-counted `Ref<char>` in `buffer`. Copies are cheap and use
+/// copy-on-write: any operation that mutates a shared heap buffer first
+/// detaches it, so value copies never observe each other's writes.
 struct String {
-    StringStorage storage;
+    char[40] sso;
+    Ref<char> buffer;
     uint capacity;
     uint length;
 }
@@ -33,7 +28,7 @@ String String::new() {
     String result;
     result.capacity = std::string::SSO_CAPACITY as uint;
     result.length = 0;
-    result.storage.sso[0] = '\0';
+    result.sso[0] = '\0';
     return result;
 }
 
@@ -41,9 +36,7 @@ String String::new() {
 String String::with_capacity(int capacity) {
     String result = String::new();
     if (capacity > std::string::SSO_CAPACITY) {
-        Ref<char>::placement_init(
-            &result.storage.buffer,
-            Ref<char>::array((capacity as ulong) + 1));
+        result.buffer = Ref<char>::array((capacity as ulong) + 1);
         result.capacity = capacity as uint;
     }
     return result;
@@ -89,9 +82,9 @@ bool String::is_empty(const String* self) => self.length == 0;
 /// string is alive and is invalidated by mutation or growth.
 const char* String::c_str(const String* self) {
     if (!String::is_heap(self)) {
-        return self.storage.sso;
+        return self.sso;
     }
-    return &(*self.storage.buffer);
+    return &(*self.buffer);
 }
 
 /// Split the heap buffer when more than one `String` shares it, so mutations
@@ -100,24 +93,24 @@ void String::detach(String* self) {
     if (!String::is_heap(self)) {
         return;
     }
-    if (use_count(&self.storage.buffer) <= 1) {
+    if (use_count(&self.buffer) <= 1) {
         return;
     }
     Ref<char> copy = Ref<char>::array((self.capacity as ulong) + 1);
-    const char* source = &(*self.storage.buffer);
+    const char* source = &(*self.buffer);
     char* destination = &(*copy);
     std::memory::memcpy(destination, source, self.length as size_t);
     destination[self.length as int] = '\0';
-    self.storage.buffer = copy;
+    self.buffer = copy;
 }
 
 /// Mutable NUL-terminated view of the text. Detaches a shared buffer first.
 char* String::data(String* self) {
     String::detach(self);
     if (!String::is_heap(self)) {
-        return self.storage.sso;
+        return self.sso;
     }
-    return &(*self.storage.buffer);
+    return &(*self.buffer);
 }
 
 /// Ensure the string can hold at least `capacity` characters without growing.
@@ -125,7 +118,7 @@ void String::reserve(String* self, int capacity) {
     if (capacity <= std::string::SSO_CAPACITY && !String::is_heap(self)) {
         self.capacity = std::string::SSO_CAPACITY as uint;
         if (self.length == 0) {
-            self.storage.sso[0] = '\0';
+            self.sso[0] = '\0';
         }
         return;
     }
@@ -148,19 +141,16 @@ void String::reserve(String* self, int capacity) {
     char* destination = &(*nextStorage);
     std::memory::memcpy(destination, source, self.length as size_t);
     destination[self.length as int] = '\0';
-    if (String::is_heap(self)) {
-        self.storage.buffer = nextStorage;
-    } else {
-        Ref<char>::placement_init(&self.storage.buffer, nextStorage);
-    }
+    self.buffer = nextStorage;
     self.capacity = next as uint;
+    std::memory::memset(self.sso, 0, 40 as size_t);
 }
 
 /// Append one character.
 void String::push(String* self, char value) {
     if (self.capacity == 0) {
         self.capacity = std::string::SSO_CAPACITY as uint;
-        self.storage.sso[0] = '\0';
+        self.sso[0] = '\0';
     }
     if (self.length >= self.capacity) {
         int next = 16;
@@ -197,7 +187,7 @@ void String::push(String* self, const char* value, ulong count) {
     }
     if (self.capacity == 0) {
         self.capacity = std::string::SSO_CAPACITY as uint;
-        self.storage.sso[0] = '\0';
+        self.sso[0] = '\0';
     }
     uint required = ((self.length as int) + (actual as int)) as uint;
     if (required > self.capacity) {
@@ -234,6 +224,9 @@ void String::clear(String* self) {
     char* buffer = String::data(self);
     self.length = 0;
     buffer[0] = '\0';
+    if (!String::is_heap(self)) {
+        std::memory::memset(self.sso, 0, 40 as size_t);
+    }
 }
 
 /// Deep-copy the text into independent storage.

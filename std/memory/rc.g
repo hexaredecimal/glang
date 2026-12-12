@@ -28,15 +28,6 @@ Ref<T> __new_ref_array<T>(ulong count);
 long __ref_use_count<T>(Ref<T>* ref);
 
 [[private, extern]]
-void __ref_placement_init<T>(Ref<T>* dst, Ref<T> src);
-
-[[private, extern]]
-void __ref_placement_move<T>(Ref<T>* dst, Ref<T>* src);
-
-[[private, extern]]
-void __ref_destroy<T>(Ref<T>* ref);
-
-[[private, extern]]
 Weak<T> __weak_from_ref<T>(Ref<T> ref);
 
 [[private, extern]]
@@ -106,17 +97,6 @@ Ref<T> Ref<T>::clone_value(Ref<T> ref) {
 
 /// Create a non-owning weak reference to the allocation managed by `ref`.
 Weak<T> Ref<T>::downgrade(Ref<T> ref) => __weak_from_ref<T>(ref);
-
-/// Construct a `Ref<T>` in-place at `dst` (for uninitialized or union storage).
-void Ref<T>::placement_init(Ref<T>* dst, Ref<T> src) =>
-    __ref_placement_init<T>(dst, src);
-
-/// Move-construct a `Ref<T>` in-place at `dst` from `*src` and destroy `*src`.
-void Ref<T>::placement_move(Ref<T>* dst, Ref<T>* src) =>
-    __ref_placement_move<T>(dst, src);
-
-/// Explicitly destroy the `Ref<T>` stored at `ref` without freeing the backing storage slot.
-void Ref<T>::destroy_at(Ref<T>* ref) => __ref_destroy<T>(ref);
 
 /// Create an empty weak reference.
 Weak<T> Weak<T>::null() => Weak<T>{};

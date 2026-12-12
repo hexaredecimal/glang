@@ -59,7 +59,7 @@ enum class TokenKind {
     StringLiteral,
 
     // Operators & Symbols
-    CustomOperator,// User-defined operator symbol, e.g. |>
+    CustomOperator,// User-defined operator symbol, e.g. ??
     QuotedOperator,// Backtick-quoted operator name in a declaration, e.g. `*`
     Plus,          // +
     Minus,         // -

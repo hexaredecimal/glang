@@ -240,6 +240,7 @@ class CallExprAST : public ExprAST {
 public:
     ExprPtr callee;
     std::vector<TypeASTPtr> templateArgs;
+    std::vector<TypePtr> resolvedTemplateArgs;
     std::vector<ExprPtr> arguments;
     bool isUserLiteral{false};
     std::string literalSuffix;
@@ -542,6 +543,7 @@ struct StructField {
     std::string name;
     TypeASTPtr typeAst;
     std::string doc;
+    TypePtr resolvedType{nullptr};
 };
 
 struct EnumMember {

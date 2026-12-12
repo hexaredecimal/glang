@@ -53,16 +53,6 @@ class CppCodeGen {
                            TypePtr source, TypeASTPtr target) const;
   std::string lambdaCapture() const;
 
-  struct StructHooks {
-    std::shared_ptr<FunctionDeclAST> destructor;
-    std::shared_ptr<FunctionDeclAST> copyConstructor;
-    std::shared_ptr<FunctionDeclAST> moveConstructor;
-    std::shared_ptr<FunctionDeclAST> eq;
-    std::shared_ptr<FunctionDeclAST> hash;
-  };
-  bool hasNonTrivialMember(TypeASTPtr ast, std::set<std::string>& visiting) const;
-  bool unionHasNonTrivialMember(std::shared_ptr<UnionDeclAST> decl) const;
-
   std::vector<Error> m_errors;
   size_t m_nextDeferId{0};
   size_t m_nextArrayId{0};
@@ -70,14 +60,15 @@ class CppCodeGen {
   size_t m_nextPackId{0};
   bool m_inMainFunction{false};
   bool m_inGlobalInitializer{false};
+  bool m_inAsyncCoroutine{false};
   bool m_suppressYieldReturn{false};
   TypeASTPtr m_currentReturnTypeAst{nullptr};
+  TypeASTPtr m_currentAsyncValueTypeAst{nullptr};
   std::set<std::string> m_coreTypes;
   std::set<std::string> m_lazyTypes;
   std::set<std::string> m_weakTypes;
   std::map<std::string, std::vector<std::pair<std::string, TypePtr>>>
       m_functionNames;
-  std::unordered_map<std::string, StructHooks> m_structHooks;
   std::unordered_map<std::string, std::shared_ptr<StructDeclAST>>
       m_structDeclByCppName;
   std::unordered_map<std::string, std::shared_ptr<UnionDeclAST>>

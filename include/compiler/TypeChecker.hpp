@@ -247,6 +247,7 @@ private:
     bool m_hasReturnStmt{false};
     int m_loopDepth{0};
     bool m_disallowCustomOperators{false};
+    bool m_inAsyncFunction{false};
 
     // Note:  Template definitions for instantiation
     std::map<std::string, std::shared_ptr<StructDeclAST>> m_allStructDecls;

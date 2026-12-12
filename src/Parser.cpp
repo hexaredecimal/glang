@@ -1351,17 +1351,6 @@ ExprPtr Parser::parseAssignmentExpr() {
   while (isDeclaredInfixOperator()) {
     Token opTok = advance();
     ExprPtr right = parseLogicalOr();
-    // The pipeline operator injects its left-hand side as the first
-    // argument of a call on the right: `value |> f(a)` becomes `f(value, a)`.
-    // A bare identifier on the right still resolves through the declared
-    // infix operator overload.
-    if (opTok.lexeme == "|>") {
-      if (auto callExpr = std::dynamic_pointer_cast<CallExprAST>(right)) {
-        callExpr->arguments.insert(callExpr->arguments.begin(), left);
-        left = callExpr;
-        continue;
-      }
-    }
     auto callee = std::make_shared<IdentifierExprAST>(opTok.loc, opTok.lexeme);
     auto callExpr = std::make_shared<CallExprAST>(
         opTok.loc, callee, std::vector<TypeASTPtr>{},
