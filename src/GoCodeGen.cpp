@@ -250,6 +250,15 @@ bool needsNumericConstraint(const std::shared_ptr<FunctionDeclAST>& function) {
   return expressionNeedsNumber(function->body);
 }
 
+std::string trimTrailingWhitespace(std::string value) {
+  while (!value.empty() &&
+         (value.back() == '\n' || value.back() == '\r' || value.back() == ' ' ||
+          value.back() == '\t')) {
+    value.pop_back();
+  }
+  return value;
+}
+
 std::string quoteGoRune(const std::string& value) {
   const std::string quoted = quoteGo(value);
   std::string contents = quoted.substr(1, quoted.size() - 2);
@@ -1071,7 +1080,8 @@ std::string GoCodeGen::expression(ExprPtr value) {
       result += " " + type(inferredReturn);
     }
     if (auto body = std::dynamic_pointer_cast<BlockExprAST>(node->body)) {
-      result += " " + block(body, 0);
+      result += " " + trimTrailingWhitespace(block(
+                            body, 0, isVoid(inferredReturn)));
     } else {
       result += " { return " + expression(node->body) + " }";
     }
@@ -1080,8 +1090,8 @@ std::string GoCodeGen::expression(ExprPtr value) {
   if (auto node = std::dynamic_pointer_cast<BlockExprAST>(value)) {
     const std::string resultName = "_glang_block_" + std::to_string(m_tempId++);
     return "func() " + type(node->inferredType) + " { var " + resultName + " " +
-           type(node->inferredType) + "; " + block(node, 0) + " return " +
-           resultName + " }()";
+           type(node->inferredType) + "; " + trimTrailingWhitespace(block(node, 0)) +
+           "; return " + resultName + " }()";
   }
   if (std::dynamic_pointer_cast<YieldExprAST>(value)) {
     error(value->loc, "yield expressions require an async runtime");
@@ -1189,13 +1199,23 @@ std::string GoCodeGen::statement(StmtPtr value, int level) {
   return "";
 }
 
-std::string GoCodeGen::block(std::shared_ptr<BlockExprAST> value, int level) {
+std::string GoCodeGen::block(std::shared_ptr<BlockExprAST> value, int level,
+                             bool discardYield) {
   if (!value) return "{ }\n";
   std::string result = "{\n";
   for (const auto& item : value->statements) result += statement(item, level + 1);
   if (value->yieldExpr) {
-    result += indent(level + 1) + "return " + expression(value->yieldExpr) +
-              "\n";
+    if (discardYield) {
+      if (isVoid(value->yieldExpr->inferredType)) {
+        result += indent(level + 1) + expression(value->yieldExpr) + "\n";
+      } else {
+        result += indent(level + 1) + "_ = " + expression(value->yieldExpr) +
+                  "\n";
+      }
+    } else {
+      result += indent(level + 1) + "return " + expression(value->yieldExpr) +
+                "\n";
+    }
   }
   return result + indent(level) + "}\n";
 }

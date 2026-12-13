@@ -25,7 +25,8 @@ class GoCodeGen {
   std::string type(TypeASTPtr value) const;
   std::string expression(ExprPtr value);
   std::string statement(StmtPtr value, int level);
-  std::string block(std::shared_ptr<BlockExprAST> value, int level);
+  std::string block(std::shared_ptr<BlockExprAST> value, int level,
+                    bool discardYield = false);
   std::string function(std::shared_ptr<FunctionDeclAST> value);
   std::string structDecl(std::shared_ptr<StructDeclAST> value);
   std::string unionDecl(std::shared_ptr<UnionDeclAST> value);
