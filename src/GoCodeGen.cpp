@@ -468,7 +468,7 @@ std::string GoCodeGen::convert(ExprPtr value, TypePtr target) {
   auto sourceType = value->inferredType ? value->inferredType->underlyingType()
                                         : nullptr;
   if (targetType && targetType->isUnion() && sourceType &&
-      sourceType->isStruct()) {
+      !targetType->equals(sourceType)) {
     return "make_" + type(targetType) + "(" + expression(value) +
            ")";
   }
@@ -775,10 +775,25 @@ std::string GoCodeGen::expression(ExprPtr value) {
               : expression(node->operand);
       return "uint64(unsafe.Sizeof(" + operand + "))";
     }
+    if (node->isOverloadedOperator && !node->targetMangledName.empty()) {
+      const std::string operand =
+          !node->targetParamTypes.empty()
+              ? convert(node->operand, node->targetParamTypes[0])
+              : expression(node->operand);
+      return identifier(node->targetMangledName) + "(" + operand + ")";
+    }
     return node->op + expression(node->operand);
   }
-  if (auto node = std::dynamic_pointer_cast<PostfixUnaryExprAST>(value))
+  if (auto node = std::dynamic_pointer_cast<PostfixUnaryExprAST>(value)) {
+    if (node->isOverloadedOperator && !node->targetMangledName.empty()) {
+      const std::string operand =
+          !node->targetParamTypes.empty()
+              ? convert(node->operand, node->targetParamTypes[0])
+              : expression(node->operand);
+      return identifier(node->targetMangledName) + "(" + operand + ")";
+    }
     return expression(node->operand) + node->op;
+  }
   if (auto node = std::dynamic_pointer_cast<MemberAccessExprAST>(value)) {
     auto tupleType = node->object && node->object->inferredType
                          ? node->object->inferredType->underlyingType()
@@ -900,7 +915,11 @@ std::string GoCodeGen::expression(ExprPtr value) {
     }
     for (size_t i = 0; i < node->arguments.size(); ++i) {
       if (i || hasReceiver) result += ", ";
-      result += expression(node->arguments[i]);
+      TypePtr parameterType =
+          i < node->targetParamTypes.size() ? node->targetParamTypes[i]
+                                            : nullptr;
+      result += parameterType ? convert(node->arguments[i], parameterType)
+                              : expression(node->arguments[i]);
     }
     return result + ")";
   }
@@ -939,7 +958,11 @@ std::string GoCodeGen::expression(ExprPtr value) {
     result += "(";
     for (size_t i = 0; i < node->arguments.size(); ++i) {
       if (i) result += ", ";
-      result += expression(node->arguments[i]);
+      TypePtr parameterType =
+          i < node->targetParamTypes.size() ? node->targetParamTypes[i]
+                                            : nullptr;
+      result += parameterType ? convert(node->arguments[i], parameterType)
+                              : expression(node->arguments[i]);
     }
     return result + ")";
   }
@@ -1042,7 +1065,18 @@ std::string GoCodeGen::expression(ExprPtr value) {
       if (field.first.rfind("_pos_", 0) != 0) {
         result += identifier(field.first) + ": ";
       }
-      result += expression(field.second);
+      TypePtr fieldType;
+      if (valueType) {
+        for (size_t i = 0; i < valueType->fields.size(); ++i) {
+          if (field.first == valueType->fields[i].name ||
+              field.first == "_pos_" + std::to_string(i)) {
+            fieldType = valueType->fields[i].type;
+            break;
+          }
+        }
+      }
+      result += fieldType ? convert(field.second, fieldType)
+                          : expression(field.second);
     }
     return result + "}";
   }
@@ -1288,6 +1322,24 @@ std::string GoCodeGen::generate(const std::vector<ASTNodePtr>& nodes,
   const bool usesReflect = body.find("reflect.") != std::string::npos;
   const bool usesUnsafe = body.find("unsafe.Sizeof(") != std::string::npos;
   const bool usesHashMap = body.find("__GlangMap[") != std::string::npos;
+  auto usesPackage = [&](const std::string& name) {
+    const std::string token = name + ".";
+    size_t position = 0;
+    while ((position = body.find(token, position)) != std::string::npos) {
+      if (position == 0) return true;
+      const char previous = body[position - 1];
+      const bool identifierCharacter =
+          (previous >= 'a' && previous <= 'z') ||
+          (previous >= 'A' && previous <= 'Z') ||
+          (previous >= '0' && previous <= '9') || previous == '_';
+      if (!identifierCharacter) return true;
+      position += token.size();
+    }
+    return false;
+  };
+  const bool usesTime = usesPackage("time");
+  const bool usesRuntime = usesPackage("runtime");
+  const bool usesMath = usesPackage("math");
   std::ostringstream result;
   result << "package main\n\n";
   std::vector<std::string> imports;
@@ -1302,6 +1354,9 @@ std::string GoCodeGen::generate(const std::vector<ASTNodePtr>& nodes,
   if (usesStrings) imports.push_back("strings");
   if (usesReflect || usesHashMap) imports.push_back("reflect");
   if (usesUnsafe) imports.push_back("unsafe");
+  if (usesTime) imports.push_back("time");
+  if (usesRuntime) imports.push_back("runtime");
+  if (usesMath) imports.push_back("math");
   if (!imports.empty()) {
     result << "import (\n";
     for (const auto& imported : imports) {
