@@ -1,13 +1,8 @@
-
-#if defined(_WIN32) || defined(_WIN64)
-    #include <windows.h>
-    #include <lmcons.h>
-#endif
-
 #include "args/args.hpp"
 
 #include <algorithm>
 #include <filesystem>
+#include <iostream>
 #include <string>
 #include <vector>
 
@@ -15,7 +10,6 @@
 // the include path and the same C++ standard as the compiler build.
 #define NOB_REBUILD_URSELF(binary_path, source_path) \
     "g++", "-std=c++20", "-I./include", "-o", binary_path, source_path
-
 
 #define NOB_IMPLEMENTATION
 #include "nob.h"
@@ -33,144 +27,337 @@ static const char *compiler_sources[] = {
     "src/LSPServer.cpp",
 };
 
-// Vendored CUI 1.4.0 sources, mirroring CUI_CORE_SOURCES in
-// third_party/cui/CMakeLists.txt plus the embedded fonts.
-static const char *cui_core_sources[] = {
-    "src/cui_core.c",
-    "src/cui_theme.c",
-    "src/cui_draw.c",
-    "src/cui_text.c",
-    "src/cui_layout.c",
-    "src/cui_widgets.c",
-    "src/cui_controls.c",
-    "src/cui_textedit.c",
-    "src/cui_overlay.c",
-    "src/cui_data.c",
-    "src/cui_charts.c",
-    "src/cui_extras.c",
-    "src/cui_actions.c",
-    "src/cui_pickers.c",
-    "src/cui_disclosure.c",
-    "src/cui_loading.c",
-    "src/cui_grid.c",
-    "src/cui_treetable.c",
-    "src/cui_code.c",
-    "src/cui_markdown.c",
-    "src/cui_editor.c",
-    "src/cui_diff.c",
-    "src/cui_tools.c",
-    "src/cui_hex.c",
-    "src/cui_social.c",
-    "src/cui_media.c",
-    "src/cui_planning.c",
-    "src/cui_chrome.c",
-    "src/cui_dock.c",
-    "src/cui_viz.c",
-    "src/cui_motion.c",
-    "src/cui_ai.c",
-    "src/cui_voice.c",
-    "src/cui_image.c",
-    "src/cui_nodes.c",
-    "src/cui_flame.c",
-    "src/cui_curves.c",
-    "src/cui_timeline.c",
-    "src/cui_dials.c",
-    "src/cui_month.c",
-    "src/cui_strings.c",
-    "src/cui_devtools.c",
-    "src/cui_graph.c",
-    "src/cui_devpanels.c",
-    "src/cui_regex.c",
-    "src/cui_devviews.c",
-    "src/cui_instrument.c",
-    "src/cui_canvas.c",
-    "src/cui_tour.c",
-    "src/cui_photo.c",
-    "src/cui_creative.c",
-    "src/cui_files.c",
-    "src/cui_terminal.c",
-    "src/cui_emoji.c",
-    "src/render/cui_render_sw.c",
-    "src/render/cui_render_gl.c",
-    "src/cui_font_data.c",
-    "src/cui_inflate.c",
+static const char *lspgen_sources[] = {
+    "lsp/json/json.cpp",
+    "lsp/json/parser.cpp",
+    "lsp/json/writer.cpp",
+    "lspgen/endpoint_generator.cpp",
+    "lspgen/generator.cpp",
+    "lspgen/message_generator.cpp",
+    "lspgen/protocol_version_generator.cpp",
+    "lspgen/type_generator.cpp",
+    "lspgen/cpp_writer.cpp",
+    "lspgen/lspgen.cpp",
+    "lspgen/meta_model.cpp",
 };
 
-#if defined(_WIN32) || defined(_WIN64)
-std::string getCurrentUsername() {
-    wchar_t buffer[UNLEN + 1];
-    DWORD size = UNLEN + 1;
-    if (GetUserNameW(buffer, &size)) {
-        // Convert Windows wide string (UTF-16) to standard UTF-8 string
-        std::wstring wstr(buffer);
-        return std::string(wstr.begin(), wstr.end());
-    }
-    return "Unknown";
+static const char *lsp_sources[] = {
+    "lsp/connection.cpp",
+    "lsp/endpoint_base.cpp",
+    "lsp/message_handler.cpp",
+    "lsp/process.cpp",
+    "lsp/thread_pool.cpp",
+    "lsp/uri.cpp",
+    "lsp/io/socket.cpp",
+    "lsp/io/standard_io.cpp",
+    "lsp/json/json.cpp",
+    "lsp/json/parser.cpp",
+    "lsp/json/writer.cpp",
+    "lsp/jsonrpc/jsonrpc.cpp",
+    "lsp/jsonrpc/message_writer.cpp",
+};
+
+static const char *lsp_generated_headers[] = {
+    "client_endpoint.h",
+    "messages.h",
+    "protocol_version.h",
+    "server_endpoint.h",
+    "types.h",
+};
+
+static const char *lsp_generated_sources[] = {
+    "client_endpoint.cpp",
+    "server_endpoint.cpp",
+    "types.cpp",
+};
+
+static bool is_older_or_missing(const std::filesystem::path &target,
+                                const std::filesystem::path &dependency) {
+  namespace fs = std::filesystem;
+  std::error_code error;
+  if (!fs::exists(target, error) || error) return true;
+  auto targetTime = fs::last_write_time(target, error);
+  if (error) return true;
+  auto depTime = fs::last_write_time(dependency, error);
+  if (error) return true;
+  return depTime > targetTime;
 }
-#endif
 
+static void ensure_dir(const std::filesystem::path &dir) {
+  std::error_code error;
+  std::filesystem::create_directories(dir, error);
+  if (error) {
+    nob_log(NOB_ERROR, "Could not create %s: %s", dir.string().c_str(),
+            error.message().c_str());
+    exit(1);
+  }
+}
 
+static std::string object_name_from_relative(const std::filesystem::path &rel) {
+  std::string name = rel.generic_string();
+  std::replace(name.begin(), name.end(), '/', '_');
+  if (name.size() > 4 && name.compare(name.size() - 4, 4, ".cpp") == 0) {
+    name.resize(name.size() - 4);
+  }
+  return name + ".o";
+}
 
-static void build_target(const char* output, const char* main_source) {
-  const char* home = getenv("HOME");
-  Nob_Cmd cmd = {0};
+static void build_lsp_library() {
+  namespace fs = std::filesystem;
 
-#if defined(_WIN32) || defined(_WIN64)
-  std::string username = getCurrentUsername();
-  std::string includes =  "-IC:\\msys64\\home\\" + username + "\\.local\\include";
-  std::string libs =  "-LC:\\msys64\\home\\" + username + "\\.local\\lib";
-#else
-  std::string includes = "-I" + std::string(home) + "./local/include";
-  std::string libs = "-L" + std::string(home) + "./local/lib";
-#endif
-
-  nob_cmd_append(&cmd, "g++", "-std=c++20", "-ggdb", "-O0", "-I./include",
-                 includes.c_str());
-
-  for (size_t i = 0; i < NOB_ARRAY_LEN(compiler_sources); ++i) {
-    nob_cmd_append(&cmd, compiler_sources[i]);
+  const fs::path root = "thirdparty/lsp-framework";
+  if (!fs::exists(root / "CMakeLists.txt")) {
+    nob_log(NOB_ERROR,
+            "Vendored lsp-framework not found at %s (initialize the submodule first)",
+            root.string().c_str());
+    exit(1);
   }
 
-  nob_cmd_append(&cmd, main_source);
+  const fs::path lspBuildDir = "build/lsp";
+  const fs::path lspgenObjDir = lspBuildDir / "lspgen_obj";
+  const fs::path lspObjDir = lspBuildDir / "obj";
+  const fs::path generatedRoot = lspBuildDir / "generated";
+  const fs::path generatedLspDir = generatedRoot / "lsp";
+  const fs::path libDir = "build/lib";
+  const fs::path libPath = libDir / "liblsp.a";
+  const fs::path metaModelPath = root / "lspgen/meta_model/metaModel_3.18.json";
 
-  nob_cmd_append(&cmd, "-o", output);
-
-  nob_cmd_append(&cmd, libs.c_str());
-
-#ifdef _WIN32
-    nob_cmd_append(&cmd, "-D_WIN32_WINNT=0x0A00", "-DWINVER=0x0A00", "-lws2_32",
-                   "-lcrypt32");
+#if defined(_WIN32) || defined(_WIN64)
+  const fs::path lspgenBin = lspBuildDir / "lspgen.exe";
 #else
-    nob_cmd_append(&cmd, "-pthread");
+  const fs::path lspgenBin = lspBuildDir / "lspgen";
 #endif
-    nob_cmd_append(&cmd, "-llsp");
 
-    if (!nob_cmd_run_sync_and_reset(&cmd)) {
-        nob_log(NOB_ERROR, "Failed to build %s", output);
+  ensure_dir(lspgenObjDir);
+  ensure_dir(lspObjDir);
+  ensure_dir(generatedLspDir);
+  ensure_dir(libDir);
+
+  const std::string rootInclude = "-I" + root.string();
+  const std::string generatedInclude = "-I" + generatedRoot.string();
+
+  // 1. Build lspgen code generator
+  bool compiledLspgenObj = false;
+  std::vector<std::string> lspgenObjects;
+  for (const char *relSrc : lspgen_sources) {
+    const fs::path srcPath = root / relSrc;
+    const fs::path objPath = lspgenObjDir / object_name_from_relative(relSrc);
+    const std::string srcStr = srcPath.string();
+    const std::string objStr = objPath.string();
+
+    if (is_older_or_missing(objPath, srcPath)) {
+      Nob_Cmd cmd = {0};
+      nob_cmd_append(&cmd, "g++", "-std=c++20", "-O2", rootInclude.c_str());
+#if defined(_WIN32) || defined(_WIN64)
+      nob_cmd_append(&cmd, "-D_CRT_SECURE_NO_WARNINGS", "-Wa,-mbig-obj");
+#endif
+      nob_cmd_append(&cmd, "-c", srcStr.c_str(), "-o", objStr.c_str());
+      if (!nob_cmd_run_sync_and_reset(&cmd)) {
+        nob_log(NOB_ERROR, "Failed to compile lspgen source %s", srcStr.c_str());
         exit(1);
+      }
+      compiledLspgenObj = true;
     }
+    lspgenObjects.push_back(objStr);
+  }
+
+  std::error_code error;
+  if (compiledLspgenObj || !fs::exists(lspgenBin, error)) {
+    const std::string lspgenStr = lspgenBin.string();
+    Nob_Cmd cmd = {0};
+    nob_cmd_append(&cmd, "g++", "-std=c++20", "-O2");
+    for (const auto &obj : lspgenObjects) {
+      nob_cmd_append(&cmd, obj.c_str());
+    }
+    nob_cmd_append(&cmd, "-o", lspgenStr.c_str());
+    if (!nob_cmd_run_sync_and_reset(&cmd)) {
+      nob_log(NOB_ERROR, "Failed to link %s", lspgenStr.c_str());
+      exit(1);
+    }
+  }
+
+  // 2. Run lspgen to produce protocol headers and sources
+  bool needsGenerate = false;
+  for (const char *hdr : lsp_generated_headers) {
+    const fs::path p = generatedLspDir / hdr;
+    if (is_older_or_missing(p, lspgenBin) || is_older_or_missing(p, metaModelPath)) {
+      needsGenerate = true;
+      break;
+    }
+  }
+  if (!needsGenerate) {
+    for (const char *src : lsp_generated_sources) {
+      const fs::path p = generatedLspDir / src;
+      if (is_older_or_missing(p, lspgenBin) || is_older_or_missing(p, metaModelPath)) {
+        needsGenerate = true;
+        break;
+      }
+    }
+  }
+
+  if (needsGenerate) {
+    const fs::path origCwd = fs::current_path();
+    const std::string absLspgen = fs::absolute(lspgenBin).string();
+    const std::string absMetaModel = fs::absolute(metaModelPath).string();
+
+    nob_log(NOB_INFO, "Generating LSP protocol sources from %s",
+            metaModelPath.string().c_str());
+    fs::current_path(generatedLspDir, error);
+    if (error) {
+      nob_log(NOB_ERROR, "Failed to enter %s: %s",
+              generatedLspDir.string().c_str(), error.message().c_str());
+      exit(1);
+    }
+
+    Nob_Cmd cmd = {0};
+    nob_cmd_append(&cmd, absLspgen.c_str(), absMetaModel.c_str());
+    const bool ok = nob_cmd_run_sync_and_reset(&cmd);
+
+    fs::current_path(origCwd, error);
+    if (!ok) {
+      nob_log(NOB_ERROR, "Failed to generate LSP protocol files");
+      exit(1);
+    }
+  }
+
+  // 3. Compile liblsp objects
+  bool compiledAny = false;
+  std::vector<std::string> lspObjects;
+
+  auto compile_lsp_unit = [&](const fs::path &srcPath,
+                              const std::string &objFileName) {
+    const fs::path objPath = lspObjDir / objFileName;
+    const std::string srcStr = srcPath.string();
+    const std::string objStr = objPath.string();
+    if (is_older_or_missing(objPath, srcPath)) {
+      Nob_Cmd cmd = {0};
+      nob_cmd_append(&cmd, "g++", "-std=c++20", "-O2", rootInclude.c_str(),
+                     generatedInclude.c_str());
+#if defined(_WIN32) || defined(_WIN64)
+      nob_cmd_append(&cmd, "-D_CRT_SECURE_NO_WARNINGS", "-D_WIN32_WINNT=0x0A00",
+                     "-DWINVER=0x0A00", "-Wa,-mbig-obj");
+#endif
+      nob_cmd_append(&cmd, "-c", srcStr.c_str(), "-o", objStr.c_str());
+      if (!nob_cmd_run_sync_and_reset(&cmd)) {
+        nob_log(NOB_ERROR, "Failed to compile lsp source %s", srcStr.c_str());
+        exit(1);
+      }
+      compiledAny = true;
+    }
+    lspObjects.push_back(objStr);
+  };
+
+  for (const char *relSrc : lsp_sources) {
+    compile_lsp_unit(root / relSrc, object_name_from_relative(relSrc));
+  }
+  for (const char *genSrc : lsp_generated_sources) {
+    compile_lsp_unit(generatedLspDir / genSrc,
+                     "generated_" + object_name_from_relative(genSrc));
+  }
+
+  // 4. Archive build/lib/liblsp.a
+  error.clear();
+  if (compiledAny || !fs::exists(libPath, error)) {
+    if (compiledAny) {
+      fs::remove(libPath, error);
+      error.clear();
+    }
+    const std::string libStr = libPath.string();
+    Nob_Cmd cmd = {0};
+    nob_cmd_append(&cmd, "ar", "rcs", libStr.c_str());
+    for (const auto &obj : lspObjects) {
+      nob_cmd_append(&cmd, obj.c_str());
+    }
+    if (!nob_cmd_run_sync_and_reset(&cmd)) {
+      nob_log(NOB_ERROR, "Failed to archive %s", libStr.c_str());
+      exit(1);
+    }
+  }
+
+  nob_log(NOB_INFO, "LSP static library: %s", libPath.string().c_str());
 }
 
-static void simple_build(const char* output, const char* main_source) {
-  const char* home = getenv("HOME");
+static bool is_older_than_any_header(const std::filesystem::path &objPath,
+                                     const std::filesystem::path &headerDir) {
+  namespace fs = std::filesystem;
+  std::error_code error;
+  if (!fs::exists(objPath, error) || error) return true;
+  auto objTime = fs::last_write_time(objPath, error);
+  if (error) return true;
+  for (const auto &entry : fs::recursive_directory_iterator(headerDir, error)) {
+    if (error) break;
+    if (entry.is_regular_file()) {
+      auto hTime = fs::last_write_time(entry.path(), error);
+      if (!error && hTime > objTime) return true;
+    }
+  }
+  return false;
+}
+
+static void build_target(const char *output, const char *main_source) {
+  namespace fs = std::filesystem;
+  build_lsp_library();
+  ensure_dir(fs::path(output).parent_path());
+  const fs::path objDir = "build/obj";
+  ensure_dir(objDir);
+
+  std::vector<std::string> allSources;
+  for (size_t i = 0; i < NOB_ARRAY_LEN(compiler_sources); ++i) {
+    allSources.push_back(compiler_sources[i]);
+  }
+  allSources.push_back(main_source);
+
+  bool recompiledAny = false;
+  std::vector<std::string> objectFiles;
+  for (const auto &srcStr : allSources) {
+    const fs::path srcPath = srcStr;
+    const fs::path objPath = objDir / object_name_from_relative(srcPath);
+    const std::string objStr = objPath.string();
+    if (is_older_or_missing(objPath, srcPath) ||
+        is_older_than_any_header(objPath, "include/compiler")) {
+      Nob_Cmd cmd = {0};
+      nob_cmd_append(&cmd, "g++", "-std=c++20", "-ggdb", "-O0", "-I./include",
+                     "-I./thirdparty/lsp-framework", "-I./build/lsp/generated");
+#if defined(_WIN32) || defined(_WIN64)
+      nob_cmd_append(&cmd, "-D_WIN32_WINNT=0x0A00", "-DWINVER=0x0A00");
+#endif
+      nob_cmd_append(&cmd, "-c", srcStr.c_str(), "-o", objStr.c_str());
+      if (!nob_cmd_run_sync_and_reset(&cmd)) {
+        nob_log(NOB_ERROR, "Failed to compile %s", srcStr.c_str());
+        exit(1);
+      }
+      recompiledAny = true;
+    }
+    objectFiles.push_back(objStr);
+  }
+
+  std::error_code error;
+  const fs::path outPath = output;
+  bool needsLink = recompiledAny || !fs::exists(outPath, error) ||
+                   is_older_or_missing(outPath, "build/lib/liblsp.a");
+  if (!needsLink) {
+    for (const auto &obj : objectFiles) {
+      if (is_older_or_missing(outPath, obj)) {
+        needsLink = true;
+        break;
+      }
+    }
+  }
+  if (!needsLink) return;
+
   Nob_Cmd cmd = {0};
+  nob_cmd_append(&cmd, "g++", "-std=c++20", "-ggdb", "-O0");
+  for (const auto &obj : objectFiles) {
+    nob_cmd_append(&cmd, obj.c_str());
+  }
+  nob_cmd_append(&cmd, "-o", output, "./build/lib/liblsp.a");
 
-  nob_cmd_append(&cmd, "g++", "-std=c++20", "-g", "-O0", "-I./include",
-                 "-IC:\\msys64\\home\\client\\.local\\include");
-
-  nob_cmd_append(&cmd, main_source);
-
-  nob_cmd_append(&cmd, "-o", output);
-
-  nob_cmd_append(&cmd, "-LC:\\msys64\\home\\client\\.local\\lib");
-
-#ifdef _WIN32
+#if defined(_WIN32) || defined(_WIN64)
   nob_cmd_append(&cmd, "-D_WIN32_WINNT=0x0A00", "-DWINVER=0x0A00", "-lws2_32",
                  "-lcrypt32");
 #else
   nob_cmd_append(&cmd, "-pthread");
 #endif
-  nob_cmd_append(&cmd, "-llsp");
 
   if (!nob_cmd_run_sync_and_reset(&cmd)) {
     nob_log(NOB_ERROR, "Failed to build %s", output);
@@ -178,136 +365,13 @@ static void simple_build(const char* output, const char* main_source) {
   }
 }
 
-static void build_cui_library() {
-  namespace fs = std::filesystem;
-
-  const fs::path root = "third_party/cui";
-  const fs::path objectDir = "build/cui/obj";
-  const fs::path libDir = "build/lib";
-  const fs::path lib = libDir / "libcui.a";
-  const std::string libString = lib.string();
-  const std::string includeDir = (root / "include").string();
-  const std::string thirdPartyDir = (root / "third_party").string();
-
-  std::error_code error;
-  fs::create_directories(objectDir, error);
-  if (error) {
-    nob_log(NOB_ERROR, "Could not create %s: %s", objectDir.string().c_str(),
-            error.message().c_str());
-    exit(1);
-  }
-  fs::create_directories(libDir, error);
-  if (error) {
-    nob_log(NOB_ERROR, "Could not create %s: %s", libDir.string().c_str(),
-            error.message().c_str());
-    exit(1);
-  }
-
-  std::vector<fs::path> sources;
-  for (const char* source : cui_core_sources) {
-    sources.push_back(root / source);
-  }
-
-#if defined(_WIN32) || defined(_WIN64)
-  sources.push_back(root / "src/platform/cui_app.c");
-  sources.push_back(root / "src/platform/cui_dialogs.c");
-  sources.push_back(root / "src/platform/cui_app_win32.c");
-#elif defined(__APPLE__)
-  nob_log(NOB_ERROR,
-          "The vendored CUI Cocoa backend is not built by this target; use "
-          "CUI's CMake project on macOS.");
-  exit(1);
-#else
-  sources.push_back(root / "src/platform/cui_app.c");
-  sources.push_back(root / "src/platform/cui_dialogs.c");
-  sources.push_back(root / "src/platform/cui_app_x11.c");
-#endif
-
-  bool compiledAny = false;
-  std::vector<std::string> objectStrings;
-
-  for (const auto& source : sources) {
-    if (!fs::exists(source)) {
-      nob_log(NOB_ERROR, "CUI source is missing: %s", source.string().c_str());
-      exit(1);
-    }
-
-    std::string relative = source.lexically_relative(root).generic_string();
-    std::replace(relative.begin(), relative.end(), '/', '_');
-    if (relative.size() > 2 &&
-        relative.compare(relative.size() - 2, 2, ".c") == 0) {
-      relative.resize(relative.size() - 2);
-    }
-
-    const fs::path object = objectDir / (relative + ".o");
-    const std::string objectString = object.string();
-
-    bool needsCompile = !fs::exists(object, error);
-    error.clear();
-    if (!needsCompile) {
-      auto sourceTime = fs::last_write_time(source, error);
-      if (error) {
-        error.clear();
-        needsCompile = true;
-      } else {
-        auto objectTime = fs::last_write_time(object, error);
-        if (error) {
-          error.clear();
-          needsCompile = true;
-        } else {
-          needsCompile = sourceTime > objectTime;
-        }
-      }
-    }
-
-    if (needsCompile) {
-      const std::string sourceString = source.string();
-      Nob_Cmd cmd = {0};
-      nob_cmd_append(&cmd, "gcc", "-std=c99", "-O2", "-ffunction-sections",
-                     "-fdata-sections", "-I", includeDir.c_str(), "-I",
-                     thirdPartyDir.c_str(), "-c", sourceString.c_str(), "-o",
-                     objectString.c_str());
-      if (!nob_cmd_run_sync_and_reset(&cmd)) {
-        nob_log(NOB_ERROR, "Failed to compile %s", sourceString.c_str());
-        exit(1);
-      }
-      compiledAny = true;
-    }
-
-    objectStrings.push_back(objectString);
-  }
-
-  if (compiledAny || !fs::exists(lib, error)) {
-    if (compiledAny) {
-      fs::remove(lib, error);
-      error.clear();
-    }
-    Nob_Cmd cmd = {0};
-    nob_cmd_append(&cmd, "ar", "rcs", libString.c_str());
-    for (const auto& object : objectStrings) {
-      nob_cmd_append(&cmd, object.c_str());
-    }
-    if (!nob_cmd_run_sync_and_reset(&cmd)) {
-      nob_log(NOB_ERROR, "Failed to archive %s", libString.c_str());
-      exit(1);
-    }
-  }
-
-  nob_log(NOB_INFO, "CUI static library: %s", libString.c_str());
-}
-
-void build_config(args::Subparser& parser) {
+void build_config(args::Subparser &parser) {
   args::Flag glang(parser, "glang", "Build glang compiler", {"g", "glang"});
+  args::Flag lsp(parser, "lsp", "Build the vendored lsp-framework static library",
+                 {"lsp"});
   args::ValueFlag<std::string> output(parser, "output",
                                       "Compiler executable output path",
                                       {'o', "output"});
-  args::Flag cui(parser, "cui", "Build the vendored CUI static library",
-                 {"cui"});
-
-  args::Flag changelog(parser, "changelog", "Build build the CHNAGELOG parser",
-                       {"c", "changelog"});
-  args::Flag examples(parser, "examples", "Build examples serializer",
-                      {"e", "examples"});
 
   parser.Parse();
 
@@ -315,24 +379,8 @@ void build_config(args::Subparser& parser) {
     return;
   }
 
-  if (cui) {
-    build_cui_library();
-    return;
-  }
-
-  if (changelog || examples) {
-    if (!nob_mkdir_if_not_exists("tools")) {
-      return;
-    }
-  }
-
-  if (changelog) {
-    simple_build("build/changelog", "tools/changelog.cpp");
-    return;
-  }
-
-  if (examples) {
-    simple_build("build/examples", "tools/examples.cpp");
+  if (lsp) {
+    build_lsp_library();
     return;
   }
 
@@ -340,7 +388,7 @@ void build_config(args::Subparser& parser) {
   build_target(target.c_str(), "src/main.cpp");
 }
 
-static bool run_test_case(const std::filesystem::path& source,
+static bool run_test_case(const std::filesystem::path &source,
                           bool expectCompileFailure) {
   const std::string sourcePath = source.string();
   std::filesystem::path outputPath =
@@ -385,25 +433,21 @@ static bool run_test_case(const std::filesystem::path& source,
   return true;
 }
 
-void run_tests(args::Subparser& parser) {
+void run_tests(args::Subparser &parser) {
   parser.Parse();
+  ensure_dir("build");
 #if defined(_WIN32) || defined(_WIN64)
-  const char* compiler = "build/gcli_go_test.exe";
+  const char *compiler = "build/gcli_go_test.exe";
 #else
-  const char* compiler = "build/gcli_go_test";
+  const char *compiler = "build/gcli_go_test";
 #endif
   build_target(compiler, "src/main.cpp");
 
-  std::error_code error;
-  std::filesystem::create_directories("build/tests", error);
-  if (error) {
-    nob_log(NOB_ERROR, "Could not create build/tests: %s",
-            error.message().c_str());
-    exit(1);
-  }
+  ensure_dir("build/tests");
 
+  std::error_code error;
   std::vector<std::filesystem::path> tests;
-  for (const auto& entry : std::filesystem::directory_iterator("tests", error)) {
+  for (const auto &entry : std::filesystem::directory_iterator("tests", error)) {
     if (error) break;
     if (entry.is_regular_file() && entry.path().extension() == ".g") {
       tests.push_back(entry.path());
@@ -417,12 +461,12 @@ void run_tests(args::Subparser& parser) {
   std::sort(tests.begin(), tests.end());
   tests.push_back("examples/tagged_union.g");
 
-  for (const auto& test : tests) {
+  for (const auto &test : tests) {
     if (!run_test_case(test, false)) exit(1);
   }
 
   std::vector<std::filesystem::path> compileFailures;
-  for (const auto& entry :
+  for (const auto &entry :
        std::filesystem::directory_iterator("tests/compile_fail", error)) {
     if (error) break;
     if (entry.is_regular_file() && entry.path().extension() == ".g") {
@@ -435,45 +479,37 @@ void run_tests(args::Subparser& parser) {
     exit(1);
   }
   std::sort(compileFailures.begin(), compileFailures.end());
-  for (const auto& test : compileFailures) {
+  for (const auto &test : compileFailures) {
     if (!run_test_case(test, true)) exit(1);
   }
 }
 
-int main(int argc, char **argv)
-{
-    NOB_GO_REBUILD_URSELF(argc, argv);
+int main(int argc, char **argv) {
+  NOB_GO_REBUILD_URSELF(argc, argv);
 
-    args::ArgumentParser parser("Glang Build System",
-                                "The build system for the glang compiler");
+  args::ArgumentParser parser("Glang Build System",
+                              "The build system for the glang compiler");
 
-    args::Group commands(parser, "commands");
+  args::Group commands(parser, "commands");
 
-    args::Command build_command(
-        commands, "build", "Build the project or source file.", &build_config);
+  args::Command build_command(
+      commands, "build", "Build the project or source file.", &build_config);
 
-    args::Command test_command(commands, "test", "Run the test.", &run_tests);
+  args::Command test_command(commands, "test", "Run the test.", &run_tests);
 
-    args::HelpFlag help(parser, "HELP", "Display this help menu.",
-                        {'h', "help"});
+  args::HelpFlag help(parser, "HELP", "Display this help menu.", {'h', "help"});
 
-    try {
-      parser.ParseCLI(argc, argv);
-    } catch (const args::Help&) {
-      std::cout << parser;
-      return 0;
-    } catch (const args::Error& e) {
-      std::cerr << "error: " << e.what() << '\n';
-
-      std::cerr << parser;
-
-      return 1;
-    }
-
-    /*
-     */
-
-    nob_log(NOB_INFO, "Build successful");
-
+  try {
+    parser.ParseCLI(argc, argv);
+  } catch (const args::Help &) {
+    std::cout << parser;
     return 0;
+  } catch (const args::Error &e) {
+    std::cerr << "error: " << e.what() << '\n';
+    std::cerr << parser;
+    return 1;
+  }
+
+  nob_log(NOB_INFO, "Build successful");
+  return 0;
 }
