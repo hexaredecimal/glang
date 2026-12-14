@@ -282,10 +282,15 @@ Token Lexer::lexChar() {
       advance();
       value += lexEscapeSequence();
     } else {
-      value += advance();
+      unsigned char lead = static_cast<unsigned char>(advance());
+      value += static_cast<char>(lead);
+      while (!isAtEnd() && peek() != '\'' &&
+             (static_cast<unsigned char>(peek()) & 0xC0) == 0x80) {
+        value += advance();
+      }
     }
   }
-  if (!isAtEnd()) advance();  // Note:  consume closing '
+  if (!isAtEnd() && peek() == '\'') advance();  // Note:  consume closing '
 
   std::string suffix;
   if (!isAtEnd() && (std::isalpha(peek()) || peek() == '_')) {

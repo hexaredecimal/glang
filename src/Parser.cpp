@@ -645,12 +645,18 @@ DeclPtr Parser::parseStructDecl() {
     }
     std::string fieldDoc = peek().leadingDoc;
     TypeASTPtr fType = parseType();
-    Token fName = consume(TokenKind::Identifier, "Expected struct field name");
+    std::string fieldName;
+    if (fType && !fType->declName.empty()) {
+      fieldName = fType->declName;
+    } else {
+      Token fName = consume(TokenKind::Identifier, "Expected struct field name");
+      fieldName = fName.lexeme;
+    }
     if (!match(TokenKind::Semicolon) && !check(TokenKind::RBrace)) {
       consume(TokenKind::Semicolon,
               "Expected ';' after struct field declaration");
     }
-    fields.push_back({fName.lexeme, fType, fieldDoc});
+    fields.push_back({fieldName, fType, fieldDoc});
   }
 
   consume(TokenKind::RBrace, "Expected '}' after struct body");

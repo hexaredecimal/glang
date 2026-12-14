@@ -94,12 +94,14 @@ static TypeASTPtr makeTypeASTFromType(TypePtr type, const Location& loc) {
     }
   }
 
+  node->inferredType = type;
   return node;
 }
 
 static TypeASTPtr cloneTypeAST(const TypeASTPtr& type);
 static ExprPtr cloneExpr(const ExprPtr& expr);
 static StmtPtr cloneStmt(const StmtPtr& stmt);
+static bool containsGenericParam(TypePtr type);
 
 static void copyNodeMetadata(const ASTNode& source, ASTNode& target) {
   target.inferredType = source.inferredType;
@@ -778,11 +780,15 @@ TypePtr TypeChecker::resolveTypeAST(TypeASTPtr ast) {
       TypePtr canonicalType = resolved->underlyingType();
       if (canonicalType &&
           (canonicalType->isStruct() || canonicalType->isUnion() ||
-           canonicalType->isEnum())) {
+           canonicalType->isEnum()) &&
+          canonicalType->typeArgs.empty()) {
         ast->resolvedName = canonicalType->name;
       }
       auto aliasType = Type::makeAlias(sym->name, resolved);
       if (ast->isConst) aliasType->isConst = true;
+      if (m_instantiationDepth == 0 && !containsGenericParam(aliasType)) {
+        ast->inferredType = aliasType;
+      }
       return aliasType;
     }
     return Type::makeError();
@@ -804,11 +810,18 @@ TypePtr TypeChecker::resolveTypeAST(TypeASTPtr ast) {
     instantiated->fields = type->fields;
     instantiated->isConst = (type && type->isConst) || ast->isConst;
     instantiateType(instantiated, ast->loc);
+    if (m_instantiationDepth == 0 && !containsGenericParam(instantiated)) {
+      ast->inferredType = instantiated;
+    }
     return instantiated;
   }
 
   auto res = std::make_shared<Type>(*type);
   res->isConst = (type && type->isConst) || ast->isConst;
+  if (m_instantiationDepth == 0 && !containsGenericParam(res) &&
+      res->kind != TypeKind::Error && res->kind != TypeKind::Unknown) {
+    ast->inferredType = res;
+  }
   return res;
 }
 
@@ -931,7 +944,9 @@ void TypeChecker::instantiateType(TypePtr type, const Location& loc) {
     if (containsGenericParam(arg)) return;
   }
 
-  const std::string key = type->toString();
+  Type nonConstType(*type);
+  nonConstType.isConst = false;
+  const std::string key = nonConstType.toString();
   const bool hasGenericDeclaration =
       type->isStruct() ? m_genericStructDecls.count(type->name) != 0
                        : m_genericUnionDecls.count(type->name) != 0;
@@ -960,15 +975,19 @@ void TypeChecker::instantiateType(TypePtr type, const Location& loc) {
 
   m_instantiatingTypeKeys.insert(key);
   m_typeInstantiationStack.emplace_back(type->name, key);
+  ++m_instantiationDepth;
   struct InstantiationGuard {
     std::set<std::string>& activeKeys;
     std::vector<std::pair<std::string, std::string>>& stack;
     const std::string& key;
+    int& depth;
     ~InstantiationGuard() {
+      --depth;
       activeKeys.erase(key);
       stack.pop_back();
     }
-  } guard{m_instantiatingTypeKeys, m_typeInstantiationStack, key};
+  } guard{m_instantiatingTypeKeys, m_typeInstantiationStack, key,
+          m_instantiationDepth};
 
     if (type->isStruct()) {
     auto it = m_genericStructDecls.find(type->name);
@@ -1190,6 +1209,12 @@ std::string TypeChecker::instantiateFunction(std::shared_ptr<FunctionDeclAST> fD
       return "";
     }
   }
+
+  ++m_instantiationDepth;
+  struct DepthGuard {
+    int& depth;
+    ~DepthGuard() { --depth; }
+  } depthGuard{m_instantiationDepth};
 
   m_symbolTable.enterScope();
   for (const auto& tp : fDecl->typeParams) {
@@ -4380,6 +4405,8 @@ TypePtr TypeChecker::checkBinaryOperation(const std::string& op, TypePtr lType,
       if (lType->name == "ulong" || rType->name == "ulong" ||
           lType->name == "size_t" || rType->name == "size_t")
         return Type::makePrimitive("ulong");
+      if (lType->name == "uint" || rType->name == "uint")
+        return Type::makePrimitive("uint");
       return Type::makePrimitive("int");
     }
     diagError(loc, "E0369",
@@ -4412,6 +4439,8 @@ TypePtr TypeChecker::checkBinaryOperation(const std::string& op, TypePtr lType,
       if (lType->name == "ulong" || rType->name == "ulong" ||
           lType->name == "size_t" || rType->name == "size_t")
         return Type::makePrimitive("ulong");
+      if (lType->name == "uint" || rType->name == "uint")
+        return Type::makePrimitive("uint");
       return Type::makePrimitive("int");
     }
     diagError(loc, "E0369",
@@ -4434,6 +4463,8 @@ TypePtr TypeChecker::checkBinaryOperation(const std::string& op, TypePtr lType,
         if (lType->name == "ulong" || rType->name == "ulong" ||
             lType->name == "size_t" || rType->name == "size_t")
           return Type::makePrimitive("ulong");
+        if (lType->name == "uint" || rType->name == "uint")
+          return Type::makePrimitive("uint");
         return Type::makePrimitive("int");
       }
       diagError(loc, "E0369",
@@ -4454,6 +4485,8 @@ TypePtr TypeChecker::checkBinaryOperation(const std::string& op, TypePtr lType,
       if (lType->name == "ulong" || rType->name == "ulong" ||
           lType->name == "size_t" || rType->name == "size_t")
         return Type::makePrimitive("ulong");
+      if (lType->name == "uint" || rType->name == "uint")
+        return Type::makePrimitive("uint");
       return Type::makePrimitive("int");
     }
     diagError(loc, "E0369",
@@ -4707,7 +4740,9 @@ TypePtr TypeChecker::checkUnaryExpr(std::shared_ptr<UnaryExprAST> expr) {
   return subType;
 }
 
-bool TypeChecker::deduceTemplateArgs(TypePtr paramType, TypePtr argType, std::map<std::string, TypePtr>& bindings) {
+bool TypeChecker::deduceTemplateArgs(TypePtr paramType, TypePtr argType,
+                                     std::map<std::string, TypePtr>& bindings,
+                                     bool preserveConst) {
   if (!paramType || !argType) return false;
 
   TypePtr effParam = paramType;
@@ -4718,22 +4753,28 @@ bool TypeChecker::deduceTemplateArgs(TypePtr paramType, TypePtr argType, std::ma
 
   if (effParam->kind == TypeKind::GenericParam) {
     if (argType->isNull()) return false;
+    TypePtr deducedType = argType;
+    if ((!preserveConst || effParam->isConst) && deducedType->isConst) {
+      auto copy = std::make_shared<Type>(*deducedType);
+      copy->isConst = false;
+      deducedType = copy;
+    }
     auto existing = bindings.find(effParam->name);
     if (existing == bindings.end() || !existing->second ||
         existing->second->kind == TypeKind::Unknown) {
-      bindings[effParam->name] = argType;
+      bindings[effParam->name] = deducedType;
       return true;
     }
 
     TypePtr boundType = existing->second;
-    if (boundType->equals(argType)) return true;
-    if (containsGenericParam(boundType) && !containsGenericParam(argType)) {
-      existing->second = argType;
+    if (boundType->equals(deducedType)) return true;
+    if (containsGenericParam(boundType) && !containsGenericParam(deducedType)) {
+      existing->second = deducedType;
       return true;
     }
-    if (!isAssignable(argType, boundType) &&
-        isAssignable(boundType, argType)) {
-      existing->second = argType;
+    if (!isAssignable(deducedType, boundType) &&
+        isAssignable(boundType, deducedType)) {
+      existing->second = deducedType;
     }
     return true;
   }
@@ -4761,16 +4802,22 @@ bool TypeChecker::deduceTemplateArgs(TypePtr paramType, TypePtr argType, std::ma
                            : effArg;
 
   if (funcPtrParam->isPointer() && funcPtrArg->isPointer()) {
+    const bool keepConst =
+        funcPtrParam->pointerBase && !funcPtrParam->pointerBase->isConst;
     return deduceTemplateArgs(funcPtrParam->pointerBase, funcPtrArg->pointerBase,
-                              bindings);
+                              bindings, keepConst);
   }
 
   if (funcPtrParam->isPointer() && !funcPtrArg->isPointer()) {
-    return deduceTemplateArgs(funcPtrParam->pointerBase, funcPtrArg, bindings);
+    const bool keepConst =
+        funcPtrParam->pointerBase && !funcPtrParam->pointerBase->isConst;
+    return deduceTemplateArgs(funcPtrParam->pointerBase, funcPtrArg, bindings,
+                              keepConst);
   }
 
   if (!funcPtrParam->isPointer() && funcPtrArg->isPointer()) {
-    return deduceTemplateArgs(funcPtrParam, funcPtrArg->pointerBase, bindings);
+    return deduceTemplateArgs(funcPtrParam, funcPtrArg->pointerBase, bindings,
+                              preserveConst);
   }
 
   if ((effParam->isArray() || isSliceStructType(effParam)) &&
@@ -4792,17 +4839,17 @@ bool TypeChecker::deduceTemplateArgs(TypePtr paramType, TypePtr argType, std::ma
     TypePtr pElem = effParam->isArray() ? effParam->elementType : sliceElementType(effParam);
     TypePtr aElem = effArg->isArray() ? effArg->elementType : sliceElementType(effArg);
     if (pElem && aElem) {
-      return deduceTemplateArgs(pElem, aElem, bindings);
+      return deduceTemplateArgs(pElem, aElem, bindings, true);
     }
     return true;
   }
 
   if (effParam->isHashMap() && effArg->isHashMap()) {
     if (effParam->keyType && effArg->keyType) {
-      deduceTemplateArgs(effParam->keyType, effArg->keyType, bindings);
+      deduceTemplateArgs(effParam->keyType, effArg->keyType, bindings, true);
     }
     if (effParam->elementType && effArg->elementType) {
-      deduceTemplateArgs(effParam->elementType, effArg->elementType, bindings);
+      deduceTemplateArgs(effParam->elementType, effArg->elementType, bindings, true);
     }
     return true;
   }
@@ -5993,6 +6040,21 @@ TypePtr TypeChecker::checkMemberAccessCall(
 TypePtr TypeChecker::checkIdentifierCall(
     std::shared_ptr<CallExprAST> expr,
     std::shared_ptr<IdentifierExprAST> ident, TypePtr expectedType) {
+  if (expr->operatorKind.empty() && expr->templateArgs.empty()) {
+    if (Symbol* localVar = m_symbolTable.lookupVar(ident->name);
+        localVar && !localVar->isFunction && !localVar->isType &&
+        localVar->type) {
+      TypePtr resolvedLocal = localVar->type->underlyingType();
+      if (resolvedLocal &&
+          (resolvedLocal->isClosure() || resolvedLocal->isFunction() ||
+           (resolvedLocal->isPointer() && resolvedLocal->pointerBase &&
+            (resolvedLocal->pointerBase->isClosure() ||
+             resolvedLocal->pointerBase->isFunction())))) {
+        return checkCallableExprCall(expr);
+      }
+    }
+  }
+
   std::vector<Symbol*> funcs = m_symbolTable.lookupFunctions(ident->name);
 
   if (!expr->operatorKind.empty()) {
@@ -6279,6 +6341,10 @@ TypePtr TypeChecker::checkStaticMethodCallExpr(
       }
     }
 
+    const bool isSpeculativeProbe = smSyms.size() > 1;
+    const size_t probeErrWatermark = m_result.errors.size();
+    const size_t probeWarnWatermark = m_result.warnings.size();
+
     bool valid = true;
     int score = 0;
     std::vector<TypePtr> argTypes(expr->arguments.size(), nullptr);
@@ -6287,6 +6353,9 @@ TypePtr TypeChecker::checkStaticMethodCallExpr(
       if (isClosureNeedingInference(expr->arguments[i])) {
         deferredClosures.push_back(i);
         continue;
+      }
+      if (isSpeculativeProbe) {
+        resetExprInferredTypes(expr->arguments[i]);
       }
       TypePtr expectedP =
           i < fixedParamCount ? fType->paramTypes[i] : nullptr;
@@ -6317,8 +6386,13 @@ TypePtr TypeChecker::checkStaticMethodCallExpr(
         deduceTemplateArgs(fType->paramTypes[i], argT, bindings);
     }
 
-    if (!deduceTemplateArgsFromExpectedReturn(
-            smSym->funcAST, fType->returnType, expectedReturnType, bindings)) {
+    if (isSpeculativeProbe && m_result.errors.size() > probeErrWatermark) {
+      valid = false;
+    }
+
+    if (valid && !deduceTemplateArgsFromExpectedReturn(
+                     smSym->funcAST, fType->returnType, expectedReturnType,
+                     bindings)) {
       valid = false;
     }
 
@@ -6350,39 +6424,42 @@ TypePtr TypeChecker::checkStaticMethodCallExpr(
       }
     }
 
-    for (size_t i = 0; i < expr->arguments.size(); ++i) {
-      TypePtr argT = argTypes[i];
-      TypePtr expectedP = (i < fixedParamCount && fType->paramTypes[i])
-                              ? fType->paramTypes[i]->substitute(bindings)
-                              : nullptr;
-      if (isVariadic && i >= fixedParamCount &&
-          !fType->paramTypes.empty()) {
-        TypePtr variadicType =
-            fType->paramTypes.back()->substitute(bindings);
-        const bool passedSlice =
-            i + 1 == argTypes.size() && argTypes[i] &&
-            (argTypes[i]->isArray() || isSliceStructType(argTypes[i]));
-        expectedP =
-            passedSlice
-                ? variadicType
-                : (variadicType->isArray()
-                       ? variadicType->elementType
-                       : sliceElementType(variadicType));
+    if (valid) {
+      for (size_t i = 0; i < expr->arguments.size(); ++i) {
+        TypePtr argT = argTypes[i];
+        TypePtr expectedP = (i < fixedParamCount && fType->paramTypes[i])
+                                ? fType->paramTypes[i]->substitute(bindings)
+                                : nullptr;
+        if (isVariadic && i >= fixedParamCount &&
+            !fType->paramTypes.empty()) {
+          TypePtr variadicType =
+              fType->paramTypes.back()->substitute(bindings);
+          const bool passedSlice =
+              i + 1 == argTypes.size() && argTypes[i] &&
+              (argTypes[i]->isArray() || isSliceStructType(argTypes[i]));
+          expectedP =
+              passedSlice
+                  ? variadicType
+                  : (variadicType->isArray()
+                         ? variadicType->elementType
+                         : sliceElementType(variadicType));
+        }
+        const bool arrayLitToContainer =
+            std::dynamic_pointer_cast<ArrayLiteralExprAST>(expr->arguments[i]) &&
+            expectedP &&
+            canConvertArrayLiteralToContainer(
+                std::dynamic_pointer_cast<ArrayLiteralExprAST>(
+                    expr->arguments[i]),
+                expectedP);
+        if (!arrayLitToContainer && !isAssignable(argT, expectedP)) {
+          valid = false;
+          break;
+        }
+        score += (argT && expectedP && argT->equals(expectedP)) ? 2 : 1;
       }
-      const bool arrayLitToContainer =
-          std::dynamic_pointer_cast<ArrayLiteralExprAST>(expr->arguments[i]) &&
-          expectedP &&
-          canConvertArrayLiteralToContainer(
-              std::dynamic_pointer_cast<ArrayLiteralExprAST>(expr->arguments[i]),
-              expectedP);
-      if (!arrayLitToContainer && !isAssignable(argT, expectedP)) {
-        valid = false;
-        break;
-      }
-      score += (argT && expectedP && argT->equals(expectedP)) ? 2 : 1;
     }
 
-    if (smSym->funcAST) {
+    if (valid && smSym->funcAST) {
       for (const auto& tp : smSym->funcAST->typeParams) {
         if (bindings.find(tp) == bindings.end() || !bindings.at(tp) ||
             bindings.at(tp)->isUnknown()) {
@@ -6390,6 +6467,11 @@ TypePtr TypeChecker::checkStaticMethodCallExpr(
           break;
         }
       }
+    }
+
+    if (isSpeculativeProbe) {
+      m_result.errors.resize(probeErrWatermark);
+      m_result.warnings.resize(probeWarnWatermark);
     }
 
     if (valid && score > maxScore) {
@@ -6403,6 +6485,35 @@ TypePtr TypeChecker::checkStaticMethodCallExpr(
     const bool isVariadic =
         bestSm->funcAST && !bestSm->funcAST->parameters.empty() &&
         bestSm->funcAST->parameters.back().isVariadic;
+    const size_t bestFixedParamCount =
+        (isVariadic && bestSm->type && !bestSm->type->paramTypes.empty())
+            ? bestSm->type->paramTypes.size() - 1
+            : (bestSm->type ? bestSm->type->paramTypes.size() : 0);
+    if (smSyms.size() > 1 && bestSm->type && bestSm->type->isFunction()) {
+      for (size_t i = 0; i < expr->arguments.size(); ++i) {
+        if (std::dynamic_pointer_cast<ClosureExprAST>(expr->arguments[i])) {
+          continue;
+        }
+        resetExprInferredTypes(expr->arguments[i]);
+        TypePtr expectedParamType =
+            (i < bestFixedParamCount && bestSm->type->paramTypes[i])
+                ? bestSm->type->paramTypes[i]->substitute(bestBindings)
+                : nullptr;
+        if (isVariadic && i >= bestFixedParamCount &&
+            !bestSm->type->paramTypes.empty()) {
+          TypePtr variadicType =
+              bestSm->type->paramTypes.back()->substitute(bestBindings);
+          if (i + 1 == expr->arguments.size() &&
+              std::dynamic_pointer_cast<ArrayLiteralExprAST>(
+                  expr->arguments[i])) {
+            expectedParamType = variadicType;
+          } else {
+            expectedParamType = nullptr;
+          }
+        }
+        checkExpression(expr->arguments[i], expectedParamType);
+      }
+    }
     if (isVariadic && bestSm->type &&
         !bestSm->type->paramTypes.empty()) {
       const size_t fixedParamCount = bestSm->type->paramTypes.size() - 1;
@@ -6542,9 +6653,15 @@ TypePtr TypeChecker::checkStaticMethodCallExpr(
         }
       }
       if (!reportedArg) {
+        std::string details;
+        if (expectedReturnType && fType->returnType) {
+          details = ": return type '" + fType->returnType->toString() +
+                    "' is incompatible with expected '" +
+                    expectedReturnType->toString() + "'";
+        }
         diagError(expr->loc, "E0308",
                   "Type mismatch in call to static method '" +
-                      expr->targetType + "::" + expr->methodName + "'");
+                      expr->targetType + "::" + expr->methodName + "'" + details);
       }
     }
   }
