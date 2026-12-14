@@ -54,8 +54,11 @@ bool is_ok<T>(std::Result<T> value) =>
         case std::Err{} -> false
     };
 
-/// Alias for `is_error(value)`.
+/// Report whether `value` is `Err`.
 bool is_error<T>(std::Result<T> value) => !is_ok(value);
+
+/// Alias for `is_error(value)`.
+bool is_err<T>(std::Result<T> value) => !is_ok(value);
 
 /// Report whether `value` is `Ok` and its inner value satisfies `predicate`.
 bool is_ok_and<T>(std::Result<T> value, bool (*predicate)(T)) =>
@@ -70,6 +73,10 @@ bool is_error_and<T>(std::Result<T> value, bool (*predicate)(std::string)) =>
         case std::Ok<T>{} -> false
         case std::Err failure -> predicate(failure.message)
     };
+
+/// Alias for `is_error_and`.
+bool is_err_and<T>(std::Result<T> value, bool (*predicate)(std::string)) =>
+    is_error_and(value, predicate);
 
 /// Return the successful value, or panic with the error message.
 T unwrap<T>(std::Result<T> value) =>
@@ -120,6 +127,9 @@ std::string unwrap_error<T>(std::Result<T> value) =>
         case std::Ok<T>{} -> panic_value<std::string>("Attempt to unwrap_error on std::Ok")
         case std::Err failure -> failure.message
     };
+
+/// Alias for `unwrap_error(value)`.
+std::string unwrap_err<T>(std::Result<T> value) => unwrap_error(value);
 
 /// Return the error message for `Err`, or `fallback` for `Ok`.
 std::string unwrap_error<T>(std::Result<T> value, std::string fallback) =>

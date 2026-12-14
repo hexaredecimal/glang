@@ -1,5 +1,6 @@
 import std.prelude;
 import std.result;
+import std.container.list;
 import std.binary;
 import std.unicode;
 import std.unicode.utf8;
@@ -20,96 +21,106 @@ uchar lower_hex_char(int nibble) {
     return (97 + nibble - 10) as uchar;
 }
 
-uchar[] append_quoted_rune(uchar[] out, char r, bool ascii_only, uchar quote_byte) {
+void append_quoted_rune(std::List<uchar>* out, char r, bool ascii_only, uchar quote_byte) {
     int code = r as int;
     if (r == (quote_byte as char) || code == 92) {
-        out = __go_append(out, 92 as uchar);
-        return __go_append(out, code as uchar);
+        push(out, 92 as uchar);
+        push(out, code as uchar);
+        return;
     }
     if (code == 7) {
-        out = __go_append(out, 92 as uchar);
-        return __go_append(out, 97 as uchar);
+        push(out, 92 as uchar);
+        push(out, 97 as uchar);
+        return;
     }
     if (code == 8) {
-        out = __go_append(out, 92 as uchar);
-        return __go_append(out, 98 as uchar);
+        push(out, 92 as uchar);
+        push(out, 98 as uchar);
+        return;
     }
     if (code == 12) {
-        out = __go_append(out, 92 as uchar);
-        return __go_append(out, 102 as uchar);
+        push(out, 92 as uchar);
+        push(out, 102 as uchar);
+        return;
     }
     if (code == 10) {
-        out = __go_append(out, 92 as uchar);
-        return __go_append(out, 110 as uchar);
+        push(out, 92 as uchar);
+        push(out, 110 as uchar);
+        return;
     }
     if (code == 13) {
-        out = __go_append(out, 92 as uchar);
-        return __go_append(out, 114 as uchar);
+        push(out, 92 as uchar);
+        push(out, 114 as uchar);
+        return;
     }
     if (code == 9) {
-        out = __go_append(out, 92 as uchar);
-        return __go_append(out, 116 as uchar);
+        push(out, 92 as uchar);
+        push(out, 116 as uchar);
+        return;
     }
     if (code == 11) {
-        out = __go_append(out, 92 as uchar);
-        return __go_append(out, 118 as uchar);
+        push(out, 92 as uchar);
+        push(out, 118 as uchar);
+        return;
     }
     bool printable = std::unicode::is_print(r);
     if (ascii_only && code >= 128) {
         printable = false;
     }
     if (printable) {
-        return std::unicode::utf8::append_rune(out, r);
+        std::unicode::utf8::append_rune(out, r);
+        return;
     }
     if (code < 256) {
-        out = __go_append(out, 92 as uchar);
-        out = __go_append(out, 120 as uchar);
-        out = __go_append(out, lower_hex_char((code >> 4) & 15));
-        return __go_append(out, lower_hex_char(code & 15));
+        push(out, 92 as uchar);
+        push(out, 120 as uchar);
+        push(out, lower_hex_char((code >> 4) & 15));
+        push(out, lower_hex_char(code & 15));
+        return;
     }
     if (code <= 65535) {
-        out = __go_append(out, 92 as uchar);
-        out = __go_append(out, 117 as uchar);
-        out = __go_append(out, lower_hex_char((code >> 12) & 15));
-        out = __go_append(out, lower_hex_char((code >> 8) & 15));
-        out = __go_append(out, lower_hex_char((code >> 4) & 15));
-        return __go_append(out, lower_hex_char(code & 15));
+        push(out, 92 as uchar);
+        push(out, 117 as uchar);
+        push(out, lower_hex_char((code >> 12) & 15));
+        push(out, lower_hex_char((code >> 8) & 15));
+        push(out, lower_hex_char((code >> 4) & 15));
+        push(out, lower_hex_char(code & 15));
+        return;
     }
-    out = __go_append(out, 92 as uchar);
-    out = __go_append(out, 85 as uchar);
+    push(out, 92 as uchar);
+    push(out, 85 as uchar);
     int shift = 28;
     while (shift >= 0) {
-        out = __go_append(out, lower_hex_char((code >> shift) & 15));
+        push(out, lower_hex_char((code >> shift) & 15));
         shift -= 4;
     }
-    return out;
 }
 
 std::string quote_with(std::string s, bool ascii_only) {
-    uchar[] out = [];
-    out = __go_append(out, 34 as uchar);
+    std::List<uchar> out = std::List<uchar>::new();
+    push(&out, 34 as uchar);
     int pos = 0;
     while (pos < s.length) {
         int b0 = s[pos] as int;
         if (b0 < 128) {
-            out = append_quoted_rune(out, b0 as char, ascii_only, 34 as uchar);
+            append_quoted_rune(&out, b0 as char, ascii_only, 34 as uchar);
             pos += 1;
             continue;
         }
         auto d = std::unicode::utf8::decode_rune_at(s, pos);
         if (d.1 == 1) {
-            out = __go_append(out, 92 as uchar);
-            out = __go_append(out, 120 as uchar);
-            out = __go_append(out, lower_hex_char((b0 >> 4) & 15));
-            out = __go_append(out, lower_hex_char(b0 & 15));
+            push(&out, 92 as uchar);
+            push(&out, 120 as uchar);
+            push(&out, lower_hex_char((b0 >> 4) & 15));
+            push(&out, lower_hex_char(b0 & 15));
             pos += 1;
             continue;
         }
-        out = append_quoted_rune(out, d.0, ascii_only, 34 as uchar);
+        append_quoted_rune(&out, d.0, ascii_only, 34 as uchar);
         pos += d.1;
     }
-    out = __go_append(out, 34 as uchar);
-    return std::binary::from_bytes(out);
+    push(&out, 34 as uchar);
+    return std::binary::from_bytes(as_slice(&out));
 }
 
 /// Return a double-quoted Go/Glang string literal representing `s`.
@@ -122,11 +133,11 @@ std::string std::convert::quote_ascii(std::string s) =>
 
 /// Return a single-quoted character literal representing `r`.
 std::string std::convert::quote_rune(char r) {
-    uchar[] out = [];
-    out = __go_append(out, 39 as uchar);
-    out = append_quoted_rune(out, r, false, 39 as uchar);
-    out = __go_append(out, 39 as uchar);
-    return std::binary::from_bytes(out);
+    std::List<uchar> out = std::List<uchar>::new();
+    push(&out, 39 as uchar);
+    append_quoted_rune(&out, r, false, 39 as uchar);
+    push(&out, 39 as uchar);
+    return std::binary::from_bytes(as_slice(&out));
 }
 
 int hex_nibble(int ch) {
@@ -163,7 +174,7 @@ std::Result<std::string> std::convert::unquote(std::string s) {
         return err<std::string>("convert::unquote: invalid quote delimiter");
     }
 
-    uchar[] out = [];
+    std::List<uchar> out = std::List<uchar>::new();
     int i = 1;
     int end = n - 1;
     while (i < end) {
@@ -173,11 +184,11 @@ std::Result<std::string> std::convert::unquote(std::string s) {
         }
         if (b != 92) {
             if (b < 128) {
-                out = __go_append(out, b as uchar);
+                push(&out, b as uchar);
                 i += 1;
             } else {
                 auto d = std::unicode::utf8::decode_rune_at(s, i);
-                out = std::unicode::utf8::append_rune(out, d.0);
+                std::unicode::utf8::append_rune(&out, d.0);
                 i += d.1;
             }
             continue;
@@ -188,15 +199,15 @@ std::Result<std::string> std::convert::unquote(std::string s) {
         }
         int esc = s[i] as int;
         i += 1;
-        if (esc == 97) { out = __go_append(out, 7 as uchar); continue; }
-        if (esc == 98) { out = __go_append(out, 8 as uchar); continue; }
-        if (esc == 102) { out = __go_append(out, 12 as uchar); continue; }
-        if (esc == 110) { out = __go_append(out, 10 as uchar); continue; }
-        if (esc == 114) { out = __go_append(out, 13 as uchar); continue; }
-        if (esc == 116) { out = __go_append(out, 9 as uchar); continue; }
-        if (esc == 118) { out = __go_append(out, 11 as uchar); continue; }
+        if (esc == 97) { push(&out, 7 as uchar); continue; }
+        if (esc == 98) { push(&out, 8 as uchar); continue; }
+        if (esc == 102) { push(&out, 12 as uchar); continue; }
+        if (esc == 110) { push(&out, 10 as uchar); continue; }
+        if (esc == 114) { push(&out, 13 as uchar); continue; }
+        if (esc == 116) { push(&out, 9 as uchar); continue; }
+        if (esc == 118) { push(&out, 11 as uchar); continue; }
         if (esc == 92 || esc == 34 || esc == 39) {
-            out = __go_append(out, esc as uchar);
+            push(&out, esc as uchar);
             continue;
         }
         if (esc == 120) {
@@ -208,7 +219,7 @@ std::Result<std::string> std::convert::unquote(std::string s) {
             if (h0 < 0 || h1 < 0) {
                 return err<std::string>("convert::unquote: invalid hex escape");
             }
-            out = __go_append(out, ((h0 << 4) | h1) as uchar);
+            push(&out, ((h0 << 4) | h1) as uchar);
             i += 2;
             continue;
         }
@@ -232,7 +243,7 @@ std::Result<std::string> std::convert::unquote(std::string s) {
             if (!std::unicode::utf8::valid_rune(r)) {
                 return err<std::string>("convert::unquote: invalid Unicode code point");
             }
-            out = std::unicode::utf8::append_rune(out, r);
+            std::unicode::utf8::append_rune(&out, r);
             i += count;
             continue;
         }
@@ -252,16 +263,16 @@ std::Result<std::string> std::convert::unquote(std::string s) {
             if (val > 255) {
                 return err<std::string>("convert::unquote: octal escape > 255");
             }
-            out = __go_append(out, val as uchar);
+            push(&out, val as uchar);
             continue;
         }
         return err<std::string>("convert::unquote: unknown escape sequence");
     }
 
     if (q == '\'') {
-        if (std::unicode::utf8::rune_count(out) != 1) {
+        if (std::unicode::utf8::rune_count(as_slice(&out)) != 1) {
             return err<std::string>("convert::unquote: single-quoted literal must contain one rune");
         }
     }
-    return ok(std::binary::from_bytes(out));
+    return ok(std::binary::from_bytes(as_slice(&out)));
 }

@@ -1,6 +1,8 @@
 import std.prelude;
+import std.digest.types;
 import std.binary;
 import std.string;
+import std.container.list;
 
 uint rotr32(uint x, int n) =>
     (x >> n) | (x << (32 - n));
@@ -39,17 +41,19 @@ uchar[] std::digest::sha256(uchar[] data) {
     uint h7 = 1541459225 as uint;
 
     // Pad message: data || 0x80 || zeros || 64-bit big-endian bit length
-    uchar[] padded = std::binary::clone(data);
-    padded = __go_append(padded, 128 as uchar);
-    while ((padded.length % 64) != 56) {
-        padded = __go_append(padded, 0 as uchar);
+    std::List<uchar> padded_list = std::List<uchar>::new();
+    extend(&padded_list, data);
+    push_back(&padded_list, 128 as uchar);
+    while ((length(&padded_list) % 64) != 56) {
+        push_back(&padded_list, 0 as uchar);
     }
     ulong bit_len = (data.length as ulong) * (8 as ulong);
     int shift = 56;
     while (shift >= 0) {
-        padded = __go_append(padded, ((bit_len >> shift) & (255 as ulong)) as uchar);
+        push_back(&padded_list, ((bit_len >> shift) & (255 as ulong)) as uchar);
         shift -= 8;
     }
+    uchar[] padded = as_slice(&padded_list);
 
     uint[64] w;
     for (int chunk = 0; chunk < padded.length; chunk += 64) {
@@ -106,15 +110,15 @@ uchar[] std::digest::sha256(uchar[] data) {
     }
 
     uint[8] digest_words = [h0, h1, h2, h3, h4, h5, h6, h7];
-    uchar[] out = [];
+    std::List<uchar> out = std::List<uchar>::new();
     for (int i = 0; i < 8; i += 1) {
         uint word = digest_words[i];
-        out = __go_append(out, ((word >> 24) & (255 as uint)) as uchar);
-        out = __go_append(out, ((word >> 16) & (255 as uint)) as uchar);
-        out = __go_append(out, ((word >> 8) & (255 as uint)) as uchar);
-        out = __go_append(out, (word & (255 as uint)) as uchar);
+        push_back(&out, ((word >> 24) & (255 as uint)) as uchar);
+        push_back(&out, ((word >> 16) & (255 as uint)) as uchar);
+        push_back(&out, ((word >> 8) & (255 as uint)) as uchar);
+        push_back(&out, (word & (255 as uint)) as uchar);
     }
-    return out;
+    return as_slice(&out);
 }
 
 /// Compute the 32-byte SHA-256 digest of UTF-8 string `s`.
@@ -131,11 +135,11 @@ uchar nibble_to_hex(int v) {
 /// Compute the lowercase 64-character hex SHA-256 digest of string `s`.
 std::string std::digest::sha256_hex(std::string s) {
     uchar[] sum = std::digest::sha256_str(s);
-    uchar[] hex_bytes = [];
+    std::List<uchar> hex_bytes = std::List<uchar>::new();
     for (int i = 0; i < sum.length; i += 1) {
         int b = sum[i] as int;
-        hex_bytes = __go_append(hex_bytes, nibble_to_hex((b >> 4) & 15));
-        hex_bytes = __go_append(hex_bytes, nibble_to_hex(b & 15));
+        push_back(&hex_bytes, nibble_to_hex((b >> 4) & 15));
+        push_back(&hex_bytes, nibble_to_hex(b & 15));
     }
-    return std::binary::from_bytes(hex_bytes);
+    return std::binary::from_bytes(as_slice(&hex_bytes));
 }

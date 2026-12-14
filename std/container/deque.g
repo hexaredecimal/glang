@@ -2,17 +2,18 @@ import std.prelude;
 import std.option;
 import std.result;
 import std.iter;
+import std.container.list;
 
 /// A double-ended queue (`Deque<T>`) implemented as a growable circular ring buffer.
 struct std::Deque<T> {
-    T[] buf;
+    std::List<T> buf;
     int head;
     int count;
 }
 
 /// Create an empty deque.
 std::Deque<T> std::Deque<T>::new() =>
-    std::Deque<T>{buf: [], head: 0, count: 0};
+    std::Deque<T>{buf: std::List<T>::new(), head: 0, count: 0};
 
 /// Return the number of elements in the deque.
 int size<T>(const std::Deque<T>* self) =>
@@ -27,19 +28,19 @@ bool is_empty<T>(const std::Deque<T>* self) =>
     self.count == 0;
 
 void grow_deque<T>(std::Deque<T>* self) {
-    int old_cap = self.buf.length;
+    int old_cap = self.buf.items.length;
     int new_cap = 8;
     if (old_cap > 0) {
         new_cap = old_cap * 2;
     }
-    T[] next_buf = [];
+    std::List<T> next_buf = std::List<T>::new();
     for (int i = 0; i < self.count; i += 1) {
         int idx = (self.head + i) % old_cap;
-        next_buf = __go_append(next_buf, self.buf[idx]);
+        push_back(&next_buf, self.buf.items[idx]);
     }
     T zero;
     for (int i = self.count; i < new_cap; i += 1) {
-        next_buf = __go_append(next_buf, zero);
+        push_back(&next_buf, zero);
     }
     self.buf = next_buf;
     self.head = 0;
@@ -47,22 +48,22 @@ void grow_deque<T>(std::Deque<T>* self) {
 
 /// Append `value` to the back of the deque.
 void push_back<T>(std::Deque<T>* self, T value) {
-    if (self.count == self.buf.length) {
+    if (self.count == self.buf.items.length) {
         grow_deque(self);
     }
-    int tail = (self.head + self.count) % self.buf.length;
-    self.buf[tail] = value;
+    int tail = (self.head + self.count) % self.buf.items.length;
+    self.buf.items[tail] = value;
     self.count += 1;
 }
 
 /// Prepend `value` to the front of the deque.
 void push_front<T>(std::Deque<T>* self, T value) {
-    if (self.count == self.buf.length) {
+    if (self.count == self.buf.items.length) {
         grow_deque(self);
     }
-    int cap = self.buf.length;
+    int cap = self.buf.items.length;
     self.head = (self.head - 1 + cap) % cap;
-    self.buf[self.head] = value;
+    self.buf.items[self.head] = value;
     self.count += 1;
 }
 
@@ -71,10 +72,10 @@ std::Option<T> pop_front<T>(std::Deque<T>* self) {
     if (self.count == 0) {
         return none<T>();
     }
-    T val = self.buf[self.head];
+    T val = self.buf.items[self.head];
     T zero;
-    self.buf[self.head] = zero;
-    self.head = (self.head + 1) % self.buf.length;
+    self.buf.items[self.head] = zero;
+    self.head = (self.head + 1) % self.buf.items.length;
     self.count -= 1;
     return some(val);
 }
@@ -84,10 +85,10 @@ std::Option<T> pop_back<T>(std::Deque<T>* self) {
     if (self.count == 0) {
         return none<T>();
     }
-    int tail = (self.head + self.count - 1) % self.buf.length;
-    T val = self.buf[tail];
+    int tail = (self.head + self.count - 1) % self.buf.items.length;
+    T val = self.buf.items[tail];
     T zero;
-    self.buf[tail] = zero;
+    self.buf.items[tail] = zero;
     self.count -= 1;
     return some(val);
 }
@@ -97,7 +98,7 @@ std::Option<T> front<T>(const std::Deque<T>* self) {
     if (self.count == 0) {
         return none<T>();
     }
-    return some(self.buf[self.head]);
+    return some(self.buf.items[self.head]);
 }
 
 /// Return the back element without removing it, or `None` when empty.
@@ -105,8 +106,8 @@ std::Option<T> back<T>(const std::Deque<T>* self) {
     if (self.count == 0) {
         return none<T>();
     }
-    int tail = (self.head + self.count - 1) % self.buf.length;
-    return some(self.buf[tail]);
+    int tail = (self.head + self.count - 1) % self.buf.items.length;
+    return some(self.buf.items[tail]);
 }
 
 /// Return the element at logical `index`, or `None` when out of bounds.
@@ -114,7 +115,7 @@ std::Option<T> get_opt<T>(const std::Deque<T>* self, int index) {
     if (index < 0 || index >= self.count) {
         return none<T>();
     }
-    return some(self.buf[(self.head + index) % self.buf.length]);
+    return some(self.buf.items[(self.head + index) % self.buf.items.length]);
 }
 
 /// Return the element at logical `index`, or `Err` when out of bounds.
@@ -122,20 +123,20 @@ std::Result<T> try_get<T>(const std::Deque<T>* self, int index) {
     if (index < 0 || index >= self.count) {
         return err<T>("Deque index out of bounds");
     }
-    return ok(self.buf[(self.head + index) % self.buf.length]);
+    return ok(self.buf.items[(self.head + index) % self.buf.items.length]);
 }
 
 /// Return a slice copy of the elements from front to back.
 T[] to_slice<T>(const std::Deque<T>* self) {
-    T[] out = [];
+    std::List<T> out = std::List<T>::new();
     if (self.count == 0) {
-        return out;
+        return as_slice(&out);
     }
-    int cap = self.buf.length;
+    int cap = self.buf.items.length;
     for (int i = 0; i < self.count; i += 1) {
-        out = __go_append(out, self.buf[(self.head + i) % cap]);
+        push_back(&out, self.buf.items[(self.head + i) % cap]);
     }
-    return out;
+    return as_slice(&out);
 }
 
 /// Create a forward iterator over the deque from front to back.
@@ -144,7 +145,7 @@ std::Iterator<T> iter<T>(const std::Deque<T>* self) =>
 
 /// Remove all elements from the deque.
 void clear<T>(std::Deque<T>* self) {
-    self.buf = [];
+    clear(&self.buf);
     self.head = 0;
     self.count = 0;
 }

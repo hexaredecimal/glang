@@ -221,7 +221,7 @@ private:
     std::string qualifyImportedFunctionName(const FunctionDeclAST& function,
                                             const std::string& name) const;
 
-    bool deduceTemplateArgs(TypePtr paramType, TypePtr argType, std::map<std::string, TypePtr>& bindings);
+    bool deduceTemplateArgs(TypePtr paramType, TypePtr argType, std::map<std::string, TypePtr>& bindings, bool preserveConst = false);
 
     bool isBuiltInAttributeName(const std::string& name) const;
     bool isAllowedAttributeFieldType(TypePtr type, std::set<std::string>& visiting) const;
@@ -264,6 +264,7 @@ private:
     std::map<std::string, TypePtr> m_instantiatedTypesByKey;
     std::vector<std::pair<std::string, std::string>> m_typeInstantiationStack;
     std::set<std::string> m_instantiatedFuncKeys;
+    int m_instantiationDepth{0};
 
     // Note:  Virtual modules & import tracking
     std::map<std::string, std::string> m_virtualModuleSources;

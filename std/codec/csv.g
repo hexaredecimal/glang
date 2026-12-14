@@ -2,6 +2,7 @@ import std.prelude;
 import std.result;
 import std.binary;
 import std.string;
+import std.container.list;
 
 /// Pure Glang RFC 4180 CSV parser and writer modeled on Go's `encoding/csv`.
 struct std::codec::csv {}
@@ -15,17 +16,17 @@ std::Result<std::string[][]> std::codec::csv::parse_with(std::string input, char
         return err<std::string[][]>("codec::csv: invalid delimiter");
     }
 
-    std::string[][] records = [];
+    std::List<std::string[]> records = std::List<std::string[]>::new();
     if (input.length == 0) {
-        return ok(records);
+        return ok(as_slice(&records));
     }
 
     int i = 0;
     int n = input.length;
     while (i < n) {
-        std::string[] row = [];
+        std::List<std::string> row = std::List<std::string>::new();
         while (true) {
-            uchar[] field = [];
+            std::List<uchar> field = std::List<uchar>::new();
             if (i < n && (input[i] as int) == 34) {
                 // Quoted field
                 i += 1;
@@ -34,7 +35,7 @@ std::Result<std::string[][]> std::codec::csv::parse_with(std::string input, char
                     int b = input[i] as int;
                     if (b == 34) {
                         if (i + 1 < n && (input[i + 1] as int) == 34) {
-                            field = __go_append(field, 34 as uchar);
+                            push_back(&field, 34 as uchar);
                             i += 2;
                             continue;
                         }
@@ -43,17 +44,17 @@ std::Result<std::string[][]> std::codec::csv::parse_with(std::string input, char
                         break;
                     }
                     if (b == 13 && i + 1 < n && (input[i + 1] as int) == 10) {
-                        field = __go_append(field, 10 as uchar);
+                        push_back(&field, 10 as uchar);
                         i += 2;
                         continue;
                     }
-                    field = __go_append(field, b as uchar);
+                    push_back(&field, b as uchar);
                     i += 1;
                 }
                 if (!closed) {
                     return err<std::string[][]>("codec::csv: bare or unclosed quote");
                 }
-                row = __go_append(row, std::binary::from_bytes(field));
+                push_back(&row, std::binary::from_bytes(as_slice(&field)));
                 if (i < n && (input[i] as int) == sep) {
                     i += 1;
                     continue;
@@ -84,10 +85,10 @@ std::Result<std::string[][]> std::codec::csv::parse_with(std::string input, char
                 if (b == 34) {
                     return err<std::string[][]>("codec::csv: bare quote in unquoted field");
                 }
-                field = __go_append(field, b as uchar);
+                push_back(&field, b as uchar);
                 i += 1;
             }
-            row = __go_append(row, std::binary::from_bytes(field));
+            push_back(&row, std::binary::from_bytes(as_slice(&field)));
             if (i < n && (input[i] as int) == sep) {
                 i += 1;
                 continue;
@@ -105,9 +106,9 @@ std::Result<std::string[][]> std::codec::csv::parse_with(std::string input, char
             }
             break;
         }
-        records = __go_append(records, row);
+        push_back(&records, as_slice(&row));
     }
-    return ok(records);
+    return ok(as_slice(&records));
 }
 
 /// Parse standard comma-delimited CSV text into a slice of rows.
@@ -127,28 +128,28 @@ bool needs_csv_quotes(std::string field, int sep) {
 /// Format a single CSV row delimited by `comma` (without trailing newline).
 std::string std::codec::csv::write_row_with(std::string[] row, char comma) {
     int sep = comma as int;
-    uchar[] out = [];
+    std::List<uchar> out = std::List<uchar>::new();
     for (int col = 0; col < row.length; col += 1) {
         if (col > 0) {
-            out = __go_append(out, sep as uchar);
+            push_back(&out, sep as uchar);
         }
         std::string field = row[col];
         if (!needs_csv_quotes(field, sep)) {
             for (int j = 0; j < field.length; j += 1) {
-                out = __go_append(out, field[j]);
+                push_back(&out, field[j]);
             }
         } else {
-            out = __go_append(out, 34 as uchar);
+            push_back(&out, 34 as uchar);
             for (int j = 0; j < field.length; j += 1) {
                 if ((field[j] as int) == 34) {
-                    out = __go_append(out, 34 as uchar);
+                    push_back(&out, 34 as uchar);
                 }
-                out = __go_append(out, field[j]);
+                push_back(&out, field[j]);
             }
-            out = __go_append(out, 34 as uchar);
+            push_back(&out, 34 as uchar);
         }
     }
-    return std::binary::from_bytes(out);
+    return std::binary::from_bytes(as_slice(&out));
 }
 
 /// Format a single comma-delimited CSV row (without trailing newline).
@@ -157,13 +158,13 @@ std::string std::codec::csv::write_row(std::string[] row) =>
 
 /// Format all `records` into RFC 4180 CSV text separated by `"\n"`.
 std::string std::codec::csv::write_all(std::string[][] records) {
-    uchar[] out = [];
+    std::List<uchar> out = std::List<uchar>::new();
     for (int r = 0; r < records.length; r += 1) {
         std::string line = std::codec::csv::write_row(records[r]);
         for (int j = 0; j < line.length; j += 1) {
-            out = __go_append(out, line[j]);
+            push_back(&out, line[j]);
         }
-        out = __go_append(out, 10 as uchar);
+        push_back(&out, 10 as uchar);
     }
-    return std::binary::from_bytes(out);
+    return std::binary::from_bytes(as_slice(&out));
 }

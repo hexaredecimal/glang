@@ -1,6 +1,6 @@
 import std.prelude;
 import std.result;
-import std.binary;
+import std.container.list;
 import std.convert.prelude;
 
 /// Return the string `"true"` or `"false"` according to the value of `b`.
@@ -11,13 +11,12 @@ std::string std::convert::format_bool(bool b) {
     return "false";
 }
 
-/// Append `"true"` or `"false"` to `dst` and return the extended slice.
-uchar[] std::convert::append_bool(uchar[] dst, bool b) {
+/// Append `"true"` or `"false"` to byte list `dst`.
+void std::convert::append_bool(std::List<uchar>* dst, bool b) {
     std::string text = std::convert::format_bool(b);
     for (int i = 0; i < text.length; i += 1) {
-        dst = __go_append(dst, text[i]);
+        push(dst, text[i]);
     }
-    return dst;
 }
 
 /// Parse the boolean value represented by `s`.

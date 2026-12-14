@@ -1,4 +1,5 @@
 import std.prelude;
+import std.result;
 import std.string;
 import std.panic;
 import std.time;
@@ -84,6 +85,26 @@ int next_below(std::random::Random* self, int bound) {
         return 0;
     }
     return next_int(self, 0, bound - 1);
+}
+
+/// Return the next value as an unsigned 32-bit integer.
+uint next_uint(std::random::Random* self) =>
+    (next_ulong(self) >> 32) as uint;
+
+/// Return a pseudo-random integer in `[0, bound)`, or `Err` when `bound <= 0`.
+std::Result<int> int_n(std::random::Random* self, int bound) {
+    if (bound <= 0) {
+        return err<int>("random: bound must be positive");
+    }
+    return ok(next_below(self, bound));
+}
+
+/// Return a pseudo-random integer in `[lower, upper)`, or `Err` when `upper <= lower`.
+std::Result<int> int_range(std::random::Random* self, int lower, int upper) {
+    if (upper <= lower) {
+        return err<int>("random: upper bound must exceed lower bound");
+    }
+    return ok(next_int(self, lower, upper - 1));
 }
 
 /// Return `true` or `false` with equal probability.

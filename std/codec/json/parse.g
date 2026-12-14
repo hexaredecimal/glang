@@ -1,8 +1,11 @@
 import std.prelude;
 import std.option;
 import std.result;
+import std.binary;
 import std.string;
 import std.convert;
+import std.container.list;
+import std.container.map;
 import std.unicode.utf8;
 import std.codec.json.value;
 
@@ -51,23 +54,23 @@ std::Result<std::string> parse_json_string(std::codec::json::Parser* p) {
         return err<std::string>("codec::json: expected '\"'");
     }
     p.pos += 1;
-    uchar[] out = [];
+    std::List<uchar> out = std::List<uchar>::new();
     while (p.pos < p.input.length) {
         int b = p.input[p.pos] as int;
         if (b == 34) {
             p.pos += 1;
-            return ok(std::binary::from_bytes(out));
+            return ok(std::binary::from_bytes(as_slice(&out)));
         }
         if (b >= 0 && b < 32) {
             return err<std::string>("codec::json: unescaped control character in string");
         }
         if (b != 92) {
             if (b < 128) {
-                out = __go_append(out, b as uchar);
+                push_back(&out, b as uchar);
                 p.pos += 1;
             } else {
                 auto d = std::unicode::utf8::decode_rune_at(p.input, p.pos);
-                out = std::unicode::utf8::append_rune(out, d.0);
+                std::unicode::utf8::append_rune(&out, d.0);
                 p.pos += d.1;
             }
             continue;
@@ -79,14 +82,14 @@ std::Result<std::string> parse_json_string(std::codec::json::Parser* p) {
         int esc = p.input[p.pos] as int;
         p.pos += 1;
         if (esc == 34 || esc == 92 || esc == 47) {
-            out = __go_append(out, esc as uchar);
+            push_back(&out, esc as uchar);
             continue;
         }
-        if (esc == 98) { out = __go_append(out, 8 as uchar); continue; }
-        if (esc == 102) { out = __go_append(out, 12 as uchar); continue; }
-        if (esc == 110) { out = __go_append(out, 10 as uchar); continue; }
-        if (esc == 114) { out = __go_append(out, 13 as uchar); continue; }
-        if (esc == 116) { out = __go_append(out, 9 as uchar); continue; }
+        if (esc == 98) { push_back(&out, 8 as uchar); continue; }
+        if (esc == 102) { push_back(&out, 12 as uchar); continue; }
+        if (esc == 110) { push_back(&out, 10 as uchar); continue; }
+        if (esc == 114) { push_back(&out, 13 as uchar); continue; }
+        if (esc == 116) { push_back(&out, 9 as uchar); continue; }
         if (esc == 117) {
             int cp = parse_hex4(p.input, p.pos);
             if (cp < 0) {
@@ -101,18 +104,18 @@ std::Result<std::string> parse_json_string(std::codec::json::Parser* p) {
                     if (low >= 56320 && low <= 57343) {
                         p.pos += 6;
                         int combined = 65536 + (((cp - 55296) << 10) | (low - 56320));
-                        out = std::unicode::utf8::append_rune(out, combined as char);
+                        std::unicode::utf8::append_rune(&out, combined as char);
                         continue;
                     }
                 }
-                out = std::unicode::utf8::append_rune(out, std::unicode::utf8::rune_error());
+                std::unicode::utf8::append_rune(&out, std::unicode::utf8::rune_error());
                 continue;
             }
             if (cp >= 56320 && cp <= 57343) {
-                out = std::unicode::utf8::append_rune(out, std::unicode::utf8::rune_error());
+                std::unicode::utf8::append_rune(&out, std::unicode::utf8::rune_error());
                 continue;
             }
-            out = std::unicode::utf8::append_rune(out, cp as char);
+            std::unicode::utf8::append_rune(&out, cp as char);
             continue;
         }
         return err<std::string>("codec::json: invalid escape sequence");
@@ -164,7 +167,7 @@ std::Result<std::codec::json::JsonValue> parse_json_number(std::codec::json::Par
     std::string raw = p.input[start..p.pos];
     std::Result<double> num = std::convert::parse_double(raw);
     if (is_error(num)) {
-        return err<std::codec::json::JsonValue>(unwrap_errornum));
+        return err<std::codec::json::JsonValue>(unwrap_error(num));
     }
     return ok(std::codec::json::number_val(unwrap(num)));
 }
@@ -172,10 +175,10 @@ std::Result<std::codec::json::JsonValue> parse_json_number(std::codec::json::Par
 std::Result<std::codec::json::JsonValue> parse_json_array(std::codec::json::Parser* p) {
     p.pos += 1; // skip '['
     skip_json_ws(p);
-    std::codec::json::JsonValue[] items = [];
+    std::List<std::codec::json::JsonValue> items = std::List<std::codec::json::JsonValue>::new();
     if (p.pos < p.input.length && (p.input[p.pos] as int) == 93) {
         p.pos += 1;
-        return ok(std::codec::json::array_val(items));
+        return ok(std::codec::json::array_val(as_slice(&items)));
     }
     while (true) {
         skip_json_ws(p);
@@ -183,7 +186,7 @@ std::Result<std::codec::json::JsonValue> parse_json_array(std::codec::json::Pars
         if (is_error(elem)) {
             return elem;
         }
-        items = __go_append(items, unwrap(elem));
+        push_back(&items, unwrap(elem));
         skip_json_ws(p);
         if (p.pos >= p.input.length) {
             return err<std::codec::json::JsonValue>("codec::json: unterminated array");
@@ -198,7 +201,7 @@ std::Result<std::codec::json::JsonValue> parse_json_array(std::codec::json::Pars
         }
         p.pos += 1;
     }
-    return ok(std::codec::json::array_val(items));
+    return ok(std::codec::json::array_val(as_slice(&items)));
 }
 
 std::Result<std::codec::json::JsonValue> parse_json_object(std::codec::json::Parser* p) {
@@ -213,7 +216,7 @@ std::Result<std::codec::json::JsonValue> parse_json_object(std::codec::json::Par
         skip_json_ws(p);
         std::Result<std::string> key_res = parse_json_string(p);
         if (is_error(key_res)) {
-            return err<std::codec::json::JsonValue>(unwrap_errorkey_res));
+            return err<std::codec::json::JsonValue>(unwrap_error(key_res));
         }
         std::string key = unwrap(key_res);
         skip_json_ws(p);
@@ -256,7 +259,7 @@ std::Result<std::codec::json::JsonValue> parse_json_value(std::codec::json::Pars
     if (c == 34) {
         std::Result<std::string> s = parse_json_string(p);
         if (is_error(s)) {
-            return err<std::codec::json::JsonValue>(unwrap_errors));
+            return err<std::codec::json::JsonValue>(unwrap_error(s));
         }
         return ok(std::codec::json::string_val(unwrap(s)));
     }

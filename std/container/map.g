@@ -2,6 +2,7 @@ import std.prelude;
 import std.iter;
 import std.option;
 import std.result;
+import std.container.list;
 import std.container.pair;
 
 /// Return the number of entries in a hashmap.
@@ -110,11 +111,11 @@ Key[] keys<Key, Value>(Value[Key] values) =>
 /// Return a slice containing all values in the hashmap.
 Value[] values_slice<Key, Value>(Value[Key] values) {
     Key[] ks = __go_map_keys(values);
-    Value[] out = [];
+    std::List<Value> out = std::List<Value>::new();
     for (int i = 0; i < ks.length; i += 1) {
-        out = __go_append(out, values[ks[i]].0);
+        push_back(&out, values[ks[i]].0);
     }
-    return out;
+    return as_slice(&out);
 }
 
 /// Create an iterator over the hashmap entries as key/value pairs.
@@ -122,15 +123,15 @@ Value[] values_slice<Key, Value>(Value[Key] values) {
 /// The iteration order is not specified.
 std::Iterator<std::Pair<Key, Value>> iter<Key, Value>(Value[Key] values) {
     Key[] ks = __go_map_keys(values);
-    std::Pair<Key, Value>[] items = [];
+    std::List<std::Pair<Key, Value>> items = std::List<std::Pair<Key, Value>>::new();
     for (int i = 0; i < ks.length; i += 1) {
-        items = __go_append(
-            items,
+        push_back(
+            &items,
             std::Pair<Key, Value>{
                 first: ks[i],
                 second: values[ks[i]].0
             }
         );
     }
-    return iter(items);
+    return iter(as_slice(&items));
 }

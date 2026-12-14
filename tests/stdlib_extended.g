@@ -13,6 +13,7 @@ import std.print;
 import std.math;
 import std.random;
 import std.algo.sort;
+import std.container.list;
 import std.container.deque;
 import std.container.heap;
 import std.container.bitset;
@@ -94,9 +95,9 @@ int main() {
     assert(std::unicode::utf8::rune_count_in_string("aλ🌍") == 3, "utf8::rune_count_in_string");
     auto dec = std::unicode::utf8::decode_rune_in_string("🌍");
     assert(dec.0 == '🌍' && dec.1 == 4, "utf8::decode_rune_in_string");
-    uchar[] rune_buf = [];
-    rune_buf = std::unicode::utf8::append_rune(rune_buf, 'λ');
-    assert(rune_buf.length == 2 && std::binary::from_bytes(rune_buf) == "λ", "utf8::append_rune");
+    std::List<uchar> rune_buf = std::List<uchar>::new();
+    std::unicode::utf8::append_rune(&rune_buf, 'λ');
+    assert(length(&rune_buf) == 2 && std::binary::from_bytes(as_slice(&rune_buf)) == "λ", "utf8::append_rune");
 
     // 4. Bytes & Strings
     uchar[] b_raw = std::binary::to_bytes("  Alpha Beta  ");
@@ -123,7 +124,7 @@ int main() {
     assert(unwrap_option(strip_suffix("file.g", ".g")) == "file", "string::strip_suffix");
     assert(reverse("abλ") == "λba", "string::reverse UTF-8");
     assert(pad_left("42", 4, '0') == "0042", "string::pad_left");
-    assert(std::format("{{}}={}", "x", 9) == "{}=9", "std::format escaped braces");
+    assert(std::format("{{}}={}={}", "x", 9) == "{}=x=9", "std::format escaped braces");
 
     // 5. Strconv & Fmt
     assert(unwrap(std::convert::parse_bool("TRUE")) == true, "strconv::parse_bool");

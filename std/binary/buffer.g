@@ -1,37 +1,38 @@
 import std.prelude;
 import std.option;
+import std.container.list;
 import std.unicode.utf8;
-import std.binary.bytes;
+import std.binary.core;
 
 /// A variable-sized buffer of bytes with `read` and `write` methods modeled on Go's `bytes.Buffer`.
 struct std::binary::Buffer {
-    uchar[] buf;
+    std::List<uchar> buf;
     int off;
 }
 
-/// Create an empty `BytesBuffer`.
+/// Create an empty `Buffer`.
 std::binary::Buffer std::binary::Buffer::new() =>
-    std::binary::Buffer{buf: [], off: 0};
+    std::binary::Buffer{buf: std::List<uchar>::new(), off: 0};
 
-/// Create a `BytesBuffer` initialized with `data`.
+/// Create a `Buffer` initialized with `data`.
 std::binary::Buffer std::binary::Buffer::from_bytes(uchar[] data) =>
-    std::binary::Buffer{buf: std::binary::clone(data), off: 0};
+    std::binary::Buffer{buf: std::List<uchar>::from_slice(data), off: 0};
 
-/// Create a `BytesBuffer` initialized with the bytes of `text`.
+/// Create a `Buffer` initialized with the bytes of `text`.
 std::binary::Buffer std::binary::Buffer::from_string(std::string text) =>
-    std::binary::Buffer{buf: std::binary::to_bytes(text), off: 0};
+    std::binary::Buffer{buf: std::List<uchar>::from_slice(std::binary::to_bytes(text)), off: 0};
 
 /// Return the number of unread bytes in the buffer.
 int len(const std::binary::Buffer* self) =>
-    self.buf.length - self.off;
+    length(&self.buf) - self.off;
 
 /// Report whether the unread portion of the buffer is empty.
 bool is_empty(const std::binary::Buffer* self) =>
     len(self) == 0;
 
-/// Return a slice of the unread bytes in the buffer.
+/// Return a slice view of the unread bytes in the buffer.
 uchar[] bytes(const std::binary::Buffer* self) =>
-    self.buf[self.off..self.buf.length];
+    self.buf.items[self.off..length(&self.buf)];
 
 /// Return the unread portion of the buffer as a `std::string`.
 std::string to_string(const std::binary::Buffer* self) =>
@@ -39,7 +40,7 @@ std::string to_string(const std::binary::Buffer* self) =>
 
 /// Discard all bytes from the buffer.
 void reset(std::binary::Buffer* self) {
-    self.buf = [];
+    clear(&self.buf);
     self.off = 0;
 }
 
@@ -50,16 +51,17 @@ void truncate(std::binary::Buffer* self, int n) {
         return;
     }
     if (n < len(self)) {
-        self.buf = self.buf[0..self.off + n];
+        truncate(&self.buf, self.off + n);
     }
 }
 
 void compact_if_empty(std::binary::Buffer* self) {
-    if (self.off >= self.buf.length) {
-        self.buf = [];
+    int total = length(&self.buf);
+    if (self.off >= total) {
+        clear(&self.buf);
         self.off = 0;
-    } else if (self.off > 64 && self.off * 2 >= self.buf.length) {
-        self.buf = std::binary::clone(self.buf[self.off..self.buf.length]);
+    } else if (self.off > 64 && self.off * 2 >= total) {
+        self.buf = std::List<uchar>::from_slice(self.buf.items[self.off..total]);
         self.off = 0;
     }
 }
@@ -67,15 +69,13 @@ void compact_if_empty(std::binary::Buffer* self) {
 /// Append a single byte `c` to the buffer.
 void write_byte(std::binary::Buffer* self, uchar c) {
     compact_if_empty(self);
-    self.buf = __go_append(self.buf, c);
+    push(&self.buf, c);
 }
 
 /// Append the bytes of `p` to the buffer and return `p.length`.
 int write(std::binary::Buffer* self, uchar[] p) {
     compact_if_empty(self);
-    for (int i = 0; i < p.length; i += 1) {
-        self.buf = __go_append(self.buf, p[i]);
-    }
+    extend(&self.buf, p);
     return p.length;
 }
 
@@ -83,7 +83,7 @@ int write(std::binary::Buffer* self, uchar[] p) {
 int write_string(std::binary::Buffer* self, std::string s) {
     compact_if_empty(self);
     for (int i = 0; i < s.length; i += 1) {
-        self.buf = __go_append(self.buf, s[i]);
+        push(&self.buf, s[i]);
     }
     return s.length;
 }
@@ -91,9 +91,9 @@ int write_string(std::binary::Buffer* self, std::string s) {
 /// Append the UTF-8 encoding of `r` to the buffer and return the number of bytes written.
 int write_rune(std::binary::Buffer* self, char r) {
     compact_if_empty(self);
-    int prev = self.buf.length;
-    self.buf = std::unicode::utf8::append_rune(self.buf, r);
-    return self.buf.length - prev;
+    int prev = length(&self.buf);
+    std::unicode::utf8::append_rune(&self.buf, r);
+    return length(&self.buf) - prev;
 }
 
 /// Read and return the next byte from the buffer, or `None` at EOF.
@@ -102,7 +102,7 @@ std::Option<uchar> read_byte(std::binary::Buffer* self) {
         reset(self);
         return none<uchar>();
     }
-    uchar c = self.buf[self.off];
+    uchar c = self.buf.items[self.off];
     self.off += 1;
     return some(c);
 }
@@ -113,7 +113,7 @@ std::Option<(char, int)> read_rune(std::binary::Buffer* self) {
         reset(self);
         return none<(char, int)>();
     }
-    auto d = std::unicode::utf8::decode_rune(self.buf[self.off..self.buf.length]);
+    auto d = std::unicode::utf8::decode_rune(self.buf.items[self.off..length(&self.buf)]);
     self.off += d.1;
     return some(d);
 }
@@ -129,7 +129,7 @@ uchar[] next(std::binary::Buffer* self, int n) {
     if (m > avail) {
         m = avail;
     }
-    uchar[] data = std::binary::clone(self.buf[self.off..self.off + m]);
+    uchar[] data = std::binary::clone(self.buf.items[self.off..self.off + m]);
     self.off += m;
     if (is_empty(self)) {
         reset(self);

@@ -37,6 +37,7 @@ class GoCodeGen {
 
   std::vector<Error> m_errors;
   std::vector<std::shared_ptr<UnionDeclAST>> m_unions;
+  TypePtr m_currentReturnType;
   size_t m_tempId{0};
   bool m_hasIntMain{false};
   bool m_hasNumericConstraints{false};

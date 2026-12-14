@@ -1,5 +1,6 @@
 import std.prelude;
 import std.result;
+import std.container.list;
 import std.binary;
 import std.convert.prelude;
 
@@ -125,7 +126,7 @@ std::Result<uint> std::convert::parse_uint_base(std::string s, int base) {
     ulong max_u32 = 4294967295 as ulong;
     std::Result<ulong> parsed = parse_ulong_internal(s, base, max_u32);
     if (is_error(parsed)) {
-        return err<uint>(unwrap_errorparsed));
+        return err<uint>(unwrap_error(parsed));
     }
     return ok(unwrap(parsed) as uint);
 }
@@ -157,7 +158,7 @@ std::Result<long> std::convert::parse_long_base(std::string s, int base) {
     }
     std::Result<ulong> parsed = parse_ulong_internal(body, base, limit);
     if (is_error(parsed)) {
-        return err<long>(unwrap_errorparsed));
+        return err<long>(unwrap_error(parsed));
     }
     ulong mag = unwrap(parsed);
     if (neg) {
@@ -197,7 +198,7 @@ std::Result<int> std::convert::parse_int_base(std::string s, int base) {
     }
     std::Result<ulong> parsed = parse_ulong_internal(body, base, limit);
     if (is_error(parsed)) {
-        return err<int>(unwrap_errorparsed));
+        return err<int>(unwrap_error(parsed));
     }
     ulong mag = unwrap(parsed);
     if (neg) {
@@ -214,37 +215,37 @@ std::Result<int> std::convert::parse_int(std::string s) =>
     std::convert::parse_int_base(s, 10);
 
 /// Append the string representation of `u` in `base` (`2..36`) to `dst`.
-uchar[] std::convert::append_ulong(uchar[] dst, ulong u, int base) {
+void std::convert::append_ulong(std::List<uchar>* dst, ulong u, int base) {
     if (base < 2 || base > 36) {
         base = 10;
     }
     if (u == (0 as ulong)) {
-        return __go_append(dst, 48 as uchar);
+        push(dst, 48 as uchar);
+        return;
     }
-    uchar[] rev = [];
+    std::List<uchar> rev = std::List<uchar>::new();
     ulong b = base as ulong;
     ulong cur = u;
     while (cur > (0 as ulong)) {
         int rem = (cur % b) as int;
-        rev = __go_append(rev, lower_digit_char(rem));
+        push(&rev, lower_digit_char(rem));
         cur = cur / b;
     }
-    int i = rev.length - 1;
+    int i = length(&rev) - 1;
     while (i >= 0) {
-        dst = __go_append(dst, rev[i]);
+        push(dst, rev.items[i]);
         i -= 1;
     }
-    return dst;
 }
 
 /// Append the string representation of signed `i` in `base` (`2..36`) to `dst`.
-uchar[] std::convert::append_long(uchar[] dst, long i, int base) {
+void std::convert::append_long(std::List<uchar>* dst, long i, int base) {
     if (base < 2 || base > 36) {
         base = 10;
     }
     ulong mag = 0 as ulong;
     if (i < (0 as long)) {
-        dst = __go_append(dst, 45 as uchar);
+        push(dst, 45 as uchar);
         long min_val = -(9223372036854775807 as long) - (1 as long);
         if (i == min_val) {
             mag = (9223372036854775807 as ulong) + (1 as ulong);
@@ -254,18 +255,19 @@ uchar[] std::convert::append_long(uchar[] dst, long i, int base) {
     } else {
         mag = i as ulong;
     }
-    return std::convert::append_ulong(dst, mag, base);
+    std::convert::append_ulong(dst, mag, base);
 }
 
 /// Append the string representation of signed `i` in `base` (`2..36`) to `dst`.
-uchar[] std::convert::append_int(uchar[] dst, int i, int base) =>
+void std::convert::append_int(std::List<uchar>* dst, int i, int base) {
     std::convert::append_long(dst, i as long, base);
+}
 
 /// Format `u` in the given `base` (`2..36`).
 std::string std::convert::format_ulong_base(ulong u, int base) {
-    uchar[] buf = [];
-    buf = std::convert::append_ulong(buf, u, base);
-    return std::binary::from_bytes(buf);
+    std::List<uchar> buf = std::List<uchar>::new();
+    std::convert::append_ulong(&buf, u, base);
+    return std::binary::from_bytes(as_slice(&buf));
 }
 
 /// Format `u` in base 10.
@@ -282,9 +284,9 @@ std::string std::convert::format_uint(uint u) =>
 
 /// Format `i` in the given `base` (`2..36`).
 std::string std::convert::format_long_base(long i, int base) {
-    uchar[] buf = [];
-    buf = std::convert::append_long(buf, i, base);
-    return std::binary::from_bytes(buf);
+    std::List<uchar> buf = std::List<uchar>::new();
+    std::convert::append_long(&buf, i, base);
+    return std::binary::from_bytes(as_slice(&buf));
 }
 
 /// Format `i` in base 10.

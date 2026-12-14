@@ -4,6 +4,10 @@ import std.result;
 import std.string;
 import std.container.map;
 
+/// JSON values, parsing, and serialization.
+struct std::codec::json {}
+
+struct std::codec::json::JsonNull {}
 struct std::codec::json::JsonBool { bool value; }
 struct std::codec::json::JsonNumber { double value; }
 struct std::codec::json::JsonString { std::string value; }

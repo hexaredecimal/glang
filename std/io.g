@@ -2,6 +2,7 @@ import std.prelude;
 import std.low;
 import std.option;
 import std.result;
+import std.container.list;
 import std.binary;
 import std.string;
 import std.io.print;
@@ -25,7 +26,7 @@ struct std::io::StdinBytesResp {
 ///
 /// Returns `Ok(None)` on EOF.
 std::Result<std::Option<std::string>> std::io::read_line() {
-    uchar[] buf = [];
+    std::List<uchar> buf = std::List<uchar>::new();
     while (true) {
         auto resp = std::low::asm<std::io::StdinByteResp>(
             "func() std__io__StdinByteResp { var b [1]byte; n, err := os.Stdin.Read(b[:]); if n > 0 { return std__io__StdinByteResp{b: b[0]} }; if err != nil && err.Error() == \"EOF\" { return std__io__StdinByteResp{eof: true} }; if err != nil { return std__io__StdinByteResp{error: err.Error()} }; return std__io__StdinByteResp{eof: true} }()");
@@ -33,7 +34,7 @@ std::Result<std::Option<std::string>> std::io::read_line() {
             return err<std::Option<std::string>>(resp.error);
         }
         if (resp.eof) {
-            if (buf.length == 0) {
+            if (is_empty(&buf)) {
                 return ok(none<std::string>());
             }
             break;
@@ -41,17 +42,18 @@ std::Result<std::Option<std::string>> std::io::read_line() {
         if ((resp.b as int) == 10) {
             break;
         }
-        buf = __go_append(buf, resp.b);
+        push(&buf, resp.b);
     }
-    if (buf.length > 0 && (buf[buf.length - 1] as int) == 13) {
-        buf = buf[0..buf.length - 1];
+    int n = length(&buf);
+    if (n > 0 && (buf.items[n - 1] as int) == 13) {
+        truncate(&buf, n - 1);
     }
-    return ok(some(std::binary::from_bytes(buf)));
+    return ok(some(std::binary::from_bytes(as_slice(&buf))));
 }
 
 /// Read all bytes from standard input (`stdin`) until EOF.
 std::Result<uchar[]> std::io::read_stdin_bytes() {
-    uchar[] out = [];
+    std::List<uchar> out = std::List<uchar>::new();
     while (true) {
         auto resp = std::low::asm<std::io::StdinBytesResp>(
             "func() std__io__StdinBytesResp { b := make([]uint8, 4096); n, err := os.Stdin.Read(b); if n > 0 { return std__io__StdinBytesResp{data: b[:n]} }; if err != nil && err.Error() != \"EOF\" { return std__io__StdinBytesResp{error: err.Error()} }; return std__io__StdinBytesResp{} }()");
@@ -61,18 +63,16 @@ std::Result<uchar[]> std::io::read_stdin_bytes() {
         if (resp.data.length == 0) {
             break;
         }
-        for (int i = 0; i < resp.data.length; i += 1) {
-            out = __go_append(out, resp.data[i]);
-        }
+        extend(&out, resp.data);
     }
-    return ok(out);
+    return ok(as_slice(&out));
 }
 
 /// Read all text from standard input (`stdin`) until EOF.
 std::Result<std::string> std::io::read_stdin() {
     std::Result<uchar[]> raw = std::io::read_stdin_bytes();
     if (is_error(raw)) {
-        return err<std::string>(unwrap_errorraw));
+        return err<std::string>(unwrap_error(raw));
     }
     return ok(std::binary::from_bytes(unwrap(raw)));
 }

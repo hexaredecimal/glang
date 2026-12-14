@@ -1,7 +1,10 @@
 import std.prelude;
 import std.result;
+import std.container.list;
+import std.binary;
 import std.string;
 import std.convert.prelude;
+import std.convert.integers;
 
 double pow10_pos(int exp) {
     double res = 1.0;
@@ -192,22 +195,22 @@ std::string std::convert::format_double(double f, int prec) {
     long int_part = total / int_scale;
     long frac_part = total % int_scale;
 
-    uchar[] out = [];
+    std::List<uchar> out = std::List<uchar>::new();
     if (neg && (int_part != (0 as long) || frac_part != (0 as long))) {
-        out = __go_append(out, 45 as uchar);
+        push(&out, 45 as uchar);
     }
-    out = std::convert::append_long(out, int_part, 10);
+    std::convert::append_long(&out, int_part, 10);
     if (prec > 0) {
-        out = __go_append(out, 46 as uchar);
+        push(&out, 46 as uchar);
         std::string frac_str = std::convert::format_long(frac_part);
         for (int pad = frac_str.length; pad < prec; pad += 1) {
-            out = __go_append(out, 48 as uchar);
+            push(&out, 48 as uchar);
         }
         for (int j = 0; j < frac_str.length; j += 1) {
-            out = __go_append(out, frac_str[j]);
+            push(&out, frac_str[j]);
         }
     }
-    return std::binary::from_bytes(out);
+    return std::binary::from_bytes(as_slice(&out));
 }
 
 /// Format `f` as a compact decimal string (trimming redundant trailing fractional zeros).

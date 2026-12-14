@@ -2,6 +2,7 @@ import std.prelude;
 import std.result;
 import std.binary;
 import std.string;
+import std.container.list;
 
 /// Pure Glang Base64 encoding and decoding modeled on Go's `encoding/base64`.
 ///
@@ -51,7 +52,7 @@ int decode_6bit(int ch, bool url_safe) {
 }
 
 std::string encode_internal(uchar[] src, bool url_safe, bool pad) {
-    uchar[] out = [];
+    std::List<uchar> out = std::List<uchar>::new();
     int n = src.length;
     int i = 0;
     while (i + 3 <= n) {
@@ -59,44 +60,45 @@ std::string encode_internal(uchar[] src, bool url_safe, bool pad) {
         int b1 = src[i + 1] as int;
         int b2 = src[i + 2] as int;
         int triple = (b0 << 16) | (b1 << 8) | b2;
-        out = __go_append(out, encode_6bit((triple >> 18) & 63, url_safe));
-        out = __go_append(out, encode_6bit((triple >> 12) & 63, url_safe));
-        out = __go_append(out, encode_6bit((triple >> 6) & 63, url_safe));
-        out = __go_append(out, encode_6bit(triple & 63, url_safe));
+        push_back(&out, encode_6bit((triple >> 18) & 63, url_safe));
+        push_back(&out, encode_6bit((triple >> 12) & 63, url_safe));
+        push_back(&out, encode_6bit((triple >> 6) & 63, url_safe));
+        push_back(&out, encode_6bit(triple & 63, url_safe));
         i += 3;
     }
     int rem = n - i;
     if (rem == 1) {
         int b0 = src[i] as int;
-        out = __go_append(out, encode_6bit((b0 >> 2) & 63, url_safe));
-        out = __go_append(out, encode_6bit((b0 & 3) << 4, url_safe));
+        push_back(&out, encode_6bit((b0 >> 2) & 63, url_safe));
+        push_back(&out, encode_6bit((b0 & 3) << 4, url_safe));
         if (pad) {
-            out = __go_append(out, 61 as uchar);
-            out = __go_append(out, 61 as uchar);
+            push_back(&out, 61 as uchar);
+            push_back(&out, 61 as uchar);
         }
     } else if (rem == 2) {
         int b0 = src[i] as int;
         int b1 = src[i + 1] as int;
         int pair = (b0 << 8) | b1;
-        out = __go_append(out, encode_6bit((pair >> 10) & 63, url_safe));
-        out = __go_append(out, encode_6bit((pair >> 4) & 63, url_safe));
-        out = __go_append(out, encode_6bit((pair & 15) << 2, url_safe));
+        push_back(&out, encode_6bit((pair >> 10) & 63, url_safe));
+        push_back(&out, encode_6bit((pair >> 4) & 63, url_safe));
+        push_back(&out, encode_6bit((pair & 15) << 2, url_safe));
         if (pad) {
-            out = __go_append(out, 61 as uchar);
+            push_back(&out, 61 as uchar);
         }
     }
-    return std::binary::from_bytes(out);
+    return std::binary::from_bytes(as_slice(&out));
 }
 
 std::Result<uchar[]> decode_internal(std::string s, bool url_safe, bool require_pad) {
     // Strip optional '\r' and '\n' whitespace characters just like Go encoding/base64.
-    uchar[] clean = [];
+    std::List<uchar> clean_list = std::List<uchar>::new();
     for (int i = 0; i < s.length; i += 1) {
         int ch = s[i] as int;
         if (ch != 10 && ch != 13) {
-            clean = __go_append(clean, ch as uchar);
+            push_back(&clean_list, ch as uchar);
         }
     }
+    uchar[] clean = as_slice(&clean_list);
     int n = clean.length;
     if (n == 0) {
         uchar[] empty = [];
@@ -134,7 +136,7 @@ std::Result<uchar[]> decode_internal(std::string s, bool url_safe, bool require_
         }
     }
 
-    uchar[] out = [];
+    std::List<uchar> out = std::List<uchar>::new();
     int data_end = n;
     if (require_pad && pad_count > 0) {
         data_end = n - 4;
@@ -152,9 +154,9 @@ std::Result<uchar[]> decode_internal(std::string s, bool url_safe, bool require_
             return err<uchar[]>("codec::base64: illegal base64 character");
         }
         int val = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3;
-        out = __go_append(out, ((val >> 16) & 255) as uchar);
-        out = __go_append(out, ((val >> 8) & 255) as uchar);
-        out = __go_append(out, (val & 255) as uchar);
+        push_back(&out, ((val >> 16) & 255) as uchar);
+        push_back(&out, ((val >> 8) & 255) as uchar);
+        push_back(&out, (val & 255) as uchar);
         idx += 4;
     }
 
@@ -166,8 +168,8 @@ std::Result<uchar[]> decode_internal(std::string s, bool url_safe, bool require_
             return err<uchar[]>("codec::base64: illegal base64 character");
         }
         int val = (c0 << 12) | (c1 << 6) | c2;
-        out = __go_append(out, ((val >> 10) & 255) as uchar);
-        out = __go_append(out, ((val >> 2) & 255) as uchar);
+        push_back(&out, ((val >> 10) & 255) as uchar);
+        push_back(&out, ((val >> 2) & 255) as uchar);
     } else if (pad_count == 2) {
         int c0 = decode_6bit(clean[idx] as int, url_safe);
         int c1 = decode_6bit(clean[idx + 1] as int, url_safe);
@@ -175,10 +177,10 @@ std::Result<uchar[]> decode_internal(std::string s, bool url_safe, bool require_
             return err<uchar[]>("codec::base64: illegal base64 character");
         }
         int val = (c0 << 6) | c1;
-        out = __go_append(out, ((val >> 4) & 255) as uchar);
+        push_back(&out, ((val >> 4) & 255) as uchar);
     }
 
-    return ok(out);
+    return ok(as_slice(&out));
 }
 
 /// Encode `src` using standard Base64 (`+`, `/`, `=` padding).
@@ -209,7 +211,7 @@ std::Result<uchar[]> std::codec::base64::decode_std(std::string s) =>
 std::Result<std::string> std::codec::base64::decode_std_str(std::string s) {
     std::Result<uchar[]> res = decode_internal(s, false, true);
     if (is_error(res)) {
-        return err<std::string>(unwrap_errorres));
+        return err<std::string>(unwrap_error(res));
     }
     return ok(std::binary::from_bytes(unwrap(res)));
 }

@@ -1,4 +1,5 @@
 import std.prelude;
+import std.render.types;
 import std.string;
 import std.convert;
 

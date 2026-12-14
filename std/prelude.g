@@ -9,12 +9,6 @@ struct std {}
 /// Unicode-aware helpers live in `std.string`.
 struct std::string {}
 
-/// Append a value to a slice and return the resulting slice.
-///
-/// This compiler intrinsic backs dynamic array growth.
-[[extern]]
-T[] __go_append<T>(T[] values, T value);
-
 /// Return the number of elements in a slice.
 ///
 /// This compiler intrinsic backs slice `.length` access.

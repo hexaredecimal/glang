@@ -1,4 +1,5 @@
 import std.prelude;
+import std.low;
 import std.index;
 import std.panic;
 import std.option;
@@ -7,8 +8,9 @@ import std.iter;
 
 /// A growable, indexed sequence.
 ///
-/// `List<T>` wraps a slice and supports appending, indexed access, and
+/// `List<T>` owns dynamic storage and supports appending, indexed access, and
 /// removing elements safely via `Option<T>` and `Result<T>`.
+/// Use `as_slice` to borrow a read/write slice view into its elements.
 struct std::List<T> {
     /// Backing storage for the list elements.
     T[] items;
@@ -17,14 +19,15 @@ struct std::List<T> {
 /// Create an empty list.
 std::List<T> std::List<T>::new() => std::List<T>{};
 
-/// Create a list copied from `values`.
+/// Create a list copied from slice view `values`.
 std::List<T> std::List<T>::from_slice(T[] values) {
-    T[] copied = [];
-    for (int i = 0; i < values.length; i += 1) {
-        copied = __go_append(copied, values[i]);
-    }
-    return std::List<T>{items: copied};
+    std::List<T> copied = std::List<T>::new();
+    extend(&copied, values);
+    return copied;
 }
+
+/// Return a slice view into the list's elements.
+T[] as_slice(const std::List<T>* self) => self.items;
 
 /// Create a forward iterator over the list elements.
 std::Iterator<T> iter(const std::List<T>* self) =>
@@ -51,14 +54,17 @@ void push(std::List<T>* self, T value) {
 
 /// Append `value` to the end of the list.
 void push_back(std::List<T>* self, T value) {
-    self.items = __go_append(self.items, value);
+    std::asm("self.items = append(self.items, value)");
 }
 
-/// Append all elements from `values` to the end of the list.
+/// Append all elements from slice view `values` to the end of the list.
 void extend(std::List<T>* self, T[] values) {
-    for (int i = 0; i < values.length; i += 1) {
-        self.items = __go_append(self.items, values[i]);
-    }
+    std::asm("self.items = append(self.items, values...)");
+}
+
+/// Append all elements from `other` to the end of the list.
+void extend_list(std::List<T>* self, const std::List<T>* other) {
+    extend(self, other.items);
 }
 
 /// Return the element at `index`.
@@ -129,15 +135,15 @@ std::Result<bool> insert(std::List<T>* self, int index, T value) {
     if (index < 0 || index > n) {
         return err<bool>("List insert index out of bounds");
     }
-    T[] updated = [];
+    std::List<T> updated = std::List<T>::new();
     for (int i = 0; i < index; i += 1) {
-        updated = __go_append(updated, self.items[i]);
+        push_back(&updated, self.items[i]);
     }
-    updated = __go_append(updated, value);
+    push_back(&updated, value);
     for (int i = index; i < n; i += 1) {
-        updated = __go_append(updated, self.items[i]);
+        push_back(&updated, self.items[i]);
     }
-    self.items = updated;
+    self.items = updated.items;
     return ok(true);
 }
 
@@ -148,13 +154,13 @@ std::Result<T> remove_at(std::List<T>* self, int index) {
         return err<T>("List remove_at index out of bounds");
     }
     T removed = self.items[index];
-    T[] updated = [];
+    std::List<T> updated = std::List<T>::new();
     for (int i = 0; i < n; i += 1) {
         if (i != index) {
-            updated = __go_append(updated, self.items[i]);
+            push_back(&updated, self.items[i]);
         }
     }
-    self.items = updated;
+    self.items = updated.items;
     return ok(removed);
 }
 
@@ -206,6 +212,17 @@ std::List<T> clone(const std::List<T>* self) =>
 /// Return a copy of the list elements as a slice.
 T[] to_slice(const std::List<T>* self) =>
     std::List<T>::from_slice(self.items).items;
+
+/// Shorten the list to at most `n` elements.
+void truncate(std::List<T>* self, int n) {
+    if (n <= 0) {
+        self.items = [];
+        return;
+    }
+    if (n < length(self)) {
+        self.items = self.items[0..n];
+    }
+}
 
 /// Remove all elements from the list.
 void clear(std::List<T>* self) {

@@ -1,4 +1,5 @@
 import std.prelude;
+import std.digest.types;
 import std.binary;
 import std.string;
 
