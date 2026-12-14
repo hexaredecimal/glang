@@ -12,7 +12,8 @@ void raven::shutdown();
 int raven::wait_frame(double timeout_seconds);
 
 [[extern, c_abi, link_name("glang_raven_error_set_callback")]]
-void raven::error_set_callback((int, int, const char*) -> void callback);
+void raven::error_set_callback(
+    void (*callback)(int, int, const char*));
 
 [[extern, c_abi, link_name("Rerror_to_string")]]
 const char* raven::error_to_string(int error);
@@ -22,7 +23,7 @@ const char* raven::severity_to_string(int severity);
 
 [[extern, c_abi, link_name("glang_raven_action_bind")]]
 void raven::action_bind(const char* name,
-                        (uint, const char*) -> void callback);
+                        void (*callback)(uint, const char*));
 
 [[extern, c_abi, link_name("Rwindow_create_from_xml_file")]]
 uint raven::window_create_from_xml_file(const char* path);
@@ -93,17 +94,18 @@ int raven::dock_area_load_layout(uint area, const char* layout);
 
 [[extern, c_abi, link_name("glang_raven_dock_area_set_close_callback")]]
 void raven::dock_area_set_close_callback(
-    uint area, (uint, uint) -> int callback);
+    uint area, int (*callback)(uint, uint));
 
 [[extern, c_abi, link_name("glang_raven_dock_area_set_changed_callback")]]
-void raven::dock_area_set_changed_callback(uint area, (uint) -> void callback);
+void raven::dock_area_set_changed_callback(
+    uint area, void (*callback)(uint));
 
 [[extern, c_abi, link_name("Rfile_browser_set_directory")]]
 void raven::file_browser_set_directory(uint browser, const char* path);
 
 [[extern, c_abi, link_name("glang_raven_file_browser_set_accepted_callback")]]
 void raven::file_browser_set_accepted_callback(
-    uint browser, (uint, const char*) -> void callback);
+    uint browser, void (*callback)(uint, const char*));
 
 [[extern, c_abi, link_name("Rfile_read")]]
 char* raven::file_read(const char* path, size_t* size);

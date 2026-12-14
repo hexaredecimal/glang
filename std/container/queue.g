@@ -22,6 +22,10 @@ std::Iterator<T> iter(const std::Queue<T>* self) =>
 int size(const std::Queue<T>* self) =>
     size(&self.items);
 
+/// Return the number of elements in the queue.
+int length(const std::Queue<T>* self) =>
+    size(&self.items);
+
 /// Report whether the queue has zero elements.
 bool is_empty(const std::Queue<T>* self) =>
     is_empty(&self.items);
@@ -52,6 +56,18 @@ std::Option<T> front(const std::Queue<T>* self) {
     }
     return some(get(&self.items, 0));
 }
+
+/// Alias for `front`.
+std::Option<T> peek(const std::Queue<T>* self) =>
+    front(self);
+
+/// Return the back element without removing it, if any.
+std::Option<T> back(const std::Queue<T>* self) =>
+    last(&self.items);
+
+/// Return a copy of the queue contents from front to back.
+T[] to_slice(const std::Queue<T>* self) =>
+    to_slice(&self.items);
 
 /// Remove all elements from the queue.
 void clear(std::Queue<T>* self) {

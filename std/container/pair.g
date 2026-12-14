@@ -18,8 +18,17 @@ std::Pair<First, Second> pair<First, Second>(First first, Second second) =>
 First first<First, Second>(std::Pair<First, Second> pair) => pair.first;
 
 /// Return the second element of a pair.
-First second<First, Second>(std::Pair<First, Second> pair) => pair.second;
+Second second<First, Second>(std::Pair<First, Second> pair) => pair.second;
+
+/// Swap the elements of a pair.
+std::Pair<Second, First> swap<First, Second>(std::Pair<First, Second> pair) =>
+    std::Pair<Second, First>{first: pair.second, second: pair.first};
+
+/// Convert a `Pair` into an anonymous tuple `(First, Second)`.
+(First, Second) to_tuple<First, Second>(std::Pair<First, Second> pair) =>
+    (pair.first, pair.second);
 
 /// Construct a pair with `a to b`.
 [[infix_operator]]
-std::Pair<First, Second> to<First, Second>(First a, Second b) => std::Pair{a, b}
+std::Pair<First, Second> to<First, Second>(First a, Second b) =>
+    std::Pair<First, Second>{first: a, second: b};

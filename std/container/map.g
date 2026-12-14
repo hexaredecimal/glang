@@ -1,5 +1,7 @@
 import std.prelude;
 import std.iter;
+import std.option;
+import std.result;
 import std.container.pair;
 
 /// Return the number of entries in a hashmap.
@@ -25,6 +27,14 @@ Key[] __go_map_keys<Key, Value>(Value[Key] values);
 int size<Key, Value>(Value[Key] values) =>
     __go_map_len(values);
 
+/// Return the number of entries in a hashmap.
+int length<Key, Value>(Value[Key] values) =>
+    __go_map_len(values);
+
+/// Report whether the hashmap has zero entries.
+bool is_empty<Key, Value>(Value[Key] values) =>
+    __go_map_len(values) == 0;
+
 /// Insert or update the entry for `key`.
 void set<Key, Value>(Value[Key]* values, Key key, Value value) {
     (*values)[key] = value;
@@ -33,9 +43,36 @@ void set<Key, Value>(Value[Key]* values, Key key, Value value) {
 /// Return the value associated with `key`.
 ///
 /// Returns the value type's zero value when the key is absent. Use
-/// `contains` first when absence matters.
+/// `contains` or `get_opt` when absence matters.
 Value get<Key, Value>(Value[Key] values, Key key) =>
     values[key].0;
+
+/// Return `Some(value)` if `key` exists in the hashmap, or `None`.
+std::Option<Value> get_opt<Key, Value>(Value[Key] values, Key key) {
+    auto entry = values[key];
+    if (!entry.1) {
+        return none<Value>();
+    }
+    return some(entry.0);
+}
+
+/// Return `Ok(value)` if `key` exists in the hashmap, or `Err` when absent.
+std::Result<Value> try_get<Key, Value>(Value[Key] values, Key key) {
+    auto entry = values[key];
+    if (!entry.1) {
+        return err<Value>("Map key not found");
+    }
+    return ok(entry.0);
+}
+
+/// Return the value associated with `key`, or `fallback` when absent.
+Value get_or<Key, Value>(Value[Key] values, Key key, Value fallback) {
+    auto entry = values[key];
+    if (!entry.1) {
+        return fallback;
+    }
+    return entry.0;
+}
 
 /// Report whether the hashmap contains `key`.
 bool contains<Key, Value>(Value[Key] values, Key key) =>
@@ -46,21 +83,52 @@ void remove<Key, Value>(Value[Key]* values, Key key) {
     if (contains(*values, key)) {
         __go_map_delete(values, key);
     }
+}
 
+/// Remove `key` and return `Some(value)` if present, or `None`.
+std::Option<Value> take<Key, Value>(Value[Key]* values, Key key) {
+    auto entry = (*values)[key];
+    if (!entry.1) {
+        return none<Value>();
+    }
+    __go_map_delete(values, key);
+    return some(entry.0);
+}
+
+/// Remove all entries from the hashmap.
+void clear<Key, Value>(Value[Key]* values) {
+    Key[] ks = __go_map_keys(*values);
+    for (int i = 0; i < ks.length; i += 1) {
+        __go_map_delete(values, ks[i]);
+    }
+}
+
+/// Return a slice containing all keys in the hashmap.
+Key[] keys<Key, Value>(Value[Key] values) =>
+    __go_map_keys(values);
+
+/// Return a slice containing all values in the hashmap.
+Value[] values_slice<Key, Value>(Value[Key] values) {
+    Key[] ks = __go_map_keys(values);
+    Value[] out = [];
+    for (int i = 0; i < ks.length; i += 1) {
+        out = __go_append(out, values[ks[i]].0);
+    }
+    return out;
 }
 
 /// Create an iterator over the hashmap entries as key/value pairs.
 ///
 /// The iteration order is not specified.
 std::Iterator<std::Pair<Key, Value>> iter<Key, Value>(Value[Key] values) {
-    Key[] keys = __go_map_keys(values);
+    Key[] ks = __go_map_keys(values);
     std::Pair<Key, Value>[] items = [];
-    for (int i = 0; i < keys.length; i += 1) {
+    for (int i = 0; i < ks.length; i += 1) {
         items = __go_append(
             items,
             std::Pair<Key, Value>{
-                first: keys[i],
-                second: values[keys[i]].0
+                first: ks[i],
+                second: values[ks[i]].0
             }
         );
     }

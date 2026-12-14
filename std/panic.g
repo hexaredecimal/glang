@@ -17,5 +17,13 @@ void panic(std::string message) {
 /// arms or fallback branches that must produce a `T`.
 T panic_value<T>(std::string message) {
     __go_panic(message);
-    return panic_value<T>(message);
+    T zero;
+    return zero;
+}
+
+/// Mark a code path as unreachable, panicking with `message` if reached.
+T unreachable<T>(std::string message) {
+    __go_panic(message);
+    T zero;
+    return zero;
 }

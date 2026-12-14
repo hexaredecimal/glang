@@ -22,6 +22,10 @@ std::Iterator<T> iter(const std::Stack<T>* self) =>
 int size(const std::Stack<T>* self) =>
     size(&self.items);
 
+/// Return the number of elements in the stack.
+int length(const std::Stack<T>* self) =>
+    size(&self.items);
+
 /// Report whether the stack has zero elements.
 bool is_empty(const std::Stack<T>* self) =>
     is_empty(&self.items);
@@ -46,6 +50,14 @@ std::Option<T> top(const std::Stack<T>* self) {
     }
     return some(get(&self.items, size(&self.items) - 1));
 }
+
+/// Alias for `top`.
+std::Option<T> peek(const std::Stack<T>* self) =>
+    top(self);
+
+/// Return a copy of the stack contents from bottom to top.
+T[] to_slice(const std::Stack<T>* self) =>
+    to_slice(&self.items);
 
 /// Remove all elements from the stack.
 void clear(std::Stack<T>* self) {

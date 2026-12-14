@@ -154,7 +154,8 @@ value. `Value[Key]` is the compiler-provided hashmap syntax.
   named field initializers.
 - `union Name { A, B }` is a tagged sum type. The generated value stores a
   tag and the active payload. `switch` can match alternatives by type or
-  literal pattern.
+  literal pattern. A value of any listed alternative type implicitly converts
+  to the union type, including in function arguments and struct fields.
 - Enums provide scoped named values.
 - Tuples are fixed-size heterogeneous values with numeric fields (`.0`, `.1`).
   Structural-binding statements are not implemented by Go code generation.
