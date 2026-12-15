@@ -8416,6 +8416,9 @@ bool TypeChecker::isAllowedAttributeFieldType(
   if (t->isPrimitive()) {
     return t->name != "void" && t->name != "auto";
   }
+  if (isStdStringType(t)) {
+    return true;
+  }
   if (t->isEnum()) {
     return true;
   }
@@ -8500,6 +8503,11 @@ UsedAttributeValue TypeChecker::defaultAttributeValueForType(
   TypePtr t = type->underlyingType();
   if (!t) t = type;
 
+  if (isStdStringType(t)) {
+    out.kind = UsedAttributeValue::Kind::String;
+    out.strVal = "";
+    return out;
+  }
   if (t->isPrimitive()) {
     if (t->name == "bool") {
       out.kind = UsedAttributeValue::Kind::Bool;

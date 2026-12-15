@@ -133,7 +133,8 @@ bool compile(std::string& filePath, std::string targetOutPath,
       lexer.hasErrors() || parser.hasErrors() || checkResult.hasErrors();
 
   if (!hasErrors && ast) {
-    goCode = codeGen.generate(checkResult.astNodesToCodeGen, ast->topStatements);
+    goCode = codeGen.generate(checkResult.astNodesToCodeGen, ast->topStatements,
+                              checkResult.usedAttributes);
     if (codeGen.hasErrors()) {
       hasErrors = true;
     }

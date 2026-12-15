@@ -391,7 +391,7 @@ std::string GoCodeGen::type(TypePtr value) const {
     case TypeKind::Null: return "any";
     case TypeKind::Primitive:
       if (normalized->name == "void") return "";
-      if (normalized->name == "char") return "rune";
+      if (normalized->name == "char") return "int8";
       if (normalized->name == "uchar") return "uint8";
       if (normalized->name == "short") return "int16";
       if (normalized->name == "ushort") return "uint16";
@@ -523,7 +523,7 @@ std::string GoCodeGen::type(TypeASTPtr value) const {
     return "[]" + type(value->templateArgs.front());
   }
   if (name == "void") return "";
-  if (name == "char") return "rune";
+  if (name == "char") return "int8";
   if (name == "uchar") return "uint8";
   if (name == "short") return "int16";
   if (name == "ushort") return "uint16";
@@ -1393,17 +1393,104 @@ std::string GoCodeGen::block(std::shared_ptr<BlockExprAST> value, int level,
   return result + indent(level) + "}\n";
 }
 
-std::string GoCodeGen::generate(const std::vector<ASTNodePtr>& nodes,
-                                const std::vector<StmtPtr>& topStatements) {
+std::string GoCodeGen::generate(
+    const std::vector<ASTNodePtr>& nodes,
+    const std::vector<StmtPtr>& topStatements,
+    const std::vector<UsedAttributeInfo>& usedAttributes) {
   m_errors.clear();
   m_unions.clear();
   m_tempId = 0;
   m_hasIntMain = false;
   m_hasNumericConstraints = false;
+
+  struct RtStructFieldMeta {
+    std::string name;
+    std::string goName;
+    std::string glangType;
+  };
+  struct RtStructMeta {
+    std::string goName;
+    std::string glangName;
+    std::vector<RtStructFieldMeta> fields;
+  };
+  struct RtUnionVariantMeta {
+    size_t tag;
+    std::string name;
+    std::string goName;
+  };
+  struct RtUnionMeta {
+    std::string goName;
+    std::string glangName;
+    std::vector<RtUnionVariantMeta> variants;
+  };
+  struct RtEnumMeta {
+    std::string goName;
+    std::string glangName;
+    std::vector<std::string> members;
+  };
+
+  std::vector<RtStructMeta> rtStructs;
+  std::vector<RtUnionMeta> rtUnions;
+  std::vector<RtEnumMeta> rtEnums;
+  std::unordered_set<std::string> seenRtGoNames;
+
   for (const auto& node : nodes) {
-    if (auto declaration = std::dynamic_pointer_cast<UnionDeclAST>(node))
+    if (auto declaration = std::dynamic_pointer_cast<StructDeclAST>(node)) {
+      if (declaration->typeParams.empty() &&
+          declaration->name != "std" &&
+          declaration->name != "std::any" &&
+          declaration->name != "std::string" &&
+          declaration->name != "Slice" &&
+          declaration->name.rfind("Slice<", 0) != 0) {
+        const std::string goName = identifier(declaration->name);
+        if (seenRtGoNames.insert(goName).second) {
+          RtStructMeta meta;
+          meta.goName = goName;
+          meta.glangName = declaration->name;
+          for (const auto& field : declaration->fields) {
+            std::string glangType =
+                (field.resolvedType && !containsGenericTypeParam(field.resolvedType))
+                    ? nonConstTypeToString(field.resolvedType)
+                    : sourceTypeName(field.typeAst);
+            meta.fields.push_back(
+                {field.name, identifier(field.name), glangType});
+          }
+          rtStructs.push_back(std::move(meta));
+        }
+      }
+    } else if (auto declaration = std::dynamic_pointer_cast<UnionDeclAST>(node)) {
       m_unions.push_back(declaration);
-    if (auto declaration = std::dynamic_pointer_cast<FunctionDeclAST>(node)) {
+      if (declaration->typeParams.empty()) {
+        const std::string goName = identifier(declaration->name);
+        if (seenRtGoNames.insert(goName).second) {
+          RtUnionMeta meta;
+          meta.goName = goName;
+          meta.glangName = declaration->name;
+          for (size_t i = 0; i < declaration->variants.size(); ++i) {
+            const auto& variant = declaration->variants[i];
+            const std::string variantGo = type(variant);
+            if (variantGo.empty()) continue;
+            std::string variantName =
+                (variant && variant->inferredType &&
+                 variant->inferredType->kind != TypeKind::Unknown &&
+                 !containsGenericTypeParam(variant->inferredType))
+                    ? nonConstTypeToString(variant->inferredType)
+                    : sourceTypeName(variant);
+            meta.variants.push_back({i, variantName, variantGo});
+          }
+          rtUnions.push_back(std::move(meta));
+        }
+      }
+    } else if (auto declaration = std::dynamic_pointer_cast<EnumDeclAST>(node)) {
+      const std::string goName = identifier(declaration->name);
+      if (seenRtGoNames.insert(goName).second) {
+        RtEnumMeta meta;
+        meta.goName = goName;
+        meta.glangName = declaration->name;
+        meta.members = declaration->enumerators;
+        rtEnums.push_back(std::move(meta));
+      }
+    } else if (auto declaration = std::dynamic_pointer_cast<FunctionDeclAST>(node)) {
       if (declaration->name == "main" && declaration->returnTypeAst &&
           type(declaration->returnTypeAst) != "") {
         m_hasIntMain = true;
@@ -1496,6 +1583,7 @@ std::string GoCodeGen::generate(const std::vector<ASTNodePtr>& nodes,
   const bool usesReflect = usesPackage("reflect");
   const bool usesUnsafe = usesPackage("unsafe");
   const bool usesHashMap = body.find("__GlangMap[") != std::string::npos;
+  const bool usesRuntimeMeta = body.find("__glang_rt_") != std::string::npos;
   const bool usesTime = usesPackage("time");
   const bool usesRuntime = usesPackage("runtime");
   const bool usesMath = usesPackage("math");
@@ -1512,11 +1600,11 @@ std::string GoCodeGen::generate(const std::vector<ASTNodePtr>& nodes,
   if (usesFmt) imports.push_back("fmt");
   if (usesUnicode) imports.push_back("unicode");
   if (usesUtf8) imports.push_back("unicode/utf8");
-  if (usesStrings) imports.push_back("strings");
-  if (usesReflect || usesHashMap) imports.push_back("reflect");
+  if (usesStrings || usesRuntimeMeta) imports.push_back("strings");
+  if (usesReflect || usesHashMap || usesRuntimeMeta) imports.push_back("reflect");
   if (usesUnsafe) imports.push_back("unsafe");
   if (usesTime) imports.push_back("time");
-  if (usesRuntime) imports.push_back("runtime");
+  if (usesRuntime || usesRuntimeMeta) imports.push_back("runtime");
   if (usesMath) imports.push_back("math");
   if (usesStrconv) imports.push_back("strconv");
   if (usesBytes) imports.push_back("bytes");
@@ -1570,6 +1658,337 @@ std::string GoCodeGen::generate(const std::vector<ASTNodePtr>& nodes,
            << "      return\n"
            << "    }\n"
            << "  }\n"
+           << "}\n\n";
+  }
+  if (usesRuntimeMeta) {
+    std::function<std::string(const UsedAttributeValue&)> emitAttrValue =
+        [&](const UsedAttributeValue& val) -> std::string {
+      std::ostringstream av;
+      av << "__GlangRtAttrValue{Kind: " << static_cast<int>(val.kind);
+      switch (val.kind) {
+        case UsedAttributeValue::Kind::Bool:
+          av << ", BoolVal: " << (val.boolVal ? "true" : "false");
+          break;
+        case UsedAttributeValue::Kind::Int:
+          av << ", IntVal: " << val.intVal;
+          break;
+        case UsedAttributeValue::Kind::Float: {
+          std::ostringstream fv;
+          fv.precision(17);
+          fv << val.floatVal;
+          av << ", FloatVal: " << fv.str();
+          break;
+        }
+        case UsedAttributeValue::Kind::String:
+          av << ", StrVal: " << quoteGo(val.strVal);
+          break;
+        case UsedAttributeValue::Kind::Object:
+          av << ", Fields: []__GlangRtAttrField{";
+          for (size_t i = 0; i < val.fields.size(); ++i) {
+            if (i) av << ", ";
+            av << "{Name: " << quoteGo(val.fields[i].first)
+               << ", Value: " << emitAttrValue(val.fields[i].second) << "}";
+          }
+          av << "}";
+          break;
+        case UsedAttributeValue::Kind::Null:
+          break;
+      }
+      av << "}";
+      return av.str();
+    };
+
+    result << "type __GlangRtAttrField struct {\n"
+           << "  Name string\n"
+           << "  Value __GlangRtAttrValue\n"
+           << "}\n"
+           << "type __GlangRtAttrValue struct {\n"
+           << "  Kind int32\n"
+           << "  BoolVal bool\n"
+           << "  IntVal int64\n"
+           << "  FloatVal float64\n"
+           << "  StrVal string\n"
+           << "  Fields []__GlangRtAttrField\n"
+           << "}\n"
+           << "type __GlangRtAttr struct {\n"
+           << "  AttributeName string\n"
+           << "  AttributeGoName string\n"
+           << "  TargetName string\n"
+           << "  TargetGoName string\n"
+           << "  IsFunction bool\n"
+           << "  Data __GlangRtAttrValue\n"
+           << "}\n"
+           << "type __GlangRtStructField struct {\n"
+           << "  Name string\n"
+           << "  GoName string\n"
+           << "  GlangType string\n"
+           << "}\n"
+           << "type __GlangRtStructMeta struct {\n"
+           << "  GoName string\n"
+           << "  GlangName string\n"
+           << "  Type reflect.Type\n"
+           << "  Fields []__GlangRtStructField\n"
+           << "}\n"
+           << "type __GlangRtUnionVariant struct {\n"
+           << "  Tag int32\n"
+           << "  Name string\n"
+           << "  GoName string\n"
+           << "  Type reflect.Type\n"
+           << "}\n"
+           << "type __GlangRtUnionMeta struct {\n"
+           << "  GoName string\n"
+           << "  GlangName string\n"
+           << "  Type reflect.Type\n"
+           << "  Variants []__GlangRtUnionVariant\n"
+           << "}\n"
+           << "type __GlangRtEnumMember struct {\n"
+           << "  Name string\n"
+           << "  Value int32\n"
+           << "}\n"
+           << "type __GlangRtEnumMeta struct {\n"
+           << "  GoName string\n"
+           << "  GlangName string\n"
+           << "  Type reflect.Type\n"
+           << "  Members []__GlangRtEnumMember\n"
+           << "}\n"
+           << "var __glang_rt_attrs []__GlangRtAttr\n"
+           << "var __glang_rt_structs = map[reflect.Type]*__GlangRtStructMeta{}\n"
+           << "var __glang_rt_unions = map[reflect.Type]*__GlangRtUnionMeta{}\n"
+           << "var __glang_rt_enums = map[reflect.Type]*__GlangRtEnumMeta{}\n"
+           << "var __glang_rt_types_by_name = map[string]reflect.Type{}\n"
+           << "var __glang_rt_type_names = map[reflect.Type]string{}\n"
+           << "func init() {\n";
+
+    result << "  __glang_rt_reg_prim := func(glangName string, goAlias string, t reflect.Type) {\n"
+           << "    __glang_rt_types_by_name[glangName] = t\n"
+           << "    if goAlias != \"\" { __glang_rt_types_by_name[goAlias] = t }\n"
+           << "    if _, exists := __glang_rt_type_names[t]; !exists {\n"
+           << "      __glang_rt_type_names[t] = glangName\n"
+           << "    }\n"
+           << "  }\n"
+           << "  __glang_rt_reg_prim(\"bool\", \"bool\", reflect.TypeOf(false))\n"
+           << "  __glang_rt_reg_prim(\"int\", \"int32\", reflect.TypeOf(int32(0)))\n"
+           << "  __glang_rt_reg_prim(\"char\", \"int8\", reflect.TypeOf(int8(0)))\n"
+           << "  __glang_rt_reg_prim(\"uchar\", \"uint8\", reflect.TypeOf(uint8(0)))\n"
+           << "  __glang_rt_reg_prim(\"short\", \"int16\", reflect.TypeOf(int16(0)))\n"
+           << "  __glang_rt_reg_prim(\"ushort\", \"uint16\", reflect.TypeOf(uint16(0)))\n"
+           << "  __glang_rt_reg_prim(\"uint\", \"uint32\", reflect.TypeOf(uint32(0)))\n"
+           << "  __glang_rt_reg_prim(\"long\", \"int64\", reflect.TypeOf(int64(0)))\n"
+           << "  __glang_rt_reg_prim(\"ulong\", \"uint64\", reflect.TypeOf(uint64(0)))\n"
+           << "  __glang_rt_reg_prim(\"size_t\", \"uint\", reflect.TypeOf(uint(0)))\n"
+           << "  __glang_rt_reg_prim(\"float\", \"float32\", reflect.TypeOf(float32(0)))\n"
+           << "  __glang_rt_reg_prim(\"double\", \"float64\", reflect.TypeOf(float64(0)))\n"
+           << "  __glang_rt_reg_prim(\"std::string\", \"string\", reflect.TypeOf(\"\"))\n"
+           << "  __glang_rt_reg_prim(\"std::any\", \"any\", reflect.TypeOf((*any)(nil)).Elem())\n";
+
+    for (const auto& sm : rtStructs) {
+      result << "  {\n"
+             << "    t := reflect.TypeOf((*" << sm.goName << ")(nil)).Elem()\n"
+             << "    meta := &__GlangRtStructMeta{GoName: " << quoteGo(sm.goName)
+             << ", GlangName: " << quoteGo(sm.glangName)
+             << ", Type: t, Fields: []__GlangRtStructField{";
+      for (size_t i = 0; i < sm.fields.size(); ++i) {
+        if (i) result << ", ";
+        result << "{Name: " << quoteGo(sm.fields[i].name)
+               << ", GoName: " << quoteGo(sm.fields[i].goName)
+               << ", GlangType: " << quoteGo(sm.fields[i].glangType) << "}";
+      }
+      result << "}}\n"
+             << "    __glang_rt_structs[t] = meta\n"
+             << "    __glang_rt_type_names[t] = meta.GlangName\n"
+             << "    __glang_rt_types_by_name[meta.GlangName] = t\n"
+             << "    __glang_rt_types_by_name[meta.GoName] = t\n"
+             << "  }\n";
+    }
+
+    for (const auto& um : rtUnions) {
+      result << "  {\n"
+             << "    t := reflect.TypeOf((*" << um.goName << ")(nil)).Elem()\n"
+             << "    meta := &__GlangRtUnionMeta{GoName: " << quoteGo(um.goName)
+             << ", GlangName: " << quoteGo(um.glangName)
+             << ", Type: t, Variants: []__GlangRtUnionVariant{";
+      for (size_t i = 0; i < um.variants.size(); ++i) {
+        if (i) result << ", ";
+        result << "{Tag: " << um.variants[i].tag
+               << ", Name: " << quoteGo(um.variants[i].name)
+               << ", GoName: " << quoteGo(um.variants[i].goName)
+               << ", Type: reflect.TypeOf((*" << um.variants[i].goName << ")(nil)).Elem()}";
+      }
+      result << "}}\n"
+             << "    __glang_rt_unions[t] = meta\n"
+             << "    __glang_rt_type_names[t] = meta.GlangName\n"
+             << "    __glang_rt_types_by_name[meta.GlangName] = t\n"
+             << "    __glang_rt_types_by_name[meta.GoName] = t\n"
+             << "  }\n";
+    }
+
+    for (const auto& em : rtEnums) {
+      result << "  {\n"
+             << "    t := reflect.TypeOf((*" << em.goName << ")(nil)).Elem()\n"
+             << "    meta := &__GlangRtEnumMeta{GoName: " << quoteGo(em.goName)
+             << ", GlangName: " << quoteGo(em.glangName)
+             << ", Type: t, Members: []__GlangRtEnumMember{";
+      for (size_t i = 0; i < em.members.size(); ++i) {
+        if (i) result << ", ";
+        result << "{Name: " << quoteGo(em.members[i]) << ", Value: " << i << "}";
+      }
+      result << "}}\n"
+             << "    __glang_rt_enums[t] = meta\n"
+             << "    __glang_rt_type_names[t] = meta.GlangName\n"
+             << "    __glang_rt_types_by_name[meta.GlangName] = t\n"
+             << "    __glang_rt_types_by_name[meta.GoName] = t\n"
+             << "  }\n";
+    }
+
+    if (!usedAttributes.empty()) {
+      result << "  __glang_rt_attrs = []__GlangRtAttr{\n";
+      for (const auto& attr : usedAttributes) {
+        const std::string targetGo =
+            attr.isFunction
+                ? (attr.functionMangledName.empty()
+                       ? std::string("")
+                       : identifier(attr.functionMangledName))
+                : identifier(attr.targetName);
+        result << "    {AttributeName: " << quoteGo(attr.attributeName)
+               << ", AttributeGoName: " << quoteGo(identifier(attr.attributeName))
+               << ", TargetName: " << quoteGo(attr.targetName)
+               << ", TargetGoName: " << quoteGo(targetGo)
+               << ", IsFunction: " << (attr.isFunction ? "true" : "false")
+               << ", Data: " << emitAttrValue(attr.data) << "},\n";
+      }
+      result << "  }\n";
+    }
+
+    result << "}\n"
+           << "func __glang_rt_all_attrs() []__GlangRtAttr { return __glang_rt_attrs }\n"
+           << "func __glang_rt_attrs_for_type(t reflect.Type) []__GlangRtAttr {\n"
+           << "  if t == nil { return nil }\n"
+           << "  for t.Kind() == reflect.Ptr { t = t.Elem() }\n"
+           << "  goName := t.Name()\n"
+           << "  glangName := \"\"\n"
+           << "  baseName := \"\"\n"
+           << "  if sm := __glang_rt_structs[t]; sm != nil {\n"
+           << "    glangName = sm.GlangName\n"
+           << "  } else if um := __glang_rt_unions[t]; um != nil {\n"
+           << "    glangName = um.GlangName\n"
+           << "  } else if em := __glang_rt_enums[t]; em != nil {\n"
+           << "    glangName = em.GlangName\n"
+           << "  }\n"
+           << "  if idx := strings.Index(glangName, \"<\"); idx > 0 {\n"
+           << "    baseName = glangName[:idx]\n"
+           << "  }\n"
+           << "  var out []__GlangRtAttr\n"
+           << "  for _, a := range __glang_rt_attrs {\n"
+           << "    if a.IsFunction { continue }\n"
+           << "    if (goName != \"\" && a.TargetGoName == goName) || "
+              "(glangName != \"\" && a.TargetName == glangName) || "
+              "(baseName != \"\" && a.TargetName == baseName) {\n"
+           << "      out = append(out, a)\n"
+           << "    }\n"
+           << "  }\n"
+           << "  return out\n"
+           << "}\n"
+           << "func __glang_rt_attrs_for_type_name(name string) []__GlangRtAttr {\n"
+           << "  if t := __glang_rt_type_by_name(name); t != nil {\n"
+           << "    return __glang_rt_attrs_for_type(t)\n"
+           << "  }\n"
+           << "  var out []__GlangRtAttr\n"
+           << "  for _, a := range __glang_rt_attrs {\n"
+           << "    if !a.IsFunction && (a.TargetName == name || a.TargetGoName == name) {\n"
+           << "      out = append(out, a)\n"
+           << "    }\n"
+           << "  }\n"
+           << "  return out\n"
+           << "}\n"
+           << "func __glang_rt_attrs_for_func(fn any) []__GlangRtAttr {\n"
+           << "  if fn == nil { return nil }\n"
+           << "  rv := reflect.ValueOf(fn)\n"
+           << "  if rv.Kind() != reflect.Func || rv.IsNil() { return nil }\n"
+           << "  fullName := runtime.FuncForPC(rv.Pointer()).Name()\n"
+           << "  if idx := strings.LastIndex(fullName, \".\"); idx >= 0 { fullName = fullName[idx+1:] }\n"
+           << "  if idx := strings.Index(fullName, \"[\"); idx >= 0 { fullName = fullName[:idx] }\n"
+           << "  var out []__GlangRtAttr\n"
+           << "  for _, a := range __glang_rt_attrs {\n"
+           << "    if a.IsFunction && a.TargetGoName != \"\" && a.TargetGoName == fullName {\n"
+           << "      out = append(out, a)\n"
+           << "    }\n"
+           << "  }\n"
+           << "  return out\n"
+           << "}\n"
+           << "func __glang_rt_attrs_for_func_name(name string) []__GlangRtAttr {\n"
+           << "  var out []__GlangRtAttr\n"
+           << "  for _, a := range __glang_rt_attrs {\n"
+           << "    if a.IsFunction && (a.TargetName == name || a.TargetGoName == name) {\n"
+           << "      out = append(out, a)\n"
+           << "    }\n"
+           << "  }\n"
+           << "  return out\n"
+           << "}\n"
+           << "func __glang_rt_union_meta(t reflect.Type) *__GlangRtUnionMeta {\n"
+           << "  if t == nil { return nil }\n"
+           << "  return __glang_rt_unions[t]\n"
+           << "}\n"
+           << "func __glang_rt_enum_meta(t reflect.Type) *__GlangRtEnumMeta {\n"
+           << "  if t == nil { return nil }\n"
+           << "  return __glang_rt_enums[t]\n"
+           << "}\n"
+           << "func __glang_rt_struct_meta(t reflect.Type) *__GlangRtStructMeta {\n"
+           << "  if t == nil { return nil }\n"
+           << "  return __glang_rt_structs[t]\n"
+           << "}\n"
+           << "func __glang_rt_type_by_name(name string) reflect.Type {\n"
+           << "  name = strings.TrimSpace(name)\n"
+           << "  if t, ok := __glang_rt_types_by_name[name]; ok { return t }\n"
+           << "  if strings.HasSuffix(name, \"*\") {\n"
+           << "    if elem := __glang_rt_type_by_name(name[:len(name)-1]); elem != nil { return reflect.PtrTo(elem) }\n"
+           << "  }\n"
+           << "  if strings.HasSuffix(name, \"[]\") {\n"
+           << "    if elem := __glang_rt_type_by_name(name[:len(name)-2]); elem != nil { return reflect.SliceOf(elem) }\n"
+           << "  }\n"
+           << "  return nil\n"
+           << "}\n"
+           << "func __glang_rt_type_name(t reflect.Type) string {\n"
+           << "  if t == nil { return \"invalid\" }\n"
+           << "  if n, ok := __glang_rt_type_names[t]; ok { return n }\n"
+           << "  switch t.Kind() {\n"
+           << "  case reflect.Ptr:\n"
+           << "    return __glang_rt_type_name(t.Elem()) + \"*\"\n"
+           << "  case reflect.Slice:\n"
+           << "    return __glang_rt_type_name(t.Elem()) + \"[]\"\n"
+           << "  case reflect.Array:\n"
+           << "    n := t.Len()\n"
+           << "    if n == 0 { return __glang_rt_type_name(t.Elem()) + \"[0]\" }\n"
+           << "    var buf [20]byte\n"
+           << "    pos := len(buf)\n"
+           << "    for n > 0 { pos--; buf[pos] = byte('0' + n%10); n /= 10 }\n"
+           << "    return __glang_rt_type_name(t.Elem()) + \"[\" + string(buf[pos:]) + \"]\"\n"
+           << "  case reflect.Func:\n"
+           << "    params := make([]string, t.NumIn())\n"
+           << "    for i := 0; i < t.NumIn(); i++ { params[i] = __glang_rt_type_name(t.In(i)) }\n"
+           << "    ret := \"void\"\n"
+           << "    if t.NumOut() > 0 { ret = __glang_rt_type_name(t.Out(0)) }\n"
+           << "    return \"(\" + strings.Join(params, \", \") + \")\" + ret\n"
+           << "  case reflect.Interface:\n"
+           << "    if t.NumMethod() == 0 { return \"std::any\" }\n"
+           << "  case reflect.Struct:\n"
+           << "    if strings.HasPrefix(t.Name(), \"__GlangMap[\") {\n"
+           << "      if entriesField, ok := t.FieldByName(\"entries\"); ok && entriesField.Type.Kind() == reflect.Slice {\n"
+           << "        entryType := entriesField.Type.Elem()\n"
+           << "        kf, okK := entryType.FieldByName(\"key\")\n"
+           << "        vf, okV := entryType.FieldByName(\"value\")\n"
+           << "        if okK && okV {\n"
+           << "          return __glang_rt_type_name(vf.Type) + \"[\" + __glang_rt_type_name(kf.Type) + \"]\"\n"
+           << "        }\n"
+           << "      }\n"
+           << "    }\n"
+           << "    if t.Name() == \"\" && t.NumField() > 0 && t.Field(0).Name == \"F0\" {\n"
+           << "      parts := make([]string, t.NumField())\n"
+           << "      for i := 0; i < t.NumField(); i++ { parts[i] = __glang_rt_type_name(t.Field(i).Type) }\n"
+           << "      return \"(\" + strings.Join(parts, \", \") + \")\"\n"
+           << "    }\n"
+           << "  }\n"
+           << "  if t.Name() != \"\" { return t.Name() }\n"
+           << "  return t.String()\n"
            << "}\n\n";
   }
   result << body;
