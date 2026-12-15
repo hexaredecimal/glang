@@ -12,7 +12,8 @@ namespace Glang {
 class GoCodeGen {
  public:
   std::string generate(const std::vector<ASTNodePtr>& nodes,
-                       const std::vector<StmtPtr>& topStatements = {});
+                       const std::vector<StmtPtr>& topStatements = {},
+                       const std::vector<UsedAttributeInfo>& usedAttributes = {});
 
   const std::vector<Error>& errors() const { return m_errors; }
   bool hasErrors() const { return !m_errors.empty(); }
