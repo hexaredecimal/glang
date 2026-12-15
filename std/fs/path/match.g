@@ -15,8 +15,8 @@ std::Result<(char, std::string)> glob_get_esc(std::string chunk) {
             return err<(char, std::string)>("syntax error in pattern");
         }
     }
-    auto d = std::unicode::utf8::decode_rune_in_string(chunk);
-    if ((d.0 == std::unicode::utf8::rune_error() && d.1 == 1) || d.1 == 0) {
+    auto d = std::unicode::utf8::decode_char_in_string(chunk);
+    if ((d.0 == std::unicode::utf8::char_error() && d.1 == 1) || d.1 == 0) {
         return err<(char, std::string)>("syntax error in pattern");
     }
     std::string rem = chunk[d.1..chunk.length];
@@ -37,7 +37,7 @@ std::Result<(std::string, bool)> glob_match_chunk(std::string chunk, std::string
         if (c0 == 91) {
             char r = 0 as char;
             if (!failed) {
-                auto ds = std::unicode::utf8::decode_rune_in_string(s);
+                auto ds = std::unicode::utf8::decode_char_in_string(s);
                 r = ds.0;
                 s = s[ds.1..s.length];
             }
@@ -84,7 +84,7 @@ std::Result<(std::string, bool)> glob_match_chunk(std::string chunk, std::string
                 if (s[0] == sep) {
                     failed = true;
                 }
-                auto ds = std::unicode::utf8::decode_rune_in_string(s);
+                auto ds = std::unicode::utf8::decode_char_in_string(s);
                 s = s[ds.1..s.length];
             }
             chunk = chunk[1..chunk.length];

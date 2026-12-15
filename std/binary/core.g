@@ -76,7 +76,7 @@ bool std::binary::equal_fold(uchar[] s, uchar[] t) {
             sr = sb0 as char;
             sw = 1;
         } else {
-            auto ds = std::unicode::utf8::decode_rune(s[i..s.length]);
+            auto ds = std::unicode::utf8::decode_char(s[i..s.length]);
             sr = ds.0;
             sw = ds.1;
         }
@@ -87,7 +87,7 @@ bool std::binary::equal_fold(uchar[] s, uchar[] t) {
             tr = tb0 as char;
             tw = 1;
         } else {
-            auto dt = std::unicode::utf8::decode_rune(t[j..t.length]);
+            auto dt = std::unicode::utf8::decode_char(t[j..t.length]);
             tr = dt.0;
             tw = dt.1;
         }

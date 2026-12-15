@@ -77,7 +77,7 @@ bool std::binary::contains(uchar[] b, uchar[] subslice) =>
 /// Count the number of non-overlapping instances of `sep` in `s`.
 int std::binary::count(uchar[] s, uchar[] sep) {
     if (sep.length == 0) {
-        return std::unicode::utf8::rune_count(s) + 1;
+        return std::unicode::utf8::char_count(s) + 1;
     }
     int n = 0;
     int pos = 0;

@@ -84,16 +84,16 @@ std::Option<int> last_index_byte(std::string value, uchar b) {
     return none<int>();
 }
 
-/// Return the byte index of the first occurrence of rune `r` in `value`, or `None`.
-std::Option<int> index_rune(std::string value, char r) {
+/// Return the byte index of the first occurrence of char `r` in `value`, or `None`.
+std::Option<int> index_char(std::string value, char r) {
     int code = r as int;
     if (code >= 0 && code < 128) {
         return index_byte(value, code as uchar);
     }
-    if (!std::unicode::utf8::valid_rune(r)) {
-        r = std::unicode::utf8::rune_error();
+    if (!std::unicode::utf8::valid_char(r)) {
+        r = std::unicode::utf8::char_error();
     }
-    return index(value, from_rune(r));
+    return index(value, from_char(r));
 }
 
 /// Report whether `value` contains `part`.
@@ -109,8 +109,8 @@ bool contains_any(std::string value, std::string chars) {
     }
     int pos = 0;
     while (pos < chars.length) {
-        auto d = std::unicode::utf8::decode_rune_at(chars, pos);
-        if (is_some(index_rune(value, d.0))) {
+        auto d = std::unicode::utf8::decode_char_at(chars, pos);
+        if (is_some(index_char(value, d.0))) {
             return true;
         }
         int step = d.1;
@@ -123,13 +123,13 @@ bool contains_any(std::string value, std::string chars) {
 }
 
 /// Report whether `value` contains the Unicode code point `r`.
-bool contains_rune(std::string value, char r) =>
-    is_some(index_rune(value, r));
+bool contains_char(std::string value, char r) =>
+    is_some(index_char(value, r));
 
 /// Count the number of non-overlapping instances of `part` in `value`.
 int count(std::string value, std::string part) {
     if (part.length == 0) {
-        return rune_count(value) + 1;
+        return char_count(value) + 1;
     }
     int n = 0;
     int pos = 0;

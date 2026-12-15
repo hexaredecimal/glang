@@ -47,7 +47,7 @@ void append_bytes(std::StringBuilder* self, uchar[] data) {
 
 /// Append a Unicode code point `r` encoded as UTF-8.
 void append_char(std::StringBuilder* self, char r) {
-    std::unicode::utf8::append_rune(&self.buffer, r);
+    std::unicode::utf8::append_char(&self.buffer, r);
 }
 
 /// Append a formatted 32-bit integer `value` in base 10.

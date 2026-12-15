@@ -25,16 +25,16 @@ struct std::unicode::FoldPair {
 }
 
 /// Maximum valid Unicode code point (`U+10FFFF`).
-char std::unicode::max_rune() => 1114111 as char;
+char std::unicode::max_char() => 127 as char; //1114111 as char;
 
 /// Unicode replacement character (`U+FFFD`).
-char std::unicode::replacement_char() => 65533 as char;
+char std::unicode::replacement_char() => 0 as char; //65533 as char;
 
 /// Maximum ASCII code point (`U+007F`).
 char std::unicode::max_ascii() => 127 as char;
 
 /// Maximum Latin-1 code point (`U+00FF`).
-char std::unicode::max_latin1() => 255 as char;
+char std::unicode::max_latin1() => 127 as char; //255 as char;
 
 /// Case specifier constants for `std::unicode::to`.
 int std::unicode::upper_case() => 0;

@@ -11,9 +11,9 @@ import std.string.search;
 bool is_whitespace(char value) =>
     std::unicode::is_space(value);
 
-/// Report whether the rune at byte `offset` is Unicode whitespace.
-bool rune_is_space(std::string value, int offset) =>
-    is_whitespace(rune_value(value, offset));
+/// Report whether the char at byte `offset` is Unicode whitespace.
+bool char_is_space(std::string value, int offset) =>
+    is_whitespace(char_value(value, offset));
 
 /// Remove leading Unicode whitespace from `value`.
 std::string trim_left(std::string value) {
@@ -26,7 +26,7 @@ std::string trim_left(std::string value) {
             }
             start += 1;
         } else {
-            auto d = std::unicode::utf8::decode_rune_at(value, start);
+            auto d = std::unicode::utf8::decode_char_at(value, start);
             if (!std::unicode::is_space(d.0)) {
                 break;
             }
@@ -51,7 +51,7 @@ std::string trim_right(std::string value) {
             }
             end -= 1;
         } else {
-            auto d = std::unicode::utf8::decode_last_rune_in_string(value[0..end]);
+            auto d = std::unicode::utf8::decode_last_char_in_string(value[0..end]);
             if (!std::unicode::is_space(d.0)) {
                 break;
             }
@@ -69,15 +69,15 @@ std::string trim_right(std::string value) {
 std::string trim(std::string value) =>
     trim_right(trim_left(value));
 
-/// Remove leading and trailing runes belonging to `cutset` from `value`.
+/// Remove leading and trailing chars belonging to `cutset` from `value`.
 std::string trim_chars(std::string value, std::string cutset) {
     if (value.length == 0 || cutset.length == 0) {
         return value;
     }
     int start = 0;
     while (start < value.length) {
-        auto d = std::unicode::utf8::decode_rune_at(value, start);
-        if (!contains_rune(cutset, d.0)) {
+        auto d = std::unicode::utf8::decode_char_at(value, start);
+        if (!contains_char(cutset, d.0)) {
             break;
         }
         int step = d.1;
@@ -88,8 +88,8 @@ std::string trim_chars(std::string value, std::string cutset) {
     }
     int end = value.length;
     while (end > start) {
-        auto d = std::unicode::utf8::decode_last_rune_in_string(value[start..end]);
-        if (!contains_rune(cutset, d.0)) {
+        auto d = std::unicode::utf8::decode_last_char_in_string(value[start..end]);
+        if (!contains_char(cutset, d.0)) {
             break;
         }
         int step = d.1;
@@ -115,8 +115,8 @@ std::string to_lower(std::string value) {
             }
             i += 1;
         } else {
-            auto d = std::unicode::utf8::decode_rune_at(value, i);
-            std::unicode::utf8::append_rune(&out, std::unicode::to_lower(d.0));
+            auto d = std::unicode::utf8::decode_char_at(value, i);
+            std::unicode::utf8::append_char(&out, std::unicode::to_lower(d.0));
             int step = d.1;
             if (step <= 0) {
                 step = 1;
@@ -141,8 +141,8 @@ std::string to_upper(std::string value) {
             }
             i += 1;
         } else {
-            auto d = std::unicode::utf8::decode_rune_at(value, i);
-            std::unicode::utf8::append_rune(&out, std::unicode::to_upper(d.0));
+            auto d = std::unicode::utf8::decode_char_at(value, i);
+            std::unicode::utf8::append_char(&out, std::unicode::to_upper(d.0));
             int step = d.1;
             if (step <= 0) {
                 step = 1;
@@ -158,8 +158,8 @@ std::string to_title(std::string value) {
     std::List<uchar> out = std::List<uchar>::new();
     int i = 0;
     while (i < value.length) {
-        auto d = std::unicode::utf8::decode_rune_at(value, i);
-        std::unicode::utf8::append_rune(&out, std::unicode::to_title(d.0));
+        auto d = std::unicode::utf8::decode_char_at(value, i);
+        std::unicode::utf8::append_char(&out, std::unicode::to_title(d.0));
         int step = d.1;
         if (step <= 0) {
             step = 1;
@@ -206,31 +206,31 @@ std::string repeat(std::string value, int count) {
     return std::binary::from_bytes(out);
 }
 
-/// Left-pad `value` using `pad_char` until its rune count reaches at least `width`.
+/// Left-pad `value` using `pad_char` until its char count reaches at least `width`.
 std::string pad_left(std::string value, int width, char pad_char) {
-    int current = rune_count(value);
+    int current = char_count(value);
     if (current >= width) {
         return value;
     }
-    return repeat(from_rune(pad_char), width - current) + value;
+    return repeat(from_char(pad_char), width - current) + value;
 }
 
-/// Right-pad `value` using `pad_char` until its rune count reaches at least `width`.
+/// Right-pad `value` using `pad_char` until its char count reaches at least `width`.
 std::string pad_right(std::string value, int width, char pad_char) {
-    int current = rune_count(value);
+    int current = char_count(value);
     if (current >= width) {
         return value;
     }
-    return value + repeat(from_rune(pad_char), width - current);
+    return value + repeat(from_char(pad_char), width - current);
 }
 
-/// Return a new string with the Unicode runes of `value` in reverse order.
+/// Return a new string with the Unicode chars of `value` in reverse order.
 std::string reverse(std::string value) {
-    char[] runes = to_runes(value);
+    char[] chars = to_chars(value);
     std::List<uchar> out = std::List<uchar>::new();
-    int i = runes.length - 1;
+    int i = chars.length - 1;
     while (i >= 0) {
-        std::unicode::utf8::append_rune(&out, runes[i]);
+        std::unicode::utf8::append_char(&out, chars[i]);
         i -= 1;
     }
     return std::binary::from_bytes(as_slice(&out));

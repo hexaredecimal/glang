@@ -3,10 +3,10 @@ import std.container.list;
 import std.unicode.utf8.types;
 import std.unicode.utf8.decode;
 
-/// Encode `r` into `dst` (which must have length >= `rune_len(r)`) and return bytes written.
+/// Encode `r` into `dst` (which must have length >= `char_len(r)`) and return bytes written.
 ///
-/// Invalid runes encode as `U+FFFD`.
-int std::unicode::utf8::encode_rune(uchar[] dst, char r) {
+/// Invalid chars encode as `U+FFFD`.
+int std::unicode::utf8::encode_char(uchar[] dst, char r) {
     int code = r as int;
     if (code < 0 || (code >= 55296 && code <= 57343) || code > 1114111) {
         code = 65533;
@@ -34,7 +34,7 @@ int std::unicode::utf8::encode_rune(uchar[] dst, char r) {
 }
 
 /// Append the UTF-8 encoding of `r` to dynamic byte list `dst`.
-void std::unicode::utf8::append_rune(std::List<uchar>* dst, char r) {
+void std::unicode::utf8::append_char(std::List<uchar>* dst, char r) {
     int code = r as int;
     if (code < 0 || (code >= 55296 && code <= 57343) || code > 1114111) {
         code = 65533;
@@ -60,8 +60,8 @@ void std::unicode::utf8::append_rune(std::List<uchar>* dst, char r) {
     push(dst, (128 | (code & 63)) as uchar);
 }
 
-/// Report whether `p` begins with a full UTF-8 encoding of a rune.
-bool std::unicode::utf8::full_rune(uchar[] p) {
+/// Report whether `p` begins with a full UTF-8 encoding of a char.
+bool std::unicode::utf8::full_char(uchar[] p) {
     int n = p.length;
     if (n == 0) {
         return false;
@@ -123,8 +123,8 @@ bool std::unicode::utf8::full_rune(uchar[] p) {
     return true;
 }
 
-/// Report whether `s` begins with a full UTF-8 encoding of a rune.
-bool std::unicode::utf8::full_rune_in_string(std::string s) {
+/// Report whether `s` begins with a full UTF-8 encoding of a char.
+bool std::unicode::utf8::full_char_in_string(std::string s) {
     int n = s.length;
     if (n == 0) {
         return false;
@@ -177,10 +177,10 @@ bool std::unicode::utf8::full_rune_in_string(std::string s) {
     return true;
 }
 
-/// Count the number of runes in byte slice view `p`.
+/// Count the number of chars in byte slice view `p`.
 ///
-/// Invalid sequences are counted as single-byte runes of `U+FFFD`.
-int std::unicode::utf8::rune_count(uchar[] p) {
+/// Invalid sequences are counted as single-byte chars of `U+FFFD`.
+int std::unicode::utf8::char_count(uchar[] p) {
     int np = p.length;
     int n = 0;
     int i = 0;
@@ -191,14 +191,14 @@ int std::unicode::utf8::rune_count(uchar[] p) {
             i += 1;
             continue;
         }
-        auto d = std::unicode::utf8::decode_rune(p[i..np]);
+        auto d = std::unicode::utf8::decode_char(p[i..np]);
         i += d.1;
     }
     return n;
 }
 
-/// Count the number of runes in `s`.
-int std::unicode::utf8::rune_count_in_string(std::string s) {
+/// Count the number of chars in `s`.
+int std::unicode::utf8::char_count_in_string(std::string s) {
     int ns = s.length;
     int n = 0;
     int i = 0;
@@ -209,13 +209,13 @@ int std::unicode::utf8::rune_count_in_string(std::string s) {
             i += 1;
             continue;
         }
-        auto d = std::unicode::utf8::decode_rune_at(s, i);
+        auto d = std::unicode::utf8::decode_char_at(s, i);
         i += d.1;
     }
     return n;
 }
 
-/// Report whether `p` consists entirely of valid UTF-8 encoded runes.
+/// Report whether `p` consists entirely of valid UTF-8 encoded chars.
 bool std::unicode::utf8::valid(uchar[] p) {
     int n = p.length;
     int i = 0;
@@ -225,7 +225,7 @@ bool std::unicode::utf8::valid(uchar[] p) {
             i += 1;
             continue;
         }
-        auto d = std::unicode::utf8::decode_rune(p[i..n]);
+        auto d = std::unicode::utf8::decode_char(p[i..n]);
         if (d.1 == 1) {
             return false;
         }
@@ -234,7 +234,7 @@ bool std::unicode::utf8::valid(uchar[] p) {
     return true;
 }
 
-/// Report whether `s` consists entirely of valid UTF-8 encoded runes.
+/// Report whether `s` consists entirely of valid UTF-8 encoded chars.
 bool std::unicode::utf8::valid_string(std::string s) {
     int n = s.length;
     int i = 0;
@@ -244,7 +244,7 @@ bool std::unicode::utf8::valid_string(std::string s) {
             i += 1;
             continue;
         }
-        auto d = std::unicode::utf8::decode_rune_at(s, i);
+        auto d = std::unicode::utf8::decode_char_at(s, i);
         if (d.1 == 1) {
             return false;
         }

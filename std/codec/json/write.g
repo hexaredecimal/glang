@@ -1,4 +1,5 @@
 import std.prelude;
+import std.low;
 import std.option;
 import std.result;
 import std.binary;
@@ -80,11 +81,10 @@ void write_json_value(std::List<uchar>* out, std::codec::json::JsonValue val, st
     std::Option<double> num_opt = std::codec::json::as_number(val);
     if (is_some(num_opt)) {
         double num = unwrap_option(num_opt);
-        if (num != num) {
-            write_str_bytes(out, "null");
-        } else {
-            write_str_bytes(out, std::convert::format_float(num));
-        }
+        std::string s = std::low::asm<std::string>(
+            "func() string {\n  if math.IsNaN(num) || math.IsInf(num, 0) { return \"null\" }\n  if num == 0 { return \"0\" }\n  if num >= -9007199254740992.0 && num <= 9007199254740992.0 && math.Trunc(num) == num {\n    return strconv.FormatInt(int64(num), 10)\n  }\n  return strconv.FormatFloat(num, 'g', -1, 64)\n}()"
+        );
+        write_str_bytes(out, s);
         return;
     }
     std::Option<std::string> str_opt = std::codec::json::as_string(val);
@@ -169,3 +169,15 @@ std::string std::codec::json::stringify_pretty(std::codec::json::JsonValue val, 
     write_json_value(&out, val, indent, 0);
     return std::binary::from_bytes(as_slice(&out));
 }
+
+/// Serialize `self` to compact JSON text.
+std::string std::codec::json::JsonValue::to_json_string(std::codec::json::JsonValue self) =>
+    std::codec::json::stringify(self);
+
+/// Serialize `self` to pretty-printed JSON text using 2-space indentation.
+std::string std::codec::json::JsonValue::to_pretty_json(std::codec::json::JsonValue self) =>
+    std::codec::json::stringify_pretty(self, "  ");
+
+/// Serialize `self` to pretty-printed JSON text using `indent`.
+std::string std::codec::json::JsonValue::to_pretty_json(std::codec::json::JsonValue self, std::string indent) =>
+    std::codec::json::stringify_pretty(self, indent);

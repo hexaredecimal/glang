@@ -89,10 +89,10 @@ int write_string(std::binary::Buffer* self, std::string s) {
 }
 
 /// Append the UTF-8 encoding of `r` to the buffer and return the number of bytes written.
-int write_rune(std::binary::Buffer* self, char r) {
+int write_char(std::binary::Buffer* self, char r) {
     compact_if_empty(self);
     int prev = length(&self.buf);
-    std::unicode::utf8::append_rune(&self.buf, r);
+    std::unicode::utf8::append_char(&self.buf, r);
     return length(&self.buf) - prev;
 }
 
@@ -107,13 +107,13 @@ std::Option<uchar> read_byte(std::binary::Buffer* self) {
     return some(c);
 }
 
-/// Read and decode the next UTF-8 rune from the buffer, or `None` at EOF.
-std::Option<(char, int)> read_rune(std::binary::Buffer* self) {
+/// Read and decode the next UTF-8 char from the buffer, or `None` at EOF.
+std::Option<(char, int)> read_char(std::binary::Buffer* self) {
     if (is_empty(self)) {
         reset(self);
         return none<(char, int)>();
     }
-    auto d = std::unicode::utf8::decode_rune(self.buf.items[self.off..length(&self.buf)]);
+    auto d = std::unicode::utf8::decode_char(self.buf.items[self.off..length(&self.buf)]);
     self.off += d.1;
     return some(d);
 }

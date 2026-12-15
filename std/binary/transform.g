@@ -21,7 +21,7 @@ uchar[][] std::binary::split_n(uchar[] s, uchar[] sep, int n) {
                 push(&parts, s[i..s.length]);
                 return as_slice(&parts);
             }
-            auto d = std::unicode::utf8::decode_rune(s[i..s.length]);
+            auto d = std::unicode::utf8::decode_char(s[i..s.length]);
             int step = d.1;
             if (step <= 0) {
                 step = 1;
@@ -94,7 +94,7 @@ uchar[] std::binary::replace(uchar[] s, uchar[] old_b, uchar[] new_b, int n) {
             if (i >= s.length) {
                 break;
             }
-            auto d = std::unicode::utf8::decode_rune(s[i..s.length]);
+            auto d = std::unicode::utf8::decode_char(s[i..s.length]);
             int step = d.1;
             if (step <= 0) {
                 step = 1;
@@ -128,11 +128,11 @@ uchar[] std::binary::replace(uchar[] s, uchar[] old_b, uchar[] new_b, int n) {
 uchar[] std::binary::replace_all(uchar[] s, uchar[] old_b, uchar[] new_b) =>
     std::binary::replace(s, old_b, new_b, -1);
 
-/// Strip leading UTF-8 runes satisfying `pred`.
+/// Strip leading UTF-8 chars satisfying `pred`.
 uchar[] std::binary::trim_left_func(uchar[] s, bool (*pred)(char)) {
     int i = 0;
     while (i < s.length) {
-        auto d = std::unicode::utf8::decode_rune(s[i..s.length]);
+        auto d = std::unicode::utf8::decode_char(s[i..s.length]);
         if (!pred(d.0)) {
             break;
         }
@@ -141,11 +141,11 @@ uchar[] std::binary::trim_left_func(uchar[] s, bool (*pred)(char)) {
     return s[i..s.length];
 }
 
-/// Strip trailing UTF-8 runes satisfying `pred`.
+/// Strip trailing UTF-8 chars satisfying `pred`.
 uchar[] std::binary::trim_right_func(uchar[] s, bool (*pred)(char)) {
     int end = s.length;
     while (end > 0) {
-        auto d = std::unicode::utf8::decode_last_rune(s[0..end]);
+        auto d = std::unicode::utf8::decode_last_char(s[0..end]);
         if (!pred(d.0)) {
             break;
         }
@@ -154,7 +154,7 @@ uchar[] std::binary::trim_right_func(uchar[] s, bool (*pred)(char)) {
     return s[0..end];
 }
 
-/// Strip leading and trailing UTF-8 runes satisfying `pred`.
+/// Strip leading and trailing UTF-8 chars satisfying `pred`.
 uchar[] std::binary::trim_func(uchar[] s, bool (*pred)(char)) =>
     std::binary::trim_right_func(std::binary::trim_left_func(s, pred), pred);
 
@@ -169,7 +169,7 @@ uchar[] std::binary::trim_space(uchar[] s) {
             }
             start += 1;
         } else {
-            auto d = std::unicode::utf8::decode_rune(s[start..s.length]);
+            auto d = std::unicode::utf8::decode_char(s[start..s.length]);
             if (!std::unicode::is_space(d.0)) {
                 break;
             }
@@ -185,7 +185,7 @@ uchar[] std::binary::trim_space(uchar[] s) {
             }
             end -= 1;
         } else {
-            auto d = std::unicode::utf8::decode_last_rune(s[start..end]);
+            auto d = std::unicode::utf8::decode_last_char(s[start..end]);
             if (!std::unicode::is_space(d.0)) {
                 break;
             }

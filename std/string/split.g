@@ -21,7 +21,7 @@ std::string[] split_n(std::string value, std::string separator, int n) {
                 push(&result, value[i..value.length]);
                 return as_slice(&result);
             }
-            auto d = std::unicode::utf8::decode_rune_at(value, i);
+            auto d = std::unicode::utf8::decode_char_at(value, i);
             int step = d.1;
             if (step <= 0) {
                 step = 1;
@@ -74,7 +74,7 @@ std::string[] fields(std::string value) {
                 }
                 i += 1;
             } else {
-                auto d = std::unicode::utf8::decode_rune_at(value, i);
+                auto d = std::unicode::utf8::decode_char_at(value, i);
                 if (!std::unicode::is_space(d.0)) {
                     break;
                 }
@@ -93,7 +93,7 @@ std::string[] fields(std::string value) {
                 }
                 i += 1;
             } else {
-                auto d = std::unicode::utf8::decode_rune_at(value, i);
+                auto d = std::unicode::utf8::decode_char_at(value, i);
                 if (std::unicode::is_space(d.0)) {
                     break;
                 }

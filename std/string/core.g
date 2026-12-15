@@ -23,7 +23,7 @@ void `+=`(std::string* self, std::string suffix) {
 /// Return the number of bytes in `value`.
 ///
 /// For UTF-8 text this is not necessarily the number of characters; use
-/// `rune_count` or `std.iter` to count or iterate Unicode code points.
+/// `char_count` or `std.iter` to count or iterate Unicode code points.
 int length(std::string value) =>
     value.length;
 
@@ -32,8 +32,8 @@ int len(std::string value) =>
     value.length;
 
 /// Return the number of UTF-8 Unicode code points in `value`.
-int rune_count(std::string value) =>
-    std::unicode::utf8::rune_count_in_string(value);
+int char_count(std::string value) =>
+    std::unicode::utf8::char_count_in_string(value);
 
 /// Report whether `value` contains no bytes.
 bool is_empty(std::string value) =>
@@ -76,23 +76,23 @@ std::Option<uchar> byte_at(std::string value, int index) {
     return some(value[index]);
 }
 
-/// Return the UTF-8 encoded width in bytes of the rune starting at byte `offset`.
-int rune_size(std::string value, int offset) =>
-    std::unicode::utf8::decode_rune_at(value, offset).1;
+/// Return the UTF-8 encoded width in bytes of the char starting at byte `offset`.
+int char_size(std::string value, int offset) =>
+    std::unicode::utf8::decode_char_at(value, offset).1;
 
-/// Return the code point of the UTF-8 rune starting at byte `offset`.
-char rune_value(std::string value, int offset) =>
-    std::unicode::utf8::decode_rune_at(value, offset).0;
+/// Return the code point of the UTF-8 char starting at byte `offset`.
+char char_value(std::string value, int offset) =>
+    std::unicode::utf8::decode_char_at(value, offset).0;
 
-/// Return the `index`-th Unicode rune in `value`, or `None` when out of bounds.
-std::Option<char> rune_at(std::string value, int index) {
+/// Return the `index`-th Unicode char in `value`, or `None` when out of bounds.
+std::Option<char> char_at(std::string value, int index) {
     if (index < 0) {
         return none<char>();
     }
     int pos = 0;
     int count = 0;
     while (pos < value.length) {
-        auto d = std::unicode::utf8::decode_rune_at(value, pos);
+        auto d = std::unicode::utf8::decode_char_at(value, pos);
         if (count == index) {
             return some(d.0);
         }
@@ -114,34 +114,34 @@ std::string from_bytes(uchar[] data) =>
 uchar[] to_bytes(std::string value) =>
     std::binary::to_bytes(value);
 
-/// Encode a single Unicode rune `r` as a UTF-8 `std::string`.
-std::string from_rune(char r) {
+/// Encode a single Unicode char `r` as a UTF-8 `std::string`.
+std::string from_char(char r) {
     std::List<uchar> buf = std::List<uchar>::new();
-    std::unicode::utf8::append_rune(&buf, r);
+    std::unicode::utf8::append_char(&buf, r);
     return std::binary::from_bytes(as_slice(&buf));
 }
 
-/// Encode a slice view of Unicode runes into a UTF-8 `std::string`.
-std::string from_runes(char[] runes) {
+/// Encode a slice view of Unicode chars into a UTF-8 `std::string`.
+std::string from_chars(char[] chars) {
     std::List<uchar> buf = std::List<uchar>::new();
-    for (int i = 0; i < runes.length; i += 1) {
-        std::unicode::utf8::append_rune(&buf, runes[i]);
+    for (int i = 0; i < chars.length; i += 1) {
+        std::unicode::utf8::append_char(&buf, chars[i]);
     }
     return std::binary::from_bytes(as_slice(&buf));
 }
 
 /// Decode `value` into a slice of Unicode code points (`char[]`).
-char[] to_runes(std::string value) {
-    std::List<char> runes = std::List<char>::new();
+char[] to_chars(std::string value) {
+    std::List<char> chars = std::List<char>::new();
     int pos = 0;
     while (pos < value.length) {
         int b0 = value[pos] as int;
         if (b0 < 128) {
-            push(&runes, b0 as char);
+            push(&chars, b0 as char);
             pos += 1;
         } else {
-            auto d = std::unicode::utf8::decode_rune_at(value, pos);
-            push(&runes, d.0);
+            auto d = std::unicode::utf8::decode_char_at(value, pos);
+            push(&chars, d.0);
             int step = d.1;
             if (step <= 0) {
                 step = 1;
@@ -149,11 +149,11 @@ char[] to_runes(std::string value) {
             pos += step;
         }
     }
-    return as_slice(&runes);
+    return as_slice(&chars);
 }
 
 /// Iterate the Unicode code points of `value`.
 ///
 /// The returned iterator yields `char` values (Unicode code points) rather than raw bytes.
 std::Iterator<char> iter(std::string value) =>
-    iter(to_runes(value));
+    iter(to_chars(value));

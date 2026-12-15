@@ -69,8 +69,8 @@ std::Result<std::string> parse_json_string(std::codec::json::Parser* p) {
                 push_back(&out, b as uchar);
                 p.pos += 1;
             } else {
-                auto d = std::unicode::utf8::decode_rune_at(p.input, p.pos);
-                std::unicode::utf8::append_rune(&out, d.0);
+                auto d = std::unicode::utf8::decode_char_at(p.input, p.pos);
+                std::unicode::utf8::append_char(&out, d.0);
                 p.pos += d.1;
             }
             continue;
@@ -104,18 +104,18 @@ std::Result<std::string> parse_json_string(std::codec::json::Parser* p) {
                     if (low >= 56320 && low <= 57343) {
                         p.pos += 6;
                         int combined = 65536 + (((cp - 55296) << 10) | (low - 56320));
-                        std::unicode::utf8::append_rune(&out, combined as char);
+                        std::unicode::utf8::append_char(&out, combined as char);
                         continue;
                     }
                 }
-                std::unicode::utf8::append_rune(&out, std::unicode::utf8::rune_error());
+                std::unicode::utf8::append_char(&out, std::unicode::utf8::char_error());
                 continue;
             }
             if (cp >= 56320 && cp <= 57343) {
-                std::unicode::utf8::append_rune(&out, std::unicode::utf8::rune_error());
+                std::unicode::utf8::append_char(&out, std::unicode::utf8::char_error());
                 continue;
             }
-            std::unicode::utf8::append_rune(&out, cp as char);
+            std::unicode::utf8::append_char(&out, cp as char);
             continue;
         }
         return err<std::string>("codec::json: invalid escape sequence");

@@ -21,7 +21,7 @@ uchar lower_hex_char(int nibble) {
     return (97 + nibble - 10) as uchar;
 }
 
-void append_quoted_rune(std::List<uchar>* out, char r, bool ascii_only, uchar quote_byte) {
+void append_quoted_char(std::List<uchar>* out, char r, bool ascii_only, uchar quote_byte) {
     int code = r as int;
     if (r == (quote_byte as char) || code == 92) {
         push(out, 92 as uchar);
@@ -68,7 +68,7 @@ void append_quoted_rune(std::List<uchar>* out, char r, bool ascii_only, uchar qu
         printable = false;
     }
     if (printable) {
-        std::unicode::utf8::append_rune(out, r);
+        std::unicode::utf8::append_char(out, r);
         return;
     }
     if (code < 256) {
@@ -103,11 +103,11 @@ std::string quote_with(std::string s, bool ascii_only) {
     while (pos < s.length) {
         int b0 = s[pos] as int;
         if (b0 < 128) {
-            append_quoted_rune(&out, b0 as char, ascii_only, 34 as uchar);
+            append_quoted_char(&out, b0 as char, ascii_only, 34 as uchar);
             pos += 1;
             continue;
         }
-        auto d = std::unicode::utf8::decode_rune_at(s, pos);
+        auto d = std::unicode::utf8::decode_char_at(s, pos);
         if (d.1 == 1) {
             push(&out, 92 as uchar);
             push(&out, 120 as uchar);
@@ -116,7 +116,7 @@ std::string quote_with(std::string s, bool ascii_only) {
             pos += 1;
             continue;
         }
-        append_quoted_rune(&out, d.0, ascii_only, 34 as uchar);
+        append_quoted_char(&out, d.0, ascii_only, 34 as uchar);
         pos += d.1;
     }
     push(&out, 34 as uchar);
@@ -132,10 +132,10 @@ std::string std::convert::quote_ascii(std::string s) =>
     quote_with(s, true);
 
 /// Return a single-quoted character literal representing `r`.
-std::string std::convert::quote_rune(char r) {
+std::string std::convert::quote_char(char r) {
     std::List<uchar> out = std::List<uchar>::new();
     push(&out, 39 as uchar);
-    append_quoted_rune(&out, r, false, 39 as uchar);
+    append_quoted_char(&out, r, false, 39 as uchar);
     push(&out, 39 as uchar);
     return std::binary::from_bytes(as_slice(&out));
 }
@@ -187,8 +187,8 @@ std::Result<std::string> std::convert::unquote(std::string s) {
                 push(&out, b as uchar);
                 i += 1;
             } else {
-                auto d = std::unicode::utf8::decode_rune_at(s, i);
-                std::unicode::utf8::append_rune(&out, d.0);
+                auto d = std::unicode::utf8::decode_char_at(s, i);
+                std::unicode::utf8::append_char(&out, d.0);
                 i += d.1;
             }
             continue;
@@ -240,10 +240,10 @@ std::Result<std::string> std::convert::unquote(std::string s) {
                 cp = (cp << 4) | h;
             }
             char r = cp as char;
-            if (!std::unicode::utf8::valid_rune(r)) {
+            if (!std::unicode::utf8::valid_char(r)) {
                 return err<std::string>("convert::unquote: invalid Unicode code point");
             }
-            std::unicode::utf8::append_rune(&out, r);
+            std::unicode::utf8::append_char(&out, r);
             i += count;
             continue;
         }
@@ -270,8 +270,8 @@ std::Result<std::string> std::convert::unquote(std::string s) {
     }
 
     if (q == '\'') {
-        if (std::unicode::utf8::rune_count(as_slice(&out)) != 1) {
-            return err<std::string>("convert::unquote: single-quoted literal must contain one rune");
+        if (std::unicode::utf8::char_count(as_slice(&out)) != 1) {
+            return err<std::string>("convert::unquote: single-quoted literal must contain one char");
         }
     }
     return ok(std::binary::from_bytes(as_slice(&out)));
