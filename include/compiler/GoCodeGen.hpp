@@ -32,6 +32,11 @@ class GoCodeGen {
   std::string structDecl(std::shared_ptr<StructDeclAST> value);
   std::string unionDecl(std::shared_ptr<UnionDeclAST> value);
   std::string switchExpression(std::shared_ptr<SwitchExprAST> value);
+  std::string emitPatternCheck(const PatternPtr& pat,
+                               const std::string& valExpr,
+                               TypePtr valType,
+                               const std::string& onMatch);
+  std::string truthyCondition(ExprPtr value);
   std::string convert(ExprPtr value, TypePtr target);
   std::string indent(int level) const;
   void error(const Location& location, const std::string& message);

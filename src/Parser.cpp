@@ -1154,9 +1154,9 @@ StmtPtr Parser::parseVarDeclStmt(bool isConst, bool isStatic) {
           variables.push_back(id.lexeme);
       }
       consume(TokenKind::RParen, "Expected ')' after variable listing");
-      consume(TokenKind::Assign, "Expected '=' after structual binding variable listing");
+      consume(TokenKind::Assign, "Expected '=' after structural binding variable listing");
       auto initExpr = parseExpression();
-      consume(TokenKind::Semicolon, "Expected ';' declaration");
+      match(TokenKind::Semicolon);
       auto varDecl = std::make_shared<StructuralBindingStmtAST>(loc, variables, typeAst,
                                                                 initExpr, effectiveConst, isStatic);
       varDecl->doc = doc;
@@ -1262,21 +1262,51 @@ StmtPtr Parser::parseForStmt() {
   if (isRangeFor) {
     TypeASTPtr typeAst = nullptr;
     std::string elementName;
+    std::vector<std::string> bindingNames;
+    bool bindingIsConst = false;
 
-    if (check(TokenKind::KwAuto)) {
-      advance();
-      while (match(TokenKind::Ampersand) || match(TokenKind::Star)) {}
-      Token idTok = consume(TokenKind::Identifier,
-                            "Expected identifier after 'auto' in range-for loop");
-      elementName = idTok.lexeme;
-    } else if (check(TokenKind::Identifier) &&
-               peekNext().kind == TokenKind::Colon) {
-      elementName = advance().lexeme;
-    } else {
-      typeAst = parseType();
-      Token idTok = consume(TokenKind::Identifier,
-                            "Expected variable name after type in range-for loop");
-      elementName = idTok.lexeme;
+    {
+      size_t savedPos = m_current;
+      bool isConstLoop = match(TokenKind::KwConst);
+      if (match(TokenKind::KwAuto) && check(TokenKind::LParen)) {
+        advance();
+        Token idTok = consume(
+            TokenKind::Identifier,
+            "Expected an identifier in structured binding range-for loop");
+        bindingNames.push_back(idTok.lexeme);
+        while (match(TokenKind::Comma)) {
+          if (check(TokenKind::RParen)) break;
+          idTok = consume(
+              TokenKind::Identifier,
+              "Expected an identifier in structured binding range-for loop");
+          bindingNames.push_back(idTok.lexeme);
+        }
+        consume(TokenKind::RParen,
+                "Expected ')' after structured binding list");
+        bindingIsConst = isConstLoop;
+        elementName = "__glang_sb_iter_" + std::to_string(loc.line) + "_" +
+                      std::to_string(loc.column);
+      } else {
+        m_current = savedPos;
+      }
+    }
+
+    if (bindingNames.empty()) {
+      if (check(TokenKind::KwAuto)) {
+        advance();
+        while (match(TokenKind::Ampersand) || match(TokenKind::Star)) {}
+        Token idTok = consume(TokenKind::Identifier,
+                              "Expected identifier after 'auto' in range-for loop");
+        elementName = idTok.lexeme;
+      } else if (check(TokenKind::Identifier) &&
+                 peekNext().kind == TokenKind::Colon) {
+        elementName = advance().lexeme;
+      } else {
+        typeAst = parseType();
+        Token idTok = consume(TokenKind::Identifier,
+                              "Expected variable name after type in range-for loop");
+        elementName = idTok.lexeme;
+      }
     }
 
     consume(TokenKind::Colon, "Expected ':' in range-for loop");
@@ -1284,6 +1314,31 @@ StmtPtr Parser::parseForStmt() {
     ExprPtr iterable = parseExpression();
     consume(TokenKind::RParen, "Expected ')' after range-for iterable");
     StmtPtr body = parseStatement();
+
+    if (!bindingNames.empty()) {
+      auto autoTypeAst = std::make_shared<TypeASTNode>(loc, "auto");
+      autoTypeAst->isConst = bindingIsConst;
+      auto elemRef = std::make_shared<IdentifierExprAST>(loc, elementName);
+      auto sbStmt = std::make_shared<StructuralBindingStmtAST>(
+          loc, std::move(bindingNames), autoTypeAst, elemRef, bindingIsConst,
+          false);
+      std::vector<StmtPtr> stmts;
+      stmts.push_back(sbStmt);
+      if (auto es = std::dynamic_pointer_cast<ExprStmtAST>(body)) {
+        if (auto blk = std::dynamic_pointer_cast<BlockExprAST>(es->expr)) {
+          for (const auto& s : blk->statements) {
+            stmts.push_back(s);
+          }
+        } else {
+          stmts.push_back(body);
+        }
+      } else if (body) {
+        stmts.push_back(body);
+      }
+      auto wrappedBlock = std::make_shared<BlockExprAST>(loc, std::move(stmts));
+      body = std::make_shared<ExprStmtAST>(loc, wrappedBlock);
+    }
+
     return std::make_shared<ForEachStmtAST>(loc, typeAst, elementName, iterable,
                                             body);
   }
@@ -1450,9 +1505,24 @@ ExprPtr Parser::parseEquality() {
 }
 
 ExprPtr Parser::parseRelational() {
-  ExprPtr expr = parseShift();
+  ExprPtr expr = parseRange();
   while (check(TokenKind::Less) || check(TokenKind::LessEqual) ||
          check(TokenKind::Greater) || check(TokenKind::GreaterEqual)) {
+    Token opTok = advance();
+    ExprPtr right = parseRange();
+    expr =
+        std::make_shared<BinaryExprAST>(opTok.loc, opTok.lexeme, expr, right);
+  }
+  return expr;
+}
+
+ExprPtr Parser::parseRange() {
+  ExprPtr expr = parseShift();
+  while (check(TokenKind::DotDot) && peekNext().kind != TokenKind::RBracket &&
+         peekNext().kind != TokenKind::Arrow &&
+         peekNext().kind != TokenKind::Comma &&
+         peekNext().kind != TokenKind::RBrace &&
+         peekNext().kind != TokenKind::RParen) {
     Token opTok = advance();
     ExprPtr right = parseShift();
     expr =
@@ -2041,7 +2111,78 @@ ExprPtr Parser::parsePrimary() {
 ExprPtr Parser::parseIfExpression() {
   Location loc = previous().loc;  // after 'if'
   consume(TokenKind::LParen, "Expected '(' after 'if'");
-  ExprPtr cond = parseExpression();
+
+  StmtPtr initDecl = nullptr;
+  ExprPtr cond = nullptr;
+
+  // Support if-declarations:
+  //   if (auto foo = expr) { ... }
+  //   if (Foo* foo = expr) { ... }
+  //   if (const auto foo = expr; foo != nullptr) { ... }
+  //   if (auto (a, b) = expr; cond) { ... }
+  {
+    size_t savedPos = m_current;
+    size_t savedErrs = m_errors.size();
+    Location declLoc = peek().loc;
+    bool isConst = match(TokenKind::KwConst);
+    TypeASTPtr declType = nullptr;
+    bool typeOk = false;
+    bool matchedAuto = false;
+    if (match(TokenKind::KwAuto)) {
+      typeOk = true;
+      matchedAuto = true;
+    } else {
+      declType = parseType();
+      typeOk = (declType != nullptr && m_errors.size() == savedErrs);
+    }
+
+    if (matchedAuto && check(TokenKind::LParen)) {
+      advance();
+      std::vector<std::string> variables;
+      Token idTok = consume(
+          TokenKind::Identifier,
+          "Expected an identifier for a variable name in structured binding");
+      variables.push_back(idTok.lexeme);
+      while (match(TokenKind::Comma)) {
+        if (check(TokenKind::RParen)) break;
+        idTok = consume(
+            TokenKind::Identifier,
+            "Expected an identifier for a variable name in structured binding");
+        variables.push_back(idTok.lexeme);
+      }
+      consume(TokenKind::RParen, "Expected ')' after variable listing");
+      consume(TokenKind::Assign,
+              "Expected '=' after structural binding variable listing");
+      ExprPtr initExpr = parseExpression();
+      auto autoTypeAst = std::make_shared<TypeASTNode>(declLoc, "auto");
+      autoTypeAst->isConst = isConst;
+      initDecl = std::make_shared<StructuralBindingStmtAST>(
+          declLoc, std::move(variables), autoTypeAst, initExpr, isConst, false);
+      consume(TokenKind::Semicolon,
+              "Expected ';' and condition after structural binding in 'if'");
+      cond = parseExpression();
+    } else if (typeOk && check(TokenKind::Identifier) &&
+               peekNext().kind == TokenKind::Assign) {
+      Token nameTok = advance();
+      advance();  // consume '='
+      ExprPtr initExpr = parseExpression();
+      initDecl = std::make_shared<VarDeclStmtAST>(
+          declLoc, nameTok.lexeme, declType, initExpr, isConst, false);
+      if (match(TokenKind::Semicolon)) {
+        cond = parseExpression();
+      } else {
+        cond = std::make_shared<IdentifierExprAST>(nameTok.loc, nameTok.lexeme);
+      }
+    } else {
+      m_current = savedPos;
+      m_errors.resize(savedErrs);
+    }
+  }
+
+  if (!initDecl) {
+    cond = parseExpression();
+  }
+
   consume(TokenKind::RParen, "Expected ')' after condition");
 
   ExprPtr thenB = parseExpression();
@@ -2056,7 +2197,175 @@ ExprPtr Parser::parseIfExpression() {
     elseB = parseExpression();
   }
 
-  return std::make_shared<IfExprAST>(loc, cond, thenB, elseB);
+  return std::make_shared<IfExprAST>(loc, cond, thenB, elseB, initDecl);
+}
+
+PatternPtr Parser::parsePattern(bool isTopLevel) {
+  auto isPatternTerminator = [](TokenKind k) {
+    return k == TokenKind::Arrow || k == TokenKind::Comma ||
+           k == TokenKind::RBrace || k == TokenKind::RBracket ||
+           k == TokenKind::RParen;
+  };
+  auto isBuiltinPrimitiveName = [](const std::string& n) {
+    return n == "void" || n == "bool" || n == "char" || n == "uchar" ||
+           n == "short" || n == "ushort" || n == "int" || n == "uint" ||
+           n == "long" || n == "ulong" || n == "float" || n == "double" ||
+           n == "auto";
+  };
+
+  Location loc = peek().loc;
+
+  // 1. Wildcard `_`
+  if (check(TokenKind::Identifier) && peek().lexeme == "_" &&
+      isPatternTerminator(peekNext().kind)) {
+    advance();
+    auto pat = std::make_shared<PatternAST>();
+    pat->loc = loc;
+    pat->kind = PatternKind::Wildcard;
+    return pat;
+  }
+
+  // 2. Array / slice pattern: `[]`, `[1, 2, 3, a, 5]`, `[first, ...rest]`
+  if (match(TokenKind::LBracket)) {
+    auto pat = std::make_shared<PatternAST>();
+    pat->loc = loc;
+    pat->kind = PatternKind::Array;
+    while (!isAtEnd() && !check(TokenKind::RBracket)) {
+      if (match(TokenKind::DotDotDot) || match(TokenKind::DotDot)) {
+        pat->hasRest = true;
+        if (check(TokenKind::Identifier)) {
+          std::string restName = advance().lexeme;
+          if (restName != "_") {
+            pat->restBindingName = restName;
+          }
+        }
+        match(TokenKind::Comma);
+        break;
+      }
+      pat->elements.push_back(parsePattern(false));
+      if (!match(TokenKind::Comma)) break;
+    }
+    consume(TokenKind::RBracket, "Expected ']' after array pattern");
+    return pat;
+  }
+
+  // 3. Tuple pattern: `(p1, p2, ...)`
+  if (check(TokenKind::LParen)) {
+    size_t savedPos = m_current;
+    size_t savedErrs = m_errors.size();
+    advance();  // consume '('
+    std::vector<PatternPtr> elems;
+    bool hasComma = false;
+    while (!isAtEnd() && !check(TokenKind::RParen)) {
+      elems.push_back(parsePattern(false));
+      if (match(TokenKind::Comma)) {
+        hasComma = true;
+      } else {
+        break;
+      }
+    }
+    if (m_errors.size() == savedErrs && match(TokenKind::RParen) &&
+        hasComma && elems.size() >= 2 && isPatternTerminator(peek().kind)) {
+      auto pat = std::make_shared<PatternAST>();
+      pat->loc = loc;
+      pat->kind = PatternKind::Tuple;
+      pat->elements = std::move(elems);
+      return pat;
+    }
+    m_current = savedPos;
+    m_errors.resize(savedErrs);
+  }
+
+  // 4. Speculatively parse a type for:
+  //    - Struct destructuring: `FooBar{int a, int b}`, `FooBar{x: 1, y: b}`, `Foo{}`
+  //    - Typed binding: `Foo f`, `int x`, `int* p`
+  //    - Compound/primitive type-only: `int`, `Foo*`, `int[]`, `std::List<int>`
+  {
+    size_t savedPos = m_current;
+    size_t savedErrs = m_errors.size();
+    TypeASTPtr candidateType = parseType();
+    if (candidateType && m_errors.size() == savedErrs) {
+      // 4a. Struct destructuring `Type{...}`
+      if (match(TokenKind::LBrace)) {
+        auto pat = std::make_shared<PatternAST>();
+        pat->loc = loc;
+        pat->kind = PatternKind::Struct;
+        pat->typeAst = candidateType;
+        while (!isAtEnd() && !check(TokenKind::RBrace)) {
+          PatternField field;
+          if (check(TokenKind::Identifier) && peekNext().kind == TokenKind::Colon) {
+            field.fieldName = advance().lexeme;
+            advance();  // consume ':'
+          }
+          field.pattern = parsePattern(false);
+          pat->fields.push_back(std::move(field));
+          if (!match(TokenKind::Comma)) break;
+        }
+        consume(TokenKind::RBrace, "Expected '}' after struct pattern");
+        return pat;
+      }
+
+      // 4b. Typed binding `Type name`
+      if (check(TokenKind::Identifier) && isPatternTerminator(peekNext().kind)) {
+        std::string bName = advance().lexeme;
+        auto pat = std::make_shared<PatternAST>();
+        pat->loc = loc;
+        pat->kind = PatternKind::Binding;
+        pat->typeAst = candidateType;
+        pat->bindingName = bName;
+        return pat;
+      }
+
+      // 4c. Unambiguous type-only pattern (primitive, pointer, slice, array,
+      //     generic, map, function pointer, const-qualified, or tuple type)
+      bool isUnambiguousType =
+          candidateType->isConst || candidateType->isPointer ||
+          candidateType->isSlice || candidateType->isArray ||
+          candidateType->isFunctionType || candidateType->isMap ||
+          candidateType->isTuple || !candidateType->templateArgs.empty() ||
+          isBuiltinPrimitiveName(candidateType->name);
+      if (isUnambiguousType && isPatternTerminator(peek().kind)) {
+        auto pat = std::make_shared<PatternAST>();
+        pat->loc = loc;
+        pat->kind = PatternKind::TypeOnly;
+        pat->typeAst = candidateType;
+        return pat;
+      }
+    }
+    m_current = savedPos;
+    m_errors.resize(savedErrs);
+  }
+
+  // 5. Fallback: expression pattern (literal, constant, enum, bare/scoped
+  //    identifier disambiguated in TypeChecker, or inclusive range `a..b`).
+  ExprPtr expr = parseExpression();
+  if (auto bin = std::dynamic_pointer_cast<BinaryExprAST>(expr)) {
+    if (bin->op == "..") {
+      auto pat = std::make_shared<PatternAST>();
+      pat->loc = loc;
+      pat->kind = PatternKind::Range;
+      pat->expr = bin->left;
+      pat->rangeEnd = bin->right;
+      return pat;
+    }
+  }
+  if (isTopLevel && check(TokenKind::Identifier) &&
+      peekNext().kind == TokenKind::Arrow) {
+    // Legacy untyped binding after expression (e.g. `case Foo x ->` if Foo wasn't caught above)
+    std::string bName = advance().lexeme;
+    auto pat = std::make_shared<PatternAST>();
+    pat->loc = loc;
+    pat->kind = PatternKind::Binding;
+    pat->expr = expr;
+    pat->bindingName = bName;
+    return pat;
+  }
+
+  auto pat = std::make_shared<PatternAST>();
+  pat->loc = loc;
+  pat->kind = PatternKind::Value;
+  pat->expr = expr;
+  return pat;
 }
 
 ExprPtr Parser::parseSwitchExpression() {
@@ -2073,45 +2382,38 @@ ExprPtr Parser::parseSwitchExpression() {
       consume(TokenKind::Arrow, "Expected '->' after 'default'");
       ExprPtr caseBody = parseExpression();
       match(TokenKind::Semicolon);
-      cases.push_back({nullptr, nullptr, nullptr, "", caseBody});
+      SwitchCase sc;
+      sc.body = caseBody;
+      cases.push_back(std::move(sc));
     } else {
       consume(TokenKind::KwCase, "Expected 'case' in switch expression");
       bool savedInSwitch = m_inSwitchPattern;
       m_inSwitchPattern = true;
-      ExprPtr pattern = nullptr;
-      ExprPtr rangeEnd = nullptr;
-      TypeASTPtr patternType = nullptr;
-      std::string bindingName;
-
-      // Check for typed binding pattern `case Type name ->`
-      {
-        size_t savedPos = m_current;
-        size_t savedErrs = m_errors.size();
-        TypeASTPtr candidateType = parseType();
-        if (candidateType && m_errors.size() == savedErrs &&
-            check(TokenKind::Identifier) && peekNext().kind == TokenKind::Arrow) {
-          patternType = candidateType;
-          bindingName = advance().lexeme;
-        } else {
-          m_current = savedPos;
-          m_errors.resize(savedErrs);
-        }
-      }
-
-      if (!patternType) {
-        pattern = parseExpression();
-        if (check(TokenKind::Identifier) && peekNext().kind == TokenKind::Arrow) {
-          bindingName = advance().lexeme;
-        } else if (match(TokenKind::DotDot)) {
-          rangeEnd = parseExpression();
-        }
-      }
-
+      PatternPtr pat = parsePattern(true);
       m_inSwitchPattern = savedInSwitch;
+
       consume(TokenKind::Arrow, "Expected '->' after case pattern");
       ExprPtr caseBody = parseExpression();
       match(TokenKind::Semicolon);
-      cases.push_back({pattern, rangeEnd, patternType, bindingName, caseBody});
+
+      SwitchCase sc;
+      sc.patternAst = pat;
+      sc.body = caseBody;
+      if (pat) {
+        if (pat->kind == PatternKind::Value) {
+          sc.pattern = pat->expr;
+        } else if (pat->kind == PatternKind::Range) {
+          sc.pattern = pat->expr;
+          sc.rangeEnd = pat->rangeEnd;
+        } else if (pat->kind == PatternKind::Binding) {
+          sc.pattern = pat->expr;
+          sc.patternType = pat->typeAst;
+          sc.bindingName = pat->bindingName;
+        } else if (pat->kind == PatternKind::TypeOnly) {
+          sc.patternType = pat->typeAst;
+        }
+      }
+      cases.push_back(std::move(sc));
     }
   }
 

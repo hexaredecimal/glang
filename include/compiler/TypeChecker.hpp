@@ -201,6 +201,11 @@ private:
                         TypePtr expectedType = nullptr);
     TypePtr checkSwitchExpr(std::shared_ptr<SwitchExprAST> expr,
                             TypePtr expectedType = nullptr);
+    void checkPattern(PatternPtr pat, TypePtr scrutineeType, bool isTopLevel,
+                      size_t caseIndex);
+    int findUnionVariantTag(TypePtr unionType, TypePtr candidateType);
+    TypePtr findCommonUnionType(const std::vector<TypePtr>& elemTypes);
+    TypePtr makeStdRangeType();
     TypePtr checkBlockExpr(std::shared_ptr<BlockExprAST> expr,
                            TypePtr expectedType = nullptr);
     TypePtr checkClosureExpr(std::shared_ptr<ClosureExprAST> expr,

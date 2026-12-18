@@ -22,6 +22,11 @@ static bool isStdAnyType(TypePtr type) {
                (u->isPrimitive() && u->name == "std::any"));
 }
 
+static bool isStdRangeType(TypePtr type) {
+  TypePtr u = type ? type->underlyingType() : nullptr;
+  return u && u->isStruct() && u->name == "std::range";
+}
+
 static bool isSliceStructType(TypePtr type) {
   TypePtr u = type ? type->underlyingType() : nullptr;
   return u && u->isStruct() && u->name == "Slice" && u->typeArgs.size() == 1;
@@ -154,6 +159,8 @@ static TypeASTPtr cloneTypeAST(const TypeASTPtr& type) {
     copy->paramTypes.push_back(cloneTypeAST(param));
   return copy;
 }
+
+static PatternPtr clonePattern(const PatternPtr& pat);
 
 static ExprPtr cloneExpr(const ExprPtr& expr) {
   if (!expr) return nullptr;
@@ -294,13 +301,19 @@ static ExprPtr cloneExpr(const ExprPtr& expr) {
   } else if (auto node = std::dynamic_pointer_cast<IfExprAST>(expr)) {
     copy = std::make_shared<IfExprAST>(
         node->loc, cloneExpr(node->condition), cloneExpr(node->thenBranch),
-        cloneExpr(node->elseBranch));
+        cloneExpr(node->elseBranch), cloneStmt(node->initDecl));
   } else if (auto node = std::dynamic_pointer_cast<SwitchExprAST>(expr)) {
     std::vector<SwitchCase> cases;
-    for (const auto& item : node->cases)
-      cases.push_back({cloneExpr(item.pattern), cloneExpr(item.rangeEnd),
-                       cloneTypeAST(item.patternType), item.bindingName,
-                       cloneExpr(item.body)});
+    for (const auto& item : node->cases) {
+      SwitchCase sc;
+      sc.pattern = cloneExpr(item.pattern);
+      sc.rangeEnd = cloneExpr(item.rangeEnd);
+      sc.patternType = cloneTypeAST(item.patternType);
+      sc.bindingName = item.bindingName;
+      sc.body = cloneExpr(item.body);
+      sc.patternAst = clonePattern(item.patternAst);
+      cases.push_back(std::move(sc));
+    }
     copy = std::make_shared<SwitchExprAST>(
         node->loc, cloneExpr(node->targetExpr), std::move(cases));
   } else if (auto node = std::dynamic_pointer_cast<ClosureExprAST>(expr)) {
@@ -325,6 +338,31 @@ static ExprPtr cloneExpr(const ExprPtr& expr) {
   }
   if (copy) copyNodeMetadata(*expr, *copy);
   return copy ? copy : expr;
+}
+
+static PatternPtr clonePattern(const PatternPtr& pat) {
+  if (!pat) return nullptr;
+  auto copy = std::make_shared<PatternAST>();
+  copy->loc = pat->loc;
+  copy->kind = pat->kind;
+  copy->expr = cloneExpr(pat->expr);
+  copy->rangeEnd = cloneExpr(pat->rangeEnd);
+  copy->typeAst = cloneTypeAST(pat->typeAst);
+  copy->bindingName = pat->bindingName;
+  for (const auto& f : pat->fields) {
+    PatternField cf;
+    cf.fieldName = f.fieldName;
+    cf.pattern = clonePattern(f.pattern);
+    cf.resolvedFieldIndex = f.resolvedFieldIndex;
+    cf.resolvedFieldName = f.resolvedFieldName;
+    copy->fields.push_back(std::move(cf));
+  }
+  for (const auto& e : pat->elements) {
+    copy->elements.push_back(clonePattern(e));
+  }
+  copy->hasRest = pat->hasRest;
+  copy->restBindingName = pat->restBindingName;
+  return copy;
 }
 
 static StmtPtr cloneStmt(const StmtPtr& stmt) {
@@ -1506,11 +1544,30 @@ void TypeChecker::substituteGenericExpressionTypes(
         visitStatement(statement, blockShadowed);
       visitExpression(node->yieldExpr, blockShadowed);
     } else if (auto node = std::dynamic_pointer_cast<IfExprAST>(current)) {
-      visitExpression(node->condition, shadowed);
-      visitExpression(node->thenBranch, shadowed);
-      visitExpression(node->elseBranch, shadowed);
+      auto ifShadowed = shadowed;
+      if (node->initDecl) {
+        visitStatement(node->initDecl, ifShadowed);
+      }
+      visitExpression(node->condition, ifShadowed);
+      visitExpression(node->thenBranch, ifShadowed);
+      visitExpression(node->elseBranch, ifShadowed);
     } else if (auto node = std::dynamic_pointer_cast<SwitchExprAST>(current)) {
       visitExpression(node->targetExpr, shadowed);
+      std::function<void(PatternPtr&, std::unordered_set<std::string>&)> visitPat =
+          [&](PatternPtr& pat, std::unordered_set<std::string>& patShadowed) {
+            if (!pat) return;
+            substituteAnnotation(pat->typeAst);
+            visitExpression(pat->expr, shadowed);
+            visitExpression(pat->rangeEnd, shadowed);
+            if (!pat->bindingName.empty()) {
+              patShadowed.insert(pat->bindingName);
+            }
+            if (!pat->restBindingName.empty()) {
+              patShadowed.insert(pat->restBindingName);
+            }
+            for (auto& f : pat->fields) visitPat(f.pattern, patShadowed);
+            for (auto& e : pat->elements) visitPat(e, patShadowed);
+          };
       for (auto& item : node->cases) {
         substituteAnnotation(item.patternType);
         visitExpression(item.pattern, shadowed);
@@ -1518,6 +1575,9 @@ void TypeChecker::substituteGenericExpressionTypes(
         auto armShadowed = shadowed;
         if (!item.bindingName.empty()) {
           armShadowed.insert(item.bindingName);
+        }
+        if (item.patternAst) {
+          visitPat(item.patternAst, armShadowed);
         }
         visitExpression(item.body, armShadowed);
       }
@@ -3247,105 +3307,152 @@ void TypeChecker::checkStatement(StmtPtr stmt) {
                              false, "");
 
     if (!sbStmt->initializer) {
-        error(sbStmt->loc, "Structural binding used without a rvalue expression");
-        return;
+      error(sbStmt->loc, "Structural binding used without an rvalue expression");
+      return;
     }
     TypePtr initType = checkExpression(sbStmt->initializer);
 
     if (!initType || initType->kind == TypeKind::Error) {
-        return;
+      return;
     }
 
     TypePtr structuralType = initType->underlyingType();
     if (!structuralType) {
-        structuralType = initType;
+      structuralType = initType;
+    }
+
+    // Automatically dereference pointers to composite types (structs, arrays,
+    // slices, tuples) so `auto [a, b] = ptr;` works cleanly.
+    if (structuralType->isPointer() && structuralType->pointerBase) {
+      TypePtr pointee = structuralType->pointerBase->underlyingType();
+      if (!pointee) pointee = structuralType->pointerBase;
+      if (pointee && (pointee->isTuple() || pointee->isStruct() ||
+                      pointee->isArray() || isSliceStructType(pointee))) {
+        structuralType = pointee;
+      }
     }
 
     if (!structuralType->isTuple() && !structuralType->isStruct() &&
         !structuralType->isArray() && !isSliceStructType(structuralType)) {
-        error(sbStmt->loc, "Structural binding cannnot be used for non structured type. Found type `" + initType->toString() + "`. ");
+      error(sbStmt->loc,
+            "Structural binding cannot be used for non-composite type `" +
+                initType->toString() + "`");
+      return;
+    }
+
+    const auto& symbols = sbStmt->symbols;
+    std::unordered_set<std::string> seenNames;
+    for (const auto& sym : symbols) {
+      if (sym == "_") continue;
+      if (!seenNames.insert(sym).second) {
+        error(sbStmt->loc,
+              "Duplicate variable name `" + sym + "` in structural binding");
         return;
+      }
     }
 
-    auto symbols = sbStmt->symbols;
-
-    if (structuralType->isStruct() && structuralType->fields.empty()) {
+    if (structuralType->isStruct() && !isSliceStructType(structuralType) &&
+        structuralType->fields.empty()) {
+      Symbol* resolvedSym = m_symbolTable.lookupType(structuralType->name);
+      TypePtr resolvedStruct = resolvedSym ? resolvedSym->type : nullptr;
+      if (resolvedStruct && !resolvedStruct->fields.empty()) {
+        structuralType = resolvedStruct;
+      } else {
         auto declaration = m_allStructDecls.find(structuralType->name);
-        if (declaration != m_allStructDecls.end() && declaration->second) {
-            auto structDecl = declaration->second;
-            m_symbolTable.enterScope();
-            for (size_t i = 0;
-                 i < structDecl->typeParams.size() &&
-                 i < structuralType->typeArgs.size();
-                 ++i) {
-                m_symbolTable.defineType(structDecl->typeParams[i],
-                                         structuralType->typeArgs[i]);
-            }
-            for (const auto& field : structDecl->fields) {
-                structuralType->fields.push_back(
-                    {field.name, resolveTypeAST(field.typeAst)});
-            }
-            m_symbolTable.exitScope();
+        if (declaration == m_allStructDecls.end()) {
+          declaration =
+              m_allStructDecls.find(baseTypeName(structuralType->name));
         }
+        if (declaration != m_allStructDecls.end() && declaration->second) {
+          auto structDecl = declaration->second;
+          auto populated = std::make_shared<Type>(*structuralType);
+          m_symbolTable.enterScope();
+          for (size_t i = 0;
+               i < structDecl->typeParams.size() &&
+               i < populated->typeArgs.size();
+               ++i) {
+            m_symbolTable.defineType(structDecl->typeParams[i],
+                                     populated->typeArgs[i]);
+          }
+          for (const auto& field : structDecl->fields) {
+            populated->fields.push_back(
+                {field.name, resolveTypeAST(field.typeAst)});
+          }
+          m_symbolTable.exitScope();
+          structuralType = populated;
+        }
+      }
     }
+
+    sbStmt->inferredType = structuralType;
 
     if (structuralType->isTuple()) {
-        if (symbols.size() > structuralType->tupleElementTypes.size()) {
-            error(sbStmt->loc, "Too many symbols provided on the left side of assignment. Tuple only has " + std::to_string(structuralType->tupleElementTypes.size()) + " elements");
-            return;
-        }
+      if (symbols.size() > structuralType->tupleElementTypes.size()) {
+        error(sbStmt->loc,
+              "Too many symbols provided on the left side of assignment. Tuple "
+              "only has " +
+                  std::to_string(structuralType->tupleElementTypes.size()) +
+                  " elements");
+        return;
+      }
 
-        for (size_t i = 0; i < symbols.size(); ++i) {
-            TypePtr type = structuralType->tupleElementTypes[i];
-            if (sbStmt->isConst && type && !type->isPointer()) {
-              type = std::make_shared<Type>(*type);
-              type->isConst = true;
-            }
-            m_symbolTable.defineVar(symbols[i], type, sbStmt->isConst,
-                                    sbStmt->isStatic);
+      for (size_t i = 0; i < symbols.size(); ++i) {
+        if (symbols[i] == "_") continue;
+        TypePtr type = structuralType->tupleElementTypes[i];
+        if (sbStmt->isConst && type && !type->isPointer()) {
+          type = std::make_shared<Type>(*type);
+          type->isConst = true;
         }
-    }
+        m_symbolTable.defineVar(symbols[i], type, sbStmt->isConst,
+                                sbStmt->isStatic);
+      }
+    } else if (structuralType->isArray() || isSliceStructType(structuralType)) {
+      if (structuralType->isArray() &&
+          symbols.size() > static_cast<size_t>(structuralType->arraySize)) {
+        error(sbStmt->loc,
+              "Too many symbols provided on the left side of assignment. Array "
+              "has the size " +
+                  std::to_string(structuralType->arraySize));
+        return;
+      }
 
-    if (structuralType->isArray() || isSliceStructType(structuralType)) {
-        if (structuralType->isArray() &&
-            symbols.size() > static_cast<size_t>(structuralType->arraySize)) {
-            error(sbStmt->loc, "Too many symbols provided on the left side of assignment. Array has the size " + std::to_string(structuralType->arraySize));
-            return;
+      for (size_t i = 0; i < symbols.size(); ++i) {
+        if (symbols[i] == "_") continue;
+        TypePtr elemType = structuralType->isArray()
+                               ? structuralType->elementType
+                               : sliceElementType(structuralType);
+        if (sbStmt->isConst && elemType && !elemType->isPointer()) {
+          elemType = std::make_shared<Type>(*elemType);
+          elemType->isConst = true;
         }
+        m_symbolTable.defineVar(symbols[i], elemType, sbStmt->isConst,
+                                sbStmt->isStatic);
+      }
+    } else if (structuralType->isStruct()) {
+      if (structuralType->fields.empty()) {
+        error(sbStmt->loc,
+              "Cannot structurally bind type `" + initType->toString() +
+                  "` because its fields are not available");
+        return;
+      }
+      if (symbols.size() > structuralType->fields.size()) {
+        error(sbStmt->loc,
+              "Too many symbols provided on the left side of assignment. "
+              "Struct only has " +
+                  std::to_string(structuralType->fields.size()) + " fields");
+        return;
+      }
 
-        for (size_t i = 0; i < symbols.size(); ++i) {
-            TypePtr elemType = structuralType->isArray()
-                                   ? structuralType->elementType
-                                   : sliceElementType(structuralType);
-            if (sbStmt->isConst && elemType && !elemType->isPointer()) {
-              elemType = std::make_shared<Type>(*elemType);
-              elemType->isConst = true;
-            }
-            m_symbolTable.defineVar(symbols[i], elemType,
-                                    sbStmt->isConst, sbStmt->isStatic);
+      for (size_t i = 0; i < symbols.size(); ++i) {
+        if (symbols[i] == "_") continue;
+        TypePtr fieldType = structuralType->fields[i].type;
+        if (sbStmt->isConst && fieldType && !fieldType->isPointer()) {
+          fieldType = std::make_shared<Type>(*fieldType);
+          fieldType->isConst = true;
         }
-    }
-    else if (structuralType->isStruct()) {
-        if (structuralType->fields.empty()) {
-            error(sbStmt->loc,
-                  "Cannot structurally bind type `" + initType->toString() +
-                      "` because its fields are not available");
-            return;
-        }
-        if (symbols.size() > structuralType->fields.size()) {
-            error(sbStmt->loc, "Too many symbols provided on the left side of assignment. Struct only has " + std::to_string(structuralType->fields.size()) + " fields");
-            return;
-        }
-
-        for (size_t i = 0; i < symbols.size(); ++i) {
-            TypePtr fieldType = structuralType->fields[i].type;
-            if (sbStmt->isConst && fieldType && !fieldType->isPointer()) {
-              fieldType = std::make_shared<Type>(*fieldType);
-              fieldType->isConst = true;
-            }
-            m_symbolTable.defineVar(symbols[i], fieldType, sbStmt->isConst,
-                                    sbStmt->isStatic);
-        }
+        m_symbolTable.defineVar(symbols[i], fieldType, sbStmt->isConst,
+                                sbStmt->isStatic);
+      }
     }
   } else if (auto vStmt = std::dynamic_pointer_cast<VarDeclStmtAST>(stmt)) {
     checkAndRecordAttributes(vStmt.get(), vStmt->attributes, vStmt->name, false,
@@ -3613,6 +3720,42 @@ void TypeChecker::checkForEachStmt(std::shared_ptr<ForEachStmtAST> stmt) {
     }
     m_loopDepth--;
     return;
+  }
+
+  // Native for-each over std::range, arrays, and slices when std.iter is not
+  // imported (or directly for std::range when no custom iter is in scope).
+  if (tupleType) {
+    TypePtr nativeElemType = nullptr;
+    if (isStdRangeType(tupleType) &&
+        m_symbolTable.lookupFunctions("iter").empty()) {
+      nativeElemType = Type::makePrimitive("int");
+    } else if ((tupleType->isArray() || isSliceStructType(tupleType)) &&
+               m_symbolTable.lookupFunctions("iter").empty()) {
+      nativeElemType = tupleType->isArray() ? tupleType->elementType
+                                            : sliceElementType(tupleType);
+    }
+    if (nativeElemType) {
+      TypePtr expectedType =
+          stmt->typeAst ? resolveTypeAST(stmt->typeAst) : nullptr;
+      if (expectedType && !isAssignable(nativeElemType, expectedType)) {
+        diagError(stmt->loc, "E0308",
+                  "Cannot assign element of type '" +
+                      nativeElemType->toString() +
+                      "' to variable of type '" + expectedType->toString() + "'",
+                  describeAssignableFailure(nativeElemType, expectedType));
+      }
+      m_loopDepth++;
+      m_symbolTable.enterScope();
+      bool elemConst = (expectedType && expectedType->isConst) ||
+                       (stmt->typeAst && stmt->typeAst->isConst);
+      m_symbolTable.defineVar(stmt->elementName,
+                              expectedType ? expectedType : nativeElemType,
+                              elemConst);
+      if (stmt->body) checkStatement(stmt->body);
+      m_symbolTable.exitScope();
+      m_loopDepth--;
+      return;
+    }
   }
 
   // Non-tuple iterable: Iterator-based range for loop!
@@ -4230,6 +4373,20 @@ TypePtr TypeChecker::checkBinaryOperation(const std::string& op, TypePtr lType,
   if (!lType || !rType) return Type::makeError();
   if (lType->kind == TypeKind::Error || rType->kind == TypeKind::Error)
     return Type::makeError();
+
+  if (op == "..") {
+    if (lType->isUnknown() || rType->isUnknown()) {
+      return makeStdRangeType();
+    }
+    if (!isIntegerType(lType) || !isIntegerType(rType)) {
+      diagError(loc, "E0369",
+                "Range operator '..' requires integer bounds, got '" +
+                    lType->toString() + "' and '" + rType->toString() + "'",
+                "both start and end of a range must be integer expressions");
+      return Type::makeError();
+    }
+    return makeStdRangeType();
+  }
 
   if (op == "==" || op == "!=") {
     if (lType->isUnknown() || rType->isUnknown()) {
@@ -6280,14 +6437,107 @@ TypePtr TypeChecker::checkStaticMethodCallExpr(
     std::shared_ptr<StaticMethodCallExprAST> expr,
     TypePtr expectedReturnType) {
   std::string targetType = expr->targetType;
-  if (Symbol* targetSym = m_symbolTable.lookupType(targetType);
-      targetSym && targetSym->isType && targetSym->type) {
-    TypePtr resolvedTarget = targetSym->type->underlyingType();
-    if (resolvedTarget &&
-        (resolvedTarget->isStruct() || resolvedTarget->isUnion() ||
-         resolvedTarget->isEnum() || resolvedTarget->isPrimitive())) {
-      targetType = resolvedTarget->name;
+  if (Symbol* targetSym = m_symbolTable.lookupType(targetType)) {
+    if (targetSym->isType && targetSym->type) {
+      TypePtr resolvedTarget = targetSym->type->underlyingType();
+      if (resolvedTarget &&
+          (resolvedTarget->isStruct() || resolvedTarget->isUnion() ||
+           resolvedTarget->isEnum() || resolvedTarget->isPrimitive())) {
+        targetType = resolvedTarget->name;
+      }
+    } else if (targetSym->isTypeAlias && targetSym->aliasAST &&
+               targetSym->aliasAST->targetTypeAst &&
+               !targetSym->aliasAST->targetTypeAst->name.empty()) {
+      targetType = targetSym->aliasAST->targetTypeAst->name;
     }
+  }
+
+  if (targetType == "std" && expr->methodName == "dynamic_cast") {
+    if (expr->templateArgs.size() != 1) {
+      error(expr->loc,
+            "std::dynamic_cast requires exactly 1 template type argument");
+      expr->inferredType = Type::makeError();
+      return expr->inferredType;
+    }
+    if (expr->arguments.size() != 1) {
+      error(expr->loc,
+            "std::dynamic_cast requires exactly 1 value argument");
+      expr->inferredType = Type::makeError();
+      return expr->inferredType;
+    }
+    TypePtr destType = resolveTypeAST(expr->templateArgs[0]);
+    if (!destType || destType->kind == TypeKind::Error) {
+      expr->inferredType = Type::makeError();
+      return expr->inferredType;
+    }
+    TypePtr argType = checkExpression(expr->arguments[0]);
+    if (!argType || argType->kind == TypeKind::Error) {
+      expr->inferredType = Type::makeError();
+      return expr->inferredType;
+    }
+    TypePtr underlyingDest = destType->underlyingType();
+    TypePtr resultType = (underlyingDest && underlyingDest->isPointer())
+                             ? destType
+                             : Type::makePointer(destType);
+    expr->targetMangledName = "__glang_dynamic_cast";
+    expr->targetReturnType = resultType;
+    expr->inferredType = resultType;
+    return resultType;
+  }
+
+  if ((targetType == "std" || targetType == "std::concurrency") &&
+      expr->methodName == "spawn") {
+    if (m_symbolTable.lookupStaticMethods(targetType, "spawn").empty()) {
+      error(expr->loc, "Static method '" + expr->targetType +
+                           "::spawn' not found (import std.concurrency)");
+      expr->inferredType = Type::makeError();
+      return expr->inferredType;
+    }
+    if (!expr->templateArgs.empty()) {
+      error(expr->loc, "std::spawn does not take template type arguments");
+      expr->inferredType = Type::makeError();
+      return expr->inferredType;
+    }
+    if (expr->arguments.size() != 1) {
+      error(expr->loc, "std::spawn expects exactly 1 argument");
+      expr->inferredType = Type::makeError();
+      return expr->inferredType;
+    }
+    ExprPtr arg = expr->arguments[0];
+    TypePtr expectedFn =
+        Type::makeFunction({}, Type::makePrimitive("void"));
+    TypePtr argType = std::dynamic_pointer_cast<ClosureExprAST>(arg)
+                          ? checkExpression(arg, expectedFn)
+                          : checkExpression(arg);
+    if (!argType || argType->kind == TypeKind::Error) {
+      expr->inferredType = Type::makeError();
+      return expr->inferredType;
+    }
+    TypePtr underlyingArg = argType->underlyingType();
+    if (!underlyingArg) underlyingArg = argType;
+    if (underlyingArg->isPointer() && underlyingArg->pointerBase &&
+        (underlyingArg->pointerBase->isFunction() ||
+         underlyingArg->pointerBase->isClosure())) {
+      underlyingArg = underlyingArg->pointerBase->underlyingType();
+    }
+    const bool isZeroArgCallable =
+        (underlyingArg->isFunction() || underlyingArg->isClosure()) &&
+        underlyingArg->paramTypes.empty();
+    const bool isDirectCall =
+        std::dynamic_pointer_cast<CallExprAST>(arg) != nullptr ||
+        std::dynamic_pointer_cast<StaticMethodCallExprAST>(arg) != nullptr;
+    if (!isZeroArgCallable && !isDirectCall) {
+      error(expr->loc,
+            "std::spawn expects a zero-argument callable or call expression, "
+            "got '" +
+                argType->toString() + "'");
+      expr->inferredType = Type::makeError();
+      return expr->inferredType;
+    }
+    expr->targetMangledName = "__glang_spawn";
+    expr->targetReturnType = Type::makePrimitive("void");
+    expr->inferredType = Type::makePrimitive("void");
+    return expr->inferredType;
   }
 
   std::vector<Symbol*> smSyms =
@@ -7093,13 +7343,33 @@ TypePtr TypeChecker::checkStructInitExpr(
   return stType;
 }
 
+TypePtr TypeChecker::makeStdRangeType() {
+  if (Symbol* sym = m_symbolTable.lookupType("std::range");
+      sym && sym->isType && sym->type) {
+    return sym->type;
+  }
+  TypePtr rangeTy = Type::makeStruct("std::range");
+  rangeTy->fields = {
+      {"start", Type::makePrimitive("int")},
+      {"end", Type::makePrimitive("int")},
+  };
+  return rangeTy;
+}
+
 TypePtr TypeChecker::checkIfExpr(std::shared_ptr<IfExprAST> expr,
                                  TypePtr expectedType) {
+  if (expr->initDecl) {
+    m_symbolTable.enterScope();
+    checkStatement(expr->initDecl);
+  }
   checkExpression(expr->condition);
   checkConditionExpr(expr->condition, "if");
   TypePtr thenType = checkExpression(expr->thenBranch, expectedType);
   TypePtr elseType = expr->elseBranch ? checkExpression(expr->elseBranch, expectedType)
                                       : Type::makePrimitive("void");
+  if (expr->initDecl) {
+    m_symbolTable.exitScope();
+  }
 
   if (expectedType && thenType) {
     if (!isAssignable(thenType, expectedType)) {
@@ -7124,8 +7394,571 @@ TypePtr TypeChecker::checkIfExpr(std::shared_ptr<IfExprAST> expr,
     }
   }
 
+  if (!expectedType && thenType && elseType && !thenType->equals(elseType)) {
+    if (isAssignable(elseType, thenType)) return thenType;
+    if (isAssignable(thenType, elseType)) return elseType;
+    if (TypePtr commonUnion = findCommonUnionType({thenType, elseType})) {
+      return commonUnion;
+    }
+  }
   if (thenType->equals(elseType)) return thenType;
   return thenType;
+}
+
+TypePtr TypeChecker::findCommonUnionType(const std::vector<TypePtr>& elemTypes) {
+  std::vector<TypePtr> validElems;
+  for (const auto& t : elemTypes) {
+    if (!t || t->isUnknown() || t->kind == TypeKind::Error) continue;
+    validElems.push_back(t);
+  }
+  if (validElems.empty()) return nullptr;
+
+  auto populateUnionVariants = [&](TypePtr u) -> TypePtr {
+    if (!u) return nullptr;
+    TypePtr base = u->underlyingType();
+    if (!base || !base->isUnion()) return nullptr;
+    if (base->unionVariants.empty()) {
+      if (Symbol* sym = m_symbolTable.lookupType(base->name);
+          sym && sym->isType && sym->type && sym->type->underlyingType() &&
+          !sym->type->underlyingType()->unionVariants.empty()) {
+        auto copy = std::make_shared<Type>(*base);
+        copy->unionVariants = sym->type->underlyingType()->unionVariants;
+        return copy;
+      }
+    }
+    return base;
+  };
+
+  auto matchesAll = [&](TypePtr candidate) -> bool {
+    if (!candidate) return false;
+    for (const auto& elem : validElems) {
+      if (!isAssignable(elem, candidate)) return false;
+    }
+    return true;
+  };
+
+  // First check if any element already has a union (or std::any) type that accepts all elements.
+  for (const auto& t : validElems) {
+    TypePtr u = populateUnionVariants(t);
+    if (u && matchesAll(u)) return u;
+  }
+
+  // Otherwise scan visible union types in scope and instantiated generic unions.
+  std::map<std::string, TypePtr> candidates;
+  for (std::shared_ptr<Scope> scope = m_symbolTable.currentScope(); scope;
+       scope = scope->parent()) {
+    for (const auto& kv : scope->symbols()) {
+      const Symbol& sym = kv.second;
+      if (!sym.isType || !sym.type) continue;
+      TypePtr u = populateUnionVariants(sym.type);
+      if (u && !containsGenericParam(u) && !u->unionVariants.empty()) {
+        candidates.emplace(u->toString(), u);
+      }
+    }
+  }
+  for (const auto& kv : m_instantiatedTypesByKey) {
+    TypePtr u = populateUnionVariants(kv.second);
+    if (u && !containsGenericParam(u) && !u->unionVariants.empty()) {
+      candidates.emplace(u->toString(), u);
+    }
+  }
+
+  TypePtr bestUnion = nullptr;
+  for (const auto& kv : candidates) {
+    TypePtr u = kv.second;
+    if (!matchesAll(u)) continue;
+    if (!bestUnion ||
+        u->unionVariants.size() < bestUnion->unionVariants.size() ||
+        (u->unionVariants.size() == bestUnion->unionVariants.size() &&
+         u->toString() < bestUnion->toString())) {
+      bestUnion = u;
+    }
+  }
+  return bestUnion;
+}
+
+int TypeChecker::findUnionVariantTag(TypePtr unionType, TypePtr candidateType) {
+  if (!unionType || !candidateType) return -1;
+  TypePtr u = unionType->underlyingType();
+  TypePtr cand = candidateType->underlyingType();
+  if (!u || !u->isUnion() || !cand) return -1;
+  std::vector<TypePtr> variants = u->unionVariants;
+  if (variants.empty()) {
+    if (Symbol* sym = m_symbolTable.lookupType(u->name);
+        sym && sym->isType && sym->type && sym->type->underlyingType()) {
+      variants = sym->type->underlyingType()->unionVariants;
+    }
+  }
+  for (size_t i = 0; i < variants.size(); ++i) {
+    if (!variants[i]) continue;
+    TypePtr v = variants[i]->underlyingType();
+    if (v && v->equals(cand, false)) {
+      return static_cast<int>(i);
+    }
+  }
+  return -1;
+}
+
+void TypeChecker::checkPattern(PatternPtr pat, TypePtr scrutineeType,
+                               bool isTopLevel, size_t caseIndex) {
+  if (!pat) return;
+  TypePtr baseScrut = scrutineeType ? scrutineeType->underlyingType() : nullptr;
+
+  // Disambiguate Value patterns that may actually be Wildcard, TypeOnly, or Binding.
+  if (pat->kind == PatternKind::Value && pat->expr) {
+    if (auto ident = std::dynamic_pointer_cast<IdentifierExprAST>(pat->expr)) {
+      if (ident->name == "_") {
+        pat->kind = PatternKind::Wildcard;
+        pat->expr.reset();
+        pat->resolvedType = scrutineeType;
+        return;
+      }
+      if (Symbol* typeSym = m_symbolTable.lookupType(ident->name);
+          typeSym && typeSym->isType && typeSym->type) {
+        pat->kind = PatternKind::TypeOnly;
+        pat->typeAst = std::make_shared<TypeASTNode>(pat->loc, ident->name);
+        pat->expr.reset();
+      } else {
+        Symbol* valSym = m_symbolTable.lookupVar(ident->name);
+        if (!isTopLevel) {
+          bool isConstOrEnum = valSym && !valSym->isFunction &&
+                               (valSym->isConst ||
+                                (valSym->type && valSym->type->isEnum()));
+          if (!isConstOrEnum) {
+            pat->kind = PatternKind::Binding;
+            pat->bindingName = ident->name;
+            pat->expr.reset();
+          }
+        } else {
+          if (!valSym || valSym->isFunction) {
+            pat->kind = PatternKind::Binding;
+            pat->bindingName = ident->name;
+            pat->expr.reset();
+          }
+        }
+      }
+    } else if (auto scoped =
+                   std::dynamic_pointer_cast<ScopedIdentifierExprAST>(pat->expr)) {
+      std::string fullName = scoped->scopeName + "::" + scoped->memberName;
+      if (Symbol* typeSym = m_symbolTable.lookupType(fullName);
+          typeSym && typeSym->isType && typeSym->type) {
+        pat->kind = PatternKind::TypeOnly;
+        pat->typeAst = std::make_shared<TypeASTNode>(pat->loc, fullName);
+        pat->expr.reset();
+      }
+    }
+  }
+
+  switch (pat->kind) {
+    case PatternKind::Wildcard:
+      pat->resolvedType = scrutineeType;
+      return;
+
+    case PatternKind::Value: {
+      if (!pat->expr) return;
+      if (baseScrut && isStdAnyType(baseScrut)) {
+        TypePtr valType = checkExpression(pat->expr);
+        pat->resolvedType = valType;
+        pat->unwrapAny = true;
+        return;
+      }
+      if (baseScrut && baseScrut->isUnion()) {
+        TypePtr valType = checkExpression(pat->expr);
+        int tag = findUnionVariantTag(baseScrut, valType);
+        if (tag < 0) {
+          error(pat->loc,
+                "Switch case " + std::to_string(caseIndex) +
+                    " value type '" +
+                    (valType ? valType->toString() : "unknown") +
+                    "' is not a variant of target union '" +
+                    scrutineeType->toString() + "'");
+        }
+        pat->resolvedType = valType;
+        pat->unwrapUnion = true;
+        pat->resolvedUnionTag = tag;
+        return;
+      }
+      if (baseScrut && baseScrut->isPointer() && baseScrut->pointerBase) {
+        TypePtr pointee = baseScrut->pointerBase->underlyingType();
+        TypePtr valType = checkExpression(pat->expr, scrutineeType);
+        if (valType && valType->isNull()) {
+          pat->resolvedType = valType;
+          return;
+        }
+        if (valType && !valType->isPointer() && pointee &&
+            (isAssignable(valType, pointee) || isAssignable(pointee, valType))) {
+          pat->resolvedType = pointee;
+          pat->derefPointer = true;
+          return;
+        }
+        pat->resolvedType = valType;
+        if (valType && !isAssignable(valType, scrutineeType) &&
+            !isAssignable(scrutineeType, valType)) {
+          error(pat->loc,
+                "Switch case " + std::to_string(caseIndex) +
+                    " pattern has type '" + valType->toString() +
+                    "', which is not compatible with target type '" +
+                    scrutineeType->toString() + "'");
+        }
+        return;
+      }
+      TypePtr valType = checkExpression(pat->expr, scrutineeType);
+      pat->resolvedType = valType;
+      if (scrutineeType && valType && !scrutineeType->isUnknown() &&
+          !valType->isUnknown() && !isAssignable(valType, scrutineeType) &&
+          !isAssignable(scrutineeType, valType)) {
+        error(pat->loc,
+              "Switch case " + std::to_string(caseIndex) +
+                  " pattern has type '" + valType->toString() +
+                  "', which is not compatible with target type '" +
+                  scrutineeType->toString() + "'");
+      }
+      return;
+    }
+
+    case PatternKind::Range: {
+      TypePtr startType = checkExpression(pat->expr);
+      TypePtr endType = checkExpression(pat->rangeEnd);
+      if (baseScrut && isStdAnyType(baseScrut)) {
+        if (!isNumericPrimitive(startType) || !isNumericPrimitive(endType)) {
+          error(pat->loc,
+                "Switch range case " + std::to_string(caseIndex) +
+                    " requires numeric bounds");
+        }
+        pat->resolvedType = startType;
+        pat->unwrapAny = true;
+        return;
+      }
+      if (baseScrut && baseScrut->isUnion()) {
+        int tag = findUnionVariantTag(baseScrut, startType);
+        if (tag < 0 || !isNumericPrimitive(startType)) {
+          error(pat->loc,
+                "Switch range case " + std::to_string(caseIndex) +
+                    " requires a numeric variant in target union '" +
+                    scrutineeType->toString() + "'");
+        }
+        pat->resolvedType = startType;
+        pat->unwrapUnion = true;
+        pat->resolvedUnionTag = tag;
+        return;
+      }
+      if (!isNumericPrimitive(scrutineeType)) {
+        error(pat->loc,
+              "Switch range case " + std::to_string(caseIndex) +
+                  " requires a numeric target, but the target has type '" +
+                  (scrutineeType ? scrutineeType->toString() : "unknown") + "'");
+      } else if (!isAssignable(startType, scrutineeType) ||
+                 !isAssignable(endType, scrutineeType)) {
+        error(pat->loc,
+              "Switch range bounds '" +
+                  (startType ? startType->toString() : "unknown") + "' and '" +
+                  (endType ? endType->toString() : "unknown") +
+                  "' are not compatible with target type '" +
+                  scrutineeType->toString() + "'");
+      }
+      pat->resolvedType = scrutineeType;
+      return;
+    }
+
+    case PatternKind::TypeOnly: {
+      TypePtr candType = pat->typeAst ? resolveTypeAST(pat->typeAst) : nullptr;
+      pat->resolvedType = candType;
+      if (!candType || candType->kind == TypeKind::Error || !baseScrut ||
+          baseScrut->isUnknown()) {
+        return;
+      }
+      TypePtr candBase = candType->underlyingType();
+      if (isStdAnyType(baseScrut)) {
+        pat->unwrapAny = !isStdAnyType(candBase);
+        return;
+      }
+      if (baseScrut->isUnion()) {
+        if (baseScrut->equals(candBase, false)) return;
+        int tag = findUnionVariantTag(baseScrut, candBase);
+        if (tag < 0) {
+          error(pat->loc,
+                "Switch case " + std::to_string(caseIndex) +
+                    " type '" + candType->toString() +
+                    "' is not a variant of target union '" +
+                    scrutineeType->toString() + "'");
+        } else {
+          pat->unwrapUnion = true;
+          pat->resolvedUnionTag = tag;
+        }
+        return;
+      }
+      if (baseScrut->isPointer() && !candBase->isPointer() &&
+          baseScrut->pointerBase &&
+          baseScrut->pointerBase->underlyingType()->equals(candBase, false)) {
+        pat->derefPointer = true;
+        return;
+      }
+      if (!baseScrut->equals(candBase, false) &&
+          !isAssignable(candType, scrutineeType)) {
+        error(pat->loc,
+              "Switch case " + std::to_string(caseIndex) +
+                  " type '" + candType->toString() +
+                  "' is not compatible with target type '" +
+                  scrutineeType->toString() + "'");
+      }
+      return;
+    }
+
+    case PatternKind::Binding: {
+      TypePtr bindType = nullptr;
+      if (pat->typeAst) {
+        bindType = resolveTypeAST(pat->typeAst);
+      } else if (pat->expr) {
+        if (auto id = std::dynamic_pointer_cast<IdentifierExprAST>(pat->expr)) {
+          if (Symbol* sym = m_symbolTable.lookupType(id->name);
+              sym && sym->isType && sym->type) {
+            bindType = sym->type;
+            pat->typeAst = std::make_shared<TypeASTNode>(pat->loc, id->name);
+          }
+        }
+        if (!bindType) bindType = checkExpression(pat->expr);
+      } else {
+        bindType = scrutineeType;
+      }
+      pat->resolvedType = bindType;
+      if (pat->typeAst && bindType && bindType->kind != TypeKind::Error &&
+          baseScrut && !baseScrut->isUnknown()) {
+        TypePtr bindBase = bindType->underlyingType();
+        if (isStdAnyType(baseScrut)) {
+          pat->unwrapAny = !isStdAnyType(bindBase);
+        } else if (baseScrut->isUnion() && !baseScrut->equals(bindBase, false)) {
+          int tag = findUnionVariantTag(baseScrut, bindBase);
+          if (tag < 0) {
+            error(pat->loc,
+                  "Switch case " + std::to_string(caseIndex) +
+                      " type '" + bindType->toString() +
+                      "' is not a variant of target union '" +
+                      scrutineeType->toString() + "'");
+          } else {
+            pat->unwrapUnion = true;
+            pat->resolvedUnionTag = tag;
+          }
+        } else if (baseScrut->isPointer() && !bindBase->isPointer() &&
+                   baseScrut->pointerBase &&
+                   baseScrut->pointerBase->underlyingType()->equals(bindBase,
+                                                                    false)) {
+          pat->derefPointer = true;
+        } else if (!baseScrut->equals(bindBase, false) &&
+                   !isAssignable(baseScrut, bindType) &&
+                   !isAssignable(bindType, baseScrut)) {
+          error(pat->loc,
+                "Switch case " + std::to_string(caseIndex) +
+                    " binding type '" + bindType->toString() +
+                    "' is not compatible with '" + scrutineeType->toString() +
+                    "'");
+        }
+      }
+      if (!pat->bindingName.empty() && pat->bindingName != "_") {
+        m_symbolTable.defineVar(
+            pat->bindingName, bindType ? bindType : Type::makeUnknown(), true);
+      }
+      return;
+    }
+
+    case PatternKind::Struct: {
+      TypePtr structType = pat->typeAst ? resolveTypeAST(pat->typeAst) : nullptr;
+      TypePtr structBase = structType ? structType->underlyingType() : nullptr;
+      if (!structBase || !structBase->isStruct()) {
+        error(pat->loc,
+              "Struct destructuring pattern in case " +
+                  std::to_string(caseIndex) + " requires a struct type, got '" +
+                  (structType ? structType->toString() : "unknown") + "'");
+        return;
+      }
+      std::vector<Type::Field> fields = structBase->fields;
+      if (fields.empty()) {
+        if (Symbol* sym = m_symbolTable.lookupType(structBase->name);
+            sym && sym->isType && sym->type && sym->type->underlyingType()) {
+          fields = sym->type->underlyingType()->fields;
+        }
+      }
+      pat->resolvedType = structType;
+      if (baseScrut && !baseScrut->isUnknown()) {
+        if (isStdAnyType(baseScrut)) {
+          pat->unwrapAny = true;
+        } else if (baseScrut->isUnion()) {
+          int tag = findUnionVariantTag(baseScrut, structBase);
+          if (tag < 0) {
+            error(pat->loc,
+                  "Switch case " + std::to_string(caseIndex) +
+                      " struct type '" + structType->toString() +
+                      "' is not a variant of target union '" +
+                      scrutineeType->toString() + "'");
+          } else {
+            pat->unwrapUnion = true;
+            pat->resolvedUnionTag = tag;
+          }
+        } else if (baseScrut->isPointer() && baseScrut->pointerBase &&
+                   baseScrut->pointerBase->underlyingType()->equals(structBase,
+                                                                    false)) {
+          pat->derefPointer = true;
+        } else if (!baseScrut->equals(structBase, false)) {
+          error(pat->loc,
+                "Switch case " + std::to_string(caseIndex) +
+                    " struct pattern type '" + structType->toString() +
+                    "' does not match target type '" +
+                    scrutineeType->toString() + "'");
+        }
+      }
+
+      size_t positionalIdx = 0;
+      for (auto& pf : pat->fields) {
+        if (!pf.fieldName.empty()) {
+          int foundIdx = -1;
+          for (size_t i = 0; i < fields.size(); ++i) {
+            if (fields[i].name == pf.fieldName) {
+              foundIdx = static_cast<int>(i);
+              break;
+            }
+          }
+          if (foundIdx < 0) {
+            error(pat->loc,
+                  "Struct '" + structType->toString() + "' has no field '" +
+                      pf.fieldName + "'");
+          } else {
+            pf.resolvedFieldIndex = foundIdx;
+            pf.resolvedFieldName = fields[static_cast<size_t>(foundIdx)].name;
+            checkPattern(pf.pattern,
+                         fields[static_cast<size_t>(foundIdx)].type, false,
+                         caseIndex);
+          }
+        } else {
+          if (positionalIdx >= fields.size()) {
+            error(pat->loc,
+                  "Too many positional fields in pattern for struct '" +
+                      structType->toString() + "'");
+          } else {
+            pf.resolvedFieldIndex = static_cast<int>(positionalIdx);
+            pf.resolvedFieldName = fields[positionalIdx].name;
+            checkPattern(pf.pattern, fields[positionalIdx].type, false,
+                         caseIndex);
+            ++positionalIdx;
+          }
+        }
+      }
+      return;
+    }
+
+    case PatternKind::Array: {
+      TypePtr elemType = nullptr;
+      if (baseScrut && baseScrut->isArray()) {
+        elemType = baseScrut->elementType;
+        pat->resolvedType = baseScrut;
+      } else if (baseScrut && isSliceStructType(baseScrut)) {
+        elemType = sliceElementType(baseScrut);
+        pat->resolvedType = baseScrut;
+      } else if (baseScrut && isStdAnyType(baseScrut)) {
+        pat->unwrapAny = true;
+        elemType = Type::makeStruct("std::any");
+        pat->resolvedType = makeSliceStructType(elemType, pat->loc);
+      } else if (baseScrut && baseScrut->isPointer() &&
+                 baseScrut->pointerBase) {
+        TypePtr pt = baseScrut->pointerBase->underlyingType();
+        if (pt && (pt->isArray() || isSliceStructType(pt))) {
+          pat->derefPointer = true;
+          elemType = pt->isArray() ? pt->elementType : sliceElementType(pt);
+          pat->resolvedType = pt;
+        }
+      } else if (baseScrut && baseScrut->isUnion()) {
+        std::vector<TypePtr> variants = baseScrut->unionVariants;
+        if (variants.empty()) {
+          if (Symbol* sym = m_symbolTable.lookupType(baseScrut->name);
+              sym && sym->isType && sym->type && sym->type->underlyingType()) {
+            variants = sym->type->underlyingType()->unionVariants;
+          }
+        }
+        for (size_t i = 0; i < variants.size(); ++i) {
+          TypePtr v = variants[i] ? variants[i]->underlyingType() : nullptr;
+          if (v && (v->isArray() || isSliceStructType(v))) {
+            pat->unwrapUnion = true;
+            pat->resolvedUnionTag = static_cast<int>(i);
+            elemType = v->isArray() ? v->elementType : sliceElementType(v);
+            pat->resolvedType = v;
+            break;
+          }
+        }
+      }
+      if (!elemType) {
+        error(pat->loc,
+              "Array/slice pattern in case " + std::to_string(caseIndex) +
+                  " cannot match target type '" +
+                  (scrutineeType ? scrutineeType->toString() : "unknown") + "'");
+        return;
+      }
+      for (auto& elemPat : pat->elements) {
+        checkPattern(elemPat, elemType, false, caseIndex);
+      }
+      if (pat->hasRest) {
+        pat->resolvedRestType = makeSliceStructType(elemType, pat->loc);
+        if (!pat->restBindingName.empty() && pat->restBindingName != "_") {
+          m_symbolTable.defineVar(pat->restBindingName, pat->resolvedRestType,
+                                  true);
+        }
+      }
+      return;
+    }
+
+    case PatternKind::Tuple: {
+      if (baseScrut && baseScrut->isTuple()) {
+        if (pat->elements.size() != baseScrut->tupleElementTypes.size()) {
+          error(pat->loc,
+                "Tuple pattern in case " + std::to_string(caseIndex) +
+                    " has " + std::to_string(pat->elements.size()) +
+                    " elements, expected " +
+                    std::to_string(baseScrut->tupleElementTypes.size()));
+          return;
+        }
+        pat->resolvedType = baseScrut;
+        for (size_t i = 0; i < pat->elements.size(); ++i) {
+          checkPattern(pat->elements[i], baseScrut->tupleElementTypes[i], false,
+                       caseIndex);
+        }
+        return;
+      }
+      if (baseScrut && isStdAnyType(baseScrut)) {
+        pat->unwrapAny = true;
+        TypePtr anyTy = Type::makeStruct("std::any");
+        pat->resolvedType = anyTy;
+        for (auto& elemPat : pat->elements) {
+          checkPattern(elemPat, anyTy, false, caseIndex);
+        }
+        return;
+      }
+      if (baseScrut && baseScrut->isUnion()) {
+        std::vector<TypePtr> variants = baseScrut->unionVariants;
+        if (variants.empty()) {
+          if (Symbol* sym = m_symbolTable.lookupType(baseScrut->name);
+              sym && sym->isType && sym->type && sym->type->underlyingType()) {
+            variants = sym->type->underlyingType()->unionVariants;
+          }
+        }
+        for (size_t i = 0; i < variants.size(); ++i) {
+          TypePtr v = variants[i] ? variants[i]->underlyingType() : nullptr;
+          if (v && v->isTuple() &&
+              v->tupleElementTypes.size() == pat->elements.size()) {
+            pat->unwrapUnion = true;
+            pat->resolvedUnionTag = static_cast<int>(i);
+            pat->resolvedType = v;
+            for (size_t j = 0; j < pat->elements.size(); ++j) {
+              checkPattern(pat->elements[j], v->tupleElementTypes[j], false,
+                           caseIndex);
+            }
+            return;
+          }
+        }
+      }
+      error(pat->loc,
+            "Tuple pattern in case " + std::to_string(caseIndex) +
+                " cannot match target type '" +
+                (scrutineeType ? scrutineeType->toString() : "unknown") + "'");
+      return;
+    }
+  }
 }
 
 TypePtr TypeChecker::checkSwitchExpr(std::shared_ptr<SwitchExprAST> expr,
@@ -7134,57 +7967,27 @@ TypePtr TypeChecker::checkSwitchExpr(std::shared_ptr<SwitchExprAST> expr,
   TypePtr resType = nullptr;
 
   size_t caseIndex = 0;
-  for (const auto& c : expr->cases) {
+  for (auto& c : expr->cases) {
     ++caseIndex;
-    TypePtr bindingType =
-        c.patternType ? resolveTypeAST(c.patternType) : nullptr;
-    TypePtr unionTarget = targetType ? targetType->underlyingType() : nullptr;
-    if (bindingType && unionTarget && unionTarget->isUnion() &&
-        !isAssignable(bindingType, targetType)) {
-      error(c.patternType->loc,
-            "Switch case " + std::to_string(caseIndex) +
-                " type '" + bindingType->toString() +
-                "' is not a variant of target union '" +
-                targetType->toString() + "'");
-    }
-    if (c.pattern) {
-      TypePtr patternType = checkExpression(
-          c.pattern, c.rangeEnd ? nullptr : targetType);
-      if (c.rangeEnd) {
-        TypePtr rangeEndType = checkExpression(c.rangeEnd);
-        if (!isNumericPrimitive(targetType)) {
-          error(c.pattern->loc,
-                "Switch range case " + std::to_string(caseIndex) +
-                    " requires a numeric target, but the target has type '" +
-                    (targetType ? targetType->toString() : "unknown") + "'");
-        } else if (!isAssignable(patternType, targetType) ||
-                   !isAssignable(rangeEndType, targetType)) {
-          error(c.pattern->loc,
-                "Switch range bounds '" +
-                    (patternType ? patternType->toString() : "unknown") +
-                    "' and '" +
-                    (rangeEndType ? rangeEndType->toString() : "unknown") +
-                    "' are not compatible with target type '" +
-                    targetType->toString() + "'");
-        }
-      } else if (targetType && patternType &&
-                 !isAssignable(patternType, targetType)) {
-        error(c.pattern->loc,
-              "Switch case " + std::to_string(caseIndex) +
-                  " pattern has type '" + patternType->toString() +
-                  "', which is not compatible with target type '" +
-                  targetType->toString() + "'");
-      }
-    }
     m_symbolTable.enterScope();
-    if (!c.bindingName.empty()) {
-      if (!bindingType && c.pattern) {
-        bindingType = c.pattern->inferredType;
+    if (c.patternAst) {
+      checkPattern(c.patternAst, targetType, true, caseIndex);
+    } else if (c.pattern || c.patternType || !c.bindingName.empty()) {
+      // Legacy fallback if patternAst was not populated
+      TypePtr bindingType =
+          c.patternType ? resolveTypeAST(c.patternType) : nullptr;
+      if (c.pattern) {
+        checkExpression(c.pattern, c.rangeEnd ? nullptr : targetType);
+        if (c.rangeEnd) checkExpression(c.rangeEnd);
       }
-      if (bindingType) {
-        m_symbolTable.defineVar(c.bindingName, bindingType, true);
+      if (!c.bindingName.empty()) {
+        if (!bindingType && c.pattern) bindingType = c.pattern->inferredType;
+        if (bindingType) {
+          m_symbolTable.defineVar(c.bindingName, bindingType, true);
+        }
       }
     }
+
     if (c.body) {
       TypePtr bodyType = checkExpression(c.body, expectedType);
       if (expectedType) {
@@ -7205,6 +8008,10 @@ TypePtr TypeChecker::checkSwitchExpr(std::shared_ptr<SwitchExprAST> expr,
             // Narrower branch value, keep the wider inferred type.
           } else if (isAssignable(resType, bodyType)) {
             resType = bodyType;
+          } else if (bodyType->isVoid() || resType->isVoid()) {
+            resType = Type::makePrimitive("void");
+          } else if (TypePtr commonUnion = findCommonUnionType({resType, bodyType})) {
+            resType = commonUnion;
           } else {
             error(c.body->loc,
                   "Switch-expression branch " + std::to_string(caseIndex) +
@@ -7214,11 +8021,11 @@ TypePtr TypeChecker::checkSwitchExpr(std::shared_ptr<SwitchExprAST> expr,
           }
         }
       }
-      m_symbolTable.exitScope();
     }
+    m_symbolTable.exitScope();
   }
 
-  if (!resType) resType = Type::makePrimitive("int");
+  if (!resType) resType = Type::makePrimitive("void");
   expr->inferredType = resType;
   return resType;
 }
@@ -7706,8 +8513,15 @@ bool TypeChecker::inferGenericStructFromExpected(
 }
 
 TypePtr TypeChecker::checkCastExpr(std::shared_ptr<CastExprAST> expr) {
-  TypePtr sourceType = checkExpression(expr->expr);
   TypePtr targetType = resolveTypeAST(expr->targetTypeAst);
+  TypePtr effCastTarget = targetType ? targetType->underlyingType() : nullptr;
+  TypePtr expectedSource =
+      (std::dynamic_pointer_cast<ArrayLiteralExprAST>(expr->expr) &&
+       effCastTarget &&
+       (effCastTarget->isArray() || isSliceStructType(effCastTarget)))
+          ? targetType
+          : nullptr;
+  TypePtr sourceType = checkExpression(expr->expr, expectedSource);
   if (targetType && targetType->kind != TypeKind::Error) {
     expr->targetTypeAst = makeTypeASTFromType(targetType, expr->loc);
   }
@@ -7824,7 +8638,7 @@ TypePtr TypeChecker::checkCastExpr(std::shared_ptr<CastExprAST> expr) {
       }
     } else if (isIntegerType(effSrc) && isIntegerType(effTarget)) {
       valid = true;
-    } else if (effSrc->equals(effTarget, false)) {
+    } else if (effSrc->equals(effTarget, false) || isAssignable(effSrc, effTarget)) {
       valid = true;
     } else {
       valid = false;
@@ -7903,6 +8717,12 @@ TypePtr TypeChecker::checkArrayLiteralExpr(std::shared_ptr<ArrayLiteralExprAST> 
       expr->inferredType = expectedType;
       return expectedType;
     }
+    if (isStdAnyType(effExpected)) {
+      TypePtr anySlice =
+          makeSliceStructType(Type::makeStruct("std::any"), expr->loc);
+      expr->inferredType = anySlice;
+      return anySlice;
+    }
     TypePtr unknownSlice = makeSliceStructType(Type::makeUnknown(), expr->loc);
     expr->inferredType = unknownSlice;
     return unknownSlice;
@@ -7922,7 +8742,9 @@ TypePtr TypeChecker::checkArrayLiteralExpr(std::shared_ptr<ArrayLiteralExprAST> 
     return expectedType;
   }
 
-  if (isStdAnyType(expectedElemType)) {
+  if (isStdAnyType(expectedElemType) ||
+      (expectedElemType && expectedElemType->underlyingType() &&
+       expectedElemType->underlyingType()->isUnion())) {
     for (const auto& element : expr->elements) {
       TypePtr elemType = checkExpression(element, expectedElemType);
       if (!isAssignable(elemType, expectedElemType)) {
@@ -7937,24 +8759,70 @@ TypePtr TypeChecker::checkArrayLiteralExpr(std::shared_ptr<ArrayLiteralExprAST> 
   }
 
   TypePtr inferredElemType = expectedElemType;
+  std::vector<TypePtr> elemTypes;
+  elemTypes.reserve(expr->elements.size());
+
+  auto needsElementHint = [](const ExprPtr& item) -> bool {
+    if (!item) return false;
+    if (std::dynamic_pointer_cast<ClosureExprAST>(item)) return true;
+    if (auto arr = std::dynamic_pointer_cast<ArrayLiteralExprAST>(item)) {
+      return arr->elements.empty();
+    }
+    if (auto mp = std::dynamic_pointer_cast<MapLiteralExprAST>(item)) {
+      return mp->entries.empty();
+    }
+    return false;
+  };
 
   for (size_t i = 0; i < expr->elements.size(); ++i) {
-    TypePtr t = checkExpression(expr->elements[i], inferredElemType);
-    if (!inferredElemType || inferredElemType->isUnknown()) {
-      if (t && !t->isUnknown()) inferredElemType = t;
-      continue;
+    TypePtr elemHint = expectedElemType
+                           ? expectedElemType
+                           : (needsElementHint(expr->elements[i]) ? inferredElemType
+                                                                   : nullptr);
+    TypePtr t = checkExpression(expr->elements[i], elemHint);
+    elemTypes.push_back(t);
+    if (!expectedElemType && (!inferredElemType || inferredElemType->isUnknown()) &&
+        t && !t->isUnknown()) {
+      inferredElemType = t;
     }
+  }
 
-    if (!t || !inferredElemType->equals(t)) {
-      if ((isVoidPointerType(inferredElemType) &&
-           isAssignable(t, inferredElemType)) ||
-          (isVoidPointerType(expectedElemType) && isAssignable(t, expectedElemType))) {
-        continue;
+  if (expectedElemType) {
+    for (size_t i = 0; i < elemTypes.size(); ++i) {
+      TypePtr t = elemTypes[i];
+      if (!t || !expectedElemType->equals(t)) {
+        if (isVoidPointerType(expectedElemType) && isAssignable(t, expectedElemType)) {
+          continue;
+        }
+        error(expr->loc,
+              "Inconsistent element types in array literal. Expected type `" +
+                  expectedElemType->toString() + "` but found `" +
+                  (t ? t->toString() : "unknown") + "`");
+        break;
       }
-      error(expr->loc,
-            "Inconsistent element types in array literal. Expected type `" +
-                inferredElemType->toString() + "` but found `" +
-                (t ? t->toString() : "unknown") + "`");
+    }
+  } else if (inferredElemType && !inferredElemType->isUnknown()) {
+    size_t mismatchIdx = expr->elements.size();
+    for (size_t i = 0; i < elemTypes.size(); ++i) {
+      TypePtr t = elemTypes[i];
+      if (!t || !inferredElemType->equals(t)) {
+        if (isVoidPointerType(inferredElemType) && isAssignable(t, inferredElemType)) {
+          continue;
+        }
+        mismatchIdx = i;
+        break;
+      }
+    }
+    if (mismatchIdx < expr->elements.size()) {
+      if (TypePtr commonUnion = findCommonUnionType(elemTypes)) {
+        inferredElemType = commonUnion;
+      } else {
+        TypePtr t = elemTypes[mismatchIdx];
+        error(expr->loc,
+              "Inconsistent element types in array literal. Expected type `" +
+                  inferredElemType->toString() + "` but found `" +
+                  (t ? t->toString() : "unknown") + "`");
+      }
     }
   }
 
@@ -8106,6 +8974,33 @@ TypePtr TypeChecker::checkIndexExpr(std::shared_ptr<IndexExprAST> expr) {
       expr->inferredType = Type::makeError();
       return expr->inferredType;
     }
+  }
+
+  if (isStdRangeType(indexType)) {
+    if (targetType->isStruct() && targetType->name == "std::string") {
+      expr->inferredType = Type::makeStruct("std::string");
+      return expr->inferredType;
+    }
+    if (targetType->isArray() || isSliceStructType(targetType)) {
+      TypePtr elem = targetType->isArray() ? targetType->elementType
+                                           : sliceElementType(targetType);
+      if (targetType->isArray() &&
+          ((rawTargetType && rawTargetType->isConst) ||
+           isExprConstLvalue(expr->target)) &&
+          elem && !elem->isPointer() && !elem->isConst) {
+        auto copy = std::make_shared<Type>(*elem);
+        copy->isConst = true;
+        elem = copy;
+      }
+      TypePtr sliceType = makeSliceStructType(elem, expr->loc);
+      expr->inferredType = sliceType;
+      return sliceType;
+    }
+    diagError(expr->loc, "E0608",
+              "Cannot slice value of type '" + rawTargetType->toString() +
+                  "' with 'std::range'");
+    expr->inferredType = Type::makeError();
+    return expr->inferredType;
   }
 
   if (targetType->isTuple()) {
@@ -8336,14 +9231,34 @@ void TypeChecker::resetExprInferredTypes(ExprPtr expr) {
       for (const auto& st : node->statements) clearStmt(st);
       clearExpr(node->yieldExpr);
     } else if (auto node = std::dynamic_pointer_cast<IfExprAST>(current)) {
+      clearStmt(node->initDecl);
       clearExpr(node->condition);
       clearExpr(node->thenBranch);
       clearExpr(node->elseBranch);
     } else if (auto node = std::dynamic_pointer_cast<SwitchExprAST>(current)) {
       clearExpr(node->targetExpr);
+      std::function<void(const PatternPtr&)> clearPat =
+          [&](const PatternPtr& pat) {
+            if (!pat) return;
+            pat->resolvedType.reset();
+            pat->resolvedRestType.reset();
+            pat->resolvedUnionTag = -1;
+            pat->unwrapAny = false;
+            pat->unwrapUnion = false;
+            pat->derefPointer = false;
+            clearExpr(pat->expr);
+            clearExpr(pat->rangeEnd);
+            for (auto& f : pat->fields) {
+              f.resolvedFieldIndex = -1;
+              f.resolvedFieldName.clear();
+              clearPat(f.pattern);
+            }
+            for (auto& e : pat->elements) clearPat(e);
+          };
       for (const auto& c : node->cases) {
         clearExpr(c.pattern);
         clearExpr(c.rangeEnd);
+        clearPat(c.patternAst);
         clearExpr(c.body);
       }
     } else if (auto node = std::dynamic_pointer_cast<ClosureExprAST>(current)) {

@@ -75,6 +75,7 @@ private:
     ExprPtr parseBitwiseAnd();
     ExprPtr parseEquality();
     ExprPtr parseRelational();
+    ExprPtr parseRange();
     ExprPtr parseShift();
     ExprPtr parseAdditive();
     ExprPtr parseMultiplicative();
@@ -85,6 +86,7 @@ private:
 
     ExprPtr parseIfExpression();
     ExprPtr parseSwitchExpression();
+    PatternPtr parsePattern(bool isTopLevel);
     ExprPtr parseBlockExpression();
     ExprPtr parseClosureExpression();
     ExprPtr parseStructInitExpression(TypeASTPtr typeAst);

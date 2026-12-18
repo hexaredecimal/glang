@@ -314,20 +314,68 @@ public:
 
 class IfExprAST : public ExprAST {
 public:
+    StmtPtr initDecl{nullptr};  // Optional VarDeclStmtAST e.g. `if (auto x = expr)`
     ExprPtr condition;
     ExprPtr thenBranch;
     ExprPtr elseBranch;
-    IfExprAST(Location l, ExprPtr cond, ExprPtr thenB, ExprPtr elseB)
-        : ExprAST(std::move(l)), condition(std::move(cond)), thenBranch(std::move(thenB)), elseBranch(std::move(elseB)) {}
+    IfExprAST(Location l, ExprPtr cond, ExprPtr thenB, ExprPtr elseB, StmtPtr init = nullptr)
+        : ExprAST(std::move(l)), initDecl(std::move(init)), condition(std::move(cond)),
+          thenBranch(std::move(thenB)), elseBranch(std::move(elseB)) {}
     std::string toTreeString(int indent = 0) const override;
 };
 
+enum class PatternKind {
+    Wildcard,
+    Value,
+    Range,
+    Binding,
+    TypeOnly,
+    Struct,
+    Array,
+    Tuple
+};
+
+struct PatternAST;
+using PatternPtr = std::shared_ptr<PatternAST>;
+
+struct PatternField {
+    std::string fieldName;          // Empty if positional
+    PatternPtr pattern{nullptr};
+    int resolvedFieldIndex{-1};
+    std::string resolvedFieldName;
+};
+
+struct PatternAST {
+    Location loc;
+    PatternKind kind{PatternKind::Wildcard};
+
+    ExprPtr expr{nullptr};          // Value or range start
+    ExprPtr rangeEnd{nullptr};      // Range end
+
+    TypeASTPtr typeAst{nullptr};    // TypeOnly, typed Binding, or Struct
+    std::string bindingName;        // Binding variable name
+
+    std::vector<PatternField> fields;       // Struct destructuring fields
+    std::vector<PatternPtr> elements;       // Array/Slice/Tuple elements
+    bool hasRest{false};
+    std::string restBindingName;
+
+    // Populated by TypeChecker
+    TypePtr resolvedType{nullptr};
+    TypePtr resolvedRestType{nullptr};
+    int resolvedUnionTag{-1};
+    bool unwrapAny{false};
+    bool unwrapUnion{false};
+    bool derefPointer{false};
+};
+
 struct SwitchCase {
-  ExprPtr pattern;  // NOTE: nullptr if default or type-only pattern
-  ExprPtr rangeEnd; // NOTE: nullptr for a single-value pattern
+  ExprPtr pattern{nullptr};  // NOTE: nullptr if default or patternAst-only
+  ExprPtr rangeEnd{nullptr}; // NOTE: nullptr for a single-value pattern
   TypeASTPtr patternType{nullptr};
   std::string bindingName;
-  ExprPtr body;     // NOTE: Expr or BlockExpr
+  ExprPtr body{nullptr};     // NOTE: Expr or BlockExpr
+  PatternPtr patternAst{nullptr};
 };
 
 class SwitchExprAST : public ExprAST {

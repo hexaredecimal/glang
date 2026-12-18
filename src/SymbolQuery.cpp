@@ -6,6 +6,7 @@
 #include <cmath>
 #include <sstream>
 #include <unordered_set>
+#include <functional>
 
 namespace Glang {
 
@@ -1141,6 +1142,44 @@ void SymbolQueryEngine::visitStmt(const StmtPtr& stmt, int scopeId) {
         vEntry.isConst = vStmt->isConst;
         vEntry.isStatic = vStmt->isStatic;
         addSymbol(std::move(vEntry));
+    } else if (auto sbStmt = std::dynamic_pointer_cast<StructuralBindingStmtAST>(stmt)) {
+        if (sbStmt->initializer) {
+            visitExpr(sbStmt->initializer, scopeId);
+        }
+        TypePtr st = sbStmt->inferredType ? sbStmt->inferredType->underlyingType() : nullptr;
+        for (size_t i = 0; i < sbStmt->symbols.size(); ++i) {
+            const std::string& symName = sbStmt->symbols[i];
+            if (symName == "_") continue;
+            TypePtr elemType = nullptr;
+            if (st) {
+                if (st->isTuple() && i < st->tupleElementTypes.size()) {
+                    elemType = st->tupleElementTypes[i];
+                } else if (st->isArray()) {
+                    elemType = st->elementType;
+                } else if (st->isStruct() && st->name == "Slice" && st->typeArgs.size() == 1) {
+                    elemType = st->typeArgs[0];
+                } else if (st->isStruct() && i < st->fields.size()) {
+                    elemType = st->fields[i].type;
+                }
+            }
+            std::string typeStr = elemType ? elemType->toString() : "auto";
+            std::string sig = (sbStmt->isConst ? "const " : "") + typeStr + " " + symName;
+            SymbolEntry entry;
+            entry.name = symName;
+            entry.qualifiedName = symName;
+            entry.kind = sbStmt->isConst ? "constant" : "variable";
+            entry.type = elemType;
+            entry.typeStr = typeStr;
+            entry.signature = sig;
+            entry.doc = sbStmt->doc;
+            entry.declLoc = sbStmt->loc;
+            entry.nameLoc = findVarDeclNameLocation(sbStmt->loc, symName);
+            entry.endLoc = entry.nameLoc;
+            entry.scopeId = scopeId;
+            entry.isConst = sbStmt->isConst;
+            entry.isStatic = sbStmt->isStatic;
+            addSymbol(std::move(entry));
+        }
     } else if (auto eStmt = std::dynamic_pointer_cast<ExprStmtAST>(stmt)) {
         visitExpr(eStmt->expr, scopeId);
     } else if (auto rStmt = std::dynamic_pointer_cast<ReturnStmtAST>(stmt)) {
@@ -1200,13 +1239,28 @@ void SymbolQueryEngine::visitExpr(const ExprPtr& expr, int scopeId) {
         }
         if (blkExpr->yieldExpr) visitExpr(blkExpr->yieldExpr, blkScopeId);
     } else if (auto ifExpr = std::dynamic_pointer_cast<IfExprAST>(expr)) {
-        visitExpr(ifExpr->condition, scopeId);
-        visitExpr(ifExpr->thenBranch, scopeId);
-        if (ifExpr->elseBranch) visitExpr(ifExpr->elseBranch, scopeId);
+        int ifScopeId = scopeId;
+        if (ifExpr->initDecl) {
+            ifScopeId = addScope(scopeId, ifExpr->loc, ifExpr->loc);
+            visitStmt(ifExpr->initDecl, ifScopeId);
+        }
+        visitExpr(ifExpr->condition, ifScopeId);
+        visitExpr(ifExpr->thenBranch, ifScopeId);
+        if (ifExpr->elseBranch) visitExpr(ifExpr->elseBranch, ifScopeId);
     } else if (auto swExpr = std::dynamic_pointer_cast<SwitchExprAST>(expr)) {
         visitExpr(swExpr->targetExpr, scopeId);
+        std::function<void(const PatternPtr&, int)> visitPat =
+            [&](const PatternPtr& pat, int sId) {
+                if (!pat) return;
+                if (pat->expr) visitExpr(pat->expr, sId);
+                if (pat->rangeEnd) visitExpr(pat->rangeEnd, sId);
+                for (const auto& f : pat->fields) visitPat(f.pattern, sId);
+                for (const auto& e : pat->elements) visitPat(e, sId);
+            };
         for (const auto& c : swExpr->cases) {
             if (c.pattern) visitExpr(c.pattern, scopeId);
+            if (c.rangeEnd) visitExpr(c.rangeEnd, scopeId);
+            if (c.patternAst) visitPat(c.patternAst, scopeId);
             if (c.body) visitExpr(c.body, scopeId);
         }
     } else if (auto clsExpr = std::dynamic_pointer_cast<ClosureExprAST>(expr)) {

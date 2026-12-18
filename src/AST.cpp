@@ -218,6 +218,9 @@ std::string BlockExprAST::toTreeString(int indent) const {
 
 std::string IfExprAST::toTreeString(int indent) const {
     std::string res = makeIndent(indent) + "IfExpr" + typeAnnot(inferredType) + "\n";
+    if (initDecl) {
+        res += makeIndent(indent + 1) + "Init:\n" + initDecl->toTreeString(indent + 2) + "\n";
+    }
     res += makeIndent(indent + 1) + "Condition:\n" + (condition ? condition->toTreeString(indent + 2) : makeIndent(indent + 2) + "<null>") + "\n";
     res += makeIndent(indent + 1) + "Then:\n" + (thenBranch ? thenBranch->toTreeString(indent + 2) : makeIndent(indent + 2) + "<null>");
     if (elseBranch) {
@@ -226,13 +229,65 @@ std::string IfExprAST::toTreeString(int indent) const {
     return res;
 }
 
+static std::string patternToSummary(const PatternPtr& pat) {
+    if (!pat) return "default";
+    switch (pat->kind) {
+        case PatternKind::Wildcard:
+            return "_";
+        case PatternKind::Value:
+            return pat->expr ? pat->expr->toTreeString(0) : "<val>";
+        case PatternKind::Range:
+            return (pat->expr ? pat->expr->toTreeString(0) : "?") + ".." +
+                   (pat->rangeEnd ? pat->rangeEnd->toTreeString(0) : "?");
+        case PatternKind::Binding:
+            return (pat->typeAst ? pat->typeAst->name + " " : "") + pat->bindingName;
+        case PatternKind::TypeOnly:
+            return pat->typeAst ? pat->typeAst->name : (pat->resolvedType ? pat->resolvedType->toString() : "<type>");
+        case PatternKind::Struct: {
+            std::string out = (pat->typeAst ? pat->typeAst->name : "<struct>") + "{";
+            for (size_t i = 0; i < pat->fields.size(); ++i) {
+                if (i) out += ", ";
+                if (!pat->fields[i].fieldName.empty()) out += pat->fields[i].fieldName + ": ";
+                out += patternToSummary(pat->fields[i].pattern);
+            }
+            return out + "}";
+        }
+        case PatternKind::Array: {
+            std::string out = "[";
+            for (size_t i = 0; i < pat->elements.size(); ++i) {
+                if (i) out += ", ";
+                out += patternToSummary(pat->elements[i]);
+            }
+            if (pat->hasRest) {
+                if (!pat->elements.empty()) out += ", ";
+                out += "..." + pat->restBindingName;
+            }
+            return out + "]";
+        }
+        case PatternKind::Tuple: {
+            std::string out = "(";
+            for (size_t i = 0; i < pat->elements.size(); ++i) {
+                if (i) out += ", ";
+                out += patternToSummary(pat->elements[i]);
+            }
+            return out + ")";
+        }
+    }
+    return "<pattern>";
+}
+
 std::string SwitchExprAST::toTreeString(int indent) const {
     std::string res = makeIndent(indent) + "SwitchExpr" + typeAnnot(inferredType) + "\n";
     res += makeIndent(indent + 1) + "Target:\n" + (targetExpr ? targetExpr->toTreeString(indent + 2) : makeIndent(indent + 2) + "<null>");
     for (const auto& c : cases) {
-        std::string pattern = c.pattern ? c.pattern->toTreeString(0) : "default";
-        if (c.rangeEnd) {
-            pattern += ".." + c.rangeEnd->toTreeString(0);
+        std::string pattern;
+        if (c.patternAst) {
+            pattern = patternToSummary(c.patternAst);
+        } else {
+            pattern = c.pattern ? c.pattern->toTreeString(0) : "default";
+            if (c.rangeEnd) {
+                pattern += ".." + c.rangeEnd->toTreeString(0);
+            }
         }
         res += "\n" + makeIndent(indent + 1) + "Case (" + pattern + "):\n";
         res += c.body ? c.body->toTreeString(indent + 2) : makeIndent(indent + 2) + "<null>";
