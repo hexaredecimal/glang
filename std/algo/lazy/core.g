@@ -76,6 +76,9 @@ std::Lazy<char> to_lazy(std::string value) =>
 /// A lazy sequence is already lazy.
 std::Lazy<T> to_lazy<T>(std::Lazy<T> source) => source;
 
+/// Wrap a half-open `std::range` as a lazy sequence of integers.
+std::Lazy<int> to_lazy(std::range r) => range(r.start, r.end, 1);
+
 /// Iterate the entries of a hashmap as `(key, value)` pairs.
 std::Lazy<std::Pair<Key, Value>> to_lazy<Key, Value>(Value[Key] values) =>
     lazy_from<std::Pair<Key, Value>, Value[Key]>(values);

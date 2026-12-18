@@ -38,3 +38,24 @@ T next(std::Iterator<T>* self) {
     self.index += 1;
     return value;
 }
+
+/// A forward iterator over a `std::range`.
+struct std::RangeIterator {
+    int current;
+    int end;
+}
+
+/// Create an iterator over a half-open `std::range`.
+std::RangeIterator iter(std::range r) =>
+    std::RangeIterator{current: r.start, end: r.end};
+
+/// Report whether the range iterator has another integer.
+bool has_next(const std::RangeIterator* self) =>
+    self.current < self.end;
+
+/// Return the next integer in the range and advance.
+int next(std::RangeIterator* self) {
+    int value = self.current;
+    self.current += 1;
+    return value;
+}

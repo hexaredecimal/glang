@@ -9,6 +9,12 @@ struct std {}
 /// Unicode-aware helpers live in `std.string`.
 struct std::string {}
 
+/// A half-open integer range `[start, end)` produced by the `..` operator.
+struct std::range {
+    int start;
+    int end;
+}
+
 /// Return the number of elements in a slice.
 ///
 /// This compiler intrinsic backs slice `.length` access.
