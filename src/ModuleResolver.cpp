@@ -72,24 +72,45 @@ ModuleResolver ModuleResolver::forExecutable(
 
   const char* configuredStdlib = std::getenv("GLANG_STDLIB");
   if (configuredStdlib && *configuredStdlib) {
-    resolver.m_standardLibraryRoots.insert(
-        resolver.m_standardLibraryRoots.begin(), fs::path(configuredStdlib));
+    resolver.m_standardLibraryRoots.push_back(fs::path(configuredStdlib));
   }
 
   if (!executablePath.empty()) {
-    const fs::path executable = locateExecutable(executablePath);
+    fs::path executable = locateExecutable(executablePath);
+    std::error_code canonicalError;
+    const fs::path canonical =
+        fs::weakly_canonical(executable, canonicalError);
+    if (!canonicalError) {
+      executable = canonical;
+    }
     const fs::path binDir = executable.parent_path();
-    resolver.m_standardLibraryRoots.push_back(binDir);
-    resolver.m_standardLibraryRoots.push_back(binDir.parent_path());
-    resolver.m_standardLibraryRoots.push_back(binDir / "share" / "glang");
-    resolver.m_standardLibraryRoots.push_back(binDir / "lib" / "glang");
-    resolver.m_standardLibraryRoots.push_back(
-        binDir.parent_path() / "share" / "glang");
-    resolver.m_standardLibraryRoots.push_back(
-        binDir.parent_path() / "lib" / "glang");
-  } else {
-    std::error_code error;
-    resolver.m_standardLibraryRoots.push_back(fs::current_path(error));
+    const fs::path prefixDir = binDir.parent_path();
+
+    // Conventional layouts relative to the compiler executable:
+    //   <prefix>/bin/gcli      -> <prefix>/std/... or <prefix>/lib/glang/std/...
+    //   <repo>/build/gcli      -> <repo>/std/...
+    //   <prefix>/share/glang/std/... and <prefix>/lib/glang/std/...
+    std::vector<fs::path> roots = {
+        binDir,
+        binDir / "share" / "glang",
+        binDir / "lib" / "glang",
+        prefixDir,
+        prefixDir / "share" / "glang",
+        prefixDir / "lib" / "glang",
+    };
+    for (const auto& root : roots) {
+      if (!root.empty()) {
+        resolver.m_standardLibraryRoots.push_back(root);
+      }
+    }
+  }
+
+  // Development fallback: allow running the compiler from a checkout where
+  // the standard library sits next to the current working directory.
+  std::error_code cwdError;
+  const fs::path cwd = fs::current_path(cwdError);
+  if (!cwdError) {
+    resolver.m_standardLibraryRoots.push_back(cwd);
   }
 
   return resolver;

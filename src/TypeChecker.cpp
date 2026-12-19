@@ -3,6 +3,7 @@
 #include "compiler/Parser.hpp"
 #include <fstream>
 #include <algorithm>
+#include <filesystem>
 #include <iostream>
 #include <functional>
 #include <unordered_set>
@@ -2066,25 +2067,47 @@ void TypeChecker::processImports(std::shared_ptr<ProgramAST> program) {
           }
           relativePath += ".g";
 
-          std::vector<std::string> searchPaths = {
-              relativePath,
-              "std/" + relativePath,
-              "../" + relativePath,
-              "../std/" + relativePath,
-              "examples/" + relativePath,
-              "../examples/" + relativePath,
-              "/app/applet/cpp/" + relativePath,
-              "/app/applet/cpp/std/" + relativePath,
-              "/app/applet/cpp/examples/" + relativePath};
-
           bool loaded = false;
-          for (const auto& sp : searchPaths) {
-            std::ifstream f(sp);
-            if (f.is_open()) {
-              sourceCode = std::string((std::istreambuf_iterator<char>(f)),
-                                       std::istreambuf_iterator<char>());
+          std::string importerPath = importStmt.loc.filename;
+          auto importerIt = m_modulePaths.find(importerPath);
+          if (importerIt != m_modulePaths.end()) {
+            importerPath = importerIt->second;
+          }
+
+          if (m_moduleResolver) {
+            auto resolved = m_moduleResolver->load(modPath, importerPath);
+            if (resolved) {
+              sourceCode = std::move(resolved->source);
+              m_modulePaths[modPath] = resolved->path.string();
               loaded = true;
-              break;
+            }
+          }
+
+          if (!loaded && !m_moduleResolver) {
+            std::vector<std::string> searchPaths = {
+                relativePath,
+                "std/" + relativePath,
+                "../" + relativePath,
+                "../std/" + relativePath,
+                "examples/" + relativePath,
+                "../examples/" + relativePath,
+                "/app/applet/cpp/" + relativePath,
+                "/app/applet/cpp/std/" + relativePath,
+                "/app/applet/cpp/examples/" + relativePath};
+
+            for (const auto& sp : searchPaths) {
+              std::ifstream f(sp);
+              if (f.is_open()) {
+                sourceCode = std::string((std::istreambuf_iterator<char>(f)),
+                                         std::istreambuf_iterator<char>());
+                std::error_code pathError;
+                std::filesystem::path absolute =
+                    std::filesystem::absolute(sp, pathError);
+                m_modulePaths[modPath] =
+                    pathError ? sp : absolute.lexically_normal().string();
+                loaded = true;
+                break;
+              }
             }
           }
 
@@ -2230,7 +2253,10 @@ void TypeChecker::importPreludeIfAvailable(std::shared_ptr<ProgramAST> program) 
       "std/prelude.g", "prelude.g", "../std/prelude.g",
       "/app/applet/cpp/std/prelude.g"};
   bool found = m_virtualModuleSources.count("std.prelude") > 0;
-  if (!found) {
+  if (!found && m_moduleResolver) {
+    found = m_moduleResolver->load("std.prelude", program->loc.filename).has_value();
+  }
+  if (!found && !m_moduleResolver) {
     for (const auto& sp : searchPaths) {
       std::ifstream f(sp);
       if (f.is_open()) {
@@ -2257,6 +2283,7 @@ TypeCheckResult TypeChecker::check(std::shared_ptr<ProgramAST> program) {
   m_recordedAttributeSites.clear();
   m_validatedAttributeStructs.clear();
   m_autoClosureVars.clear();
+  m_modulePaths.clear();
   m_activeImports.clear();
   m_importStack.clear();
   m_importedModules.clear();

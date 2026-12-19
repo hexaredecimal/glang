@@ -13,6 +13,7 @@
 #include "compiler/GoCodeGen.hpp"
 #include "compiler/Lexer.hpp"
 #include "compiler/Parser.hpp"
+#include "compiler/Project.hpp"
 #include "compiler/TypeChecker.hpp"
 
 #define LOG_IMPLEMENTATION
@@ -24,6 +25,75 @@
 
 
 using namespace Glang;
+
+static std::string g_executablePath;
+
+static std::filesystem::path absolute_normalized(
+    const std::filesystem::path& path) {
+  std::error_code error;
+  std::filesystem::path absolute = std::filesystem::absolute(path, error);
+  return error ? path : absolute.lexically_normal();
+}
+
+static ModuleResolver resolver_for_source(const std::string& filePath) {
+  std::vector<std::filesystem::path> includeDirs;
+  const std::filesystem::path sourcePath = absolute_normalized(filePath);
+  if (!sourcePath.parent_path().empty()) {
+    includeDirs.push_back(sourcePath.parent_path());
+  }
+
+  ProjectConfig project;
+  std::string projectError;
+  if (ProjectConfig::find(sourcePath.parent_path(), project, projectError)) {
+    includeDirs.push_back(project.root);
+    const std::filesystem::path entryPath =
+        project.entry.is_absolute() ? project.entry : project.root / project.entry;
+    if (!entryPath.parent_path().empty()) {
+      includeDirs.push_back(entryPath.parent_path());
+    }
+    for (const auto& directory : project.includeDirs) {
+      includeDirs.push_back(directory.is_absolute() ? directory
+                                                   : project.root / directory);
+    }
+  }
+  return ModuleResolver::forExecutable(g_executablePath, std::move(includeDirs));
+}
+
+static bool find_current_project(ProjectConfig& project) {
+  std::string error;
+  if (!ProjectConfig::find(std::filesystem::current_path(), project, error)) {
+    std::cerr << "error: " << error << std::endl;
+    return false;
+  }
+  return true;
+}
+
+static std::filesystem::path project_entry_path(const ProjectConfig& project) {
+  return project.entry.is_absolute() ? project.entry : project.root / project.entry;
+}
+
+static std::filesystem::path project_binary_path(const ProjectConfig& project) {
+  std::filesystem::path binary = project.root / "build" / project.name;
+#if defined(_WIN32) || defined(_WIN64)
+  binary += ".exe";
+#endif
+  return binary;
+}
+
+static std::filesystem::path go_source_path(
+    const std::filesystem::path& binaryPath) {
+  std::filesystem::path goPath = binaryPath;
+  goPath.replace_extension(".go");
+  const std::string filename = goPath.filename().string();
+  const std::string testSuffix = "_test.go";
+  if (filename.size() >= testSuffix.size() &&
+      filename.compare(filename.size() - testSuffix.size(), testSuffix.size(),
+                       testSuffix) == 0) {
+    goPath = binaryPath;
+    goPath.replace_extension(".main.go");
+  }
+  return goPath;
+}
 
 bool write_source(const std::string& path, const std::string& source) {
   std::ofstream outFile(path);
@@ -106,7 +176,7 @@ static void report_diagnostic(
 }
 
 bool compile(std::string& filePath, std::string targetOutPath,
-             bool printSource) {
+             bool printSource, const ModuleResolver* resolver = nullptr) {
   std::string code = "";
   std::ifstream file(filePath);
   if (!file.is_open()) {
@@ -124,6 +194,9 @@ bool compile(std::string& filePath, std::string targetOutPath,
   auto ast = parser.parseProgram();
 
   TypeChecker typeChecker;
+  if (resolver) {
+    typeChecker.setModuleResolver(resolver);
+  }
   TypeCheckResult checkResult = typeChecker.check(ast);
 
   GoCodeGen codeGen;
@@ -222,8 +295,9 @@ void build_file(args::Subparser& parser) {
     std::string& input_path = file.Get();
     const std::string outputPath =
         outfile ? outfile.Get() : (goSource ? "output.go" : "output.exe");
+    ModuleResolver resolver = resolver_for_source(input_path);
     if (goSource) {
-      if (!compile(input_path, outputPath, _stdout.Get())) {
+      if (!compile(input_path, outputPath, _stdout.Get(), &resolver)) {
         std::exit(EXIT_FAILURE);
       }
         if (!_stdout.Get()) {
@@ -239,11 +313,10 @@ void build_file(args::Subparser& parser) {
     }
 
     std::filesystem::path binaryPath(outputPath);
-    std::filesystem::path goPath(binaryPath);
-    goPath.replace_extension(".go");
+    std::filesystem::path goPath = go_source_path(binaryPath);
     const std::string goPathString = goPath.string();
     const std::string binaryPathString = binaryPath.string();
-    if (!compile(input_path, goPathString, false)) {
+    if (!compile(input_path, goPathString, false, &resolver)) {
       std::exit(EXIT_FAILURE);
     }
 
@@ -262,10 +335,107 @@ void build_file(args::Subparser& parser) {
       std::cerr << "error: failed to build Go executable" << std::endl;
       std::exit(EXIT_FAILURE);
     }
-  } else
-    std::cout << "TODO: Build project";
+    return;
+  }
+
+  ProjectConfig project;
+  if (!find_current_project(project)) {
+    std::exit(EXIT_FAILURE);
+  }
+  std::string entryPath = project_entry_path(project).string();
+  ModuleResolver resolver = project.moduleResolver(g_executablePath);
+  const std::string defaultOutput =
+      (project.root / "build" / project.name).string();
+
+  if (goSource) {
+    const std::string outputPath = outfile ? outfile.Get() : defaultOutput + ".go";
+    std::error_code dirError;
+    const std::filesystem::path outputParent =
+        std::filesystem::path(outputPath).parent_path();
+    if (!outputParent.empty()) {
+      std::filesystem::create_directories(outputParent, dirError);
+      if (dirError) {
+        std::cerr << "error: failed to create output directory `"
+                  << outputParent.string() << "`: " << dirError.message()
+                  << std::endl;
+        std::exit(EXIT_FAILURE);
+      }
+    }
+    if (!compile(entryPath, outputPath, _stdout.Get(), &resolver)) {
+      std::exit(EXIT_FAILURE);
+    }
+    if (!_stdout.Get()) {
+      Nob_Cmd format = {};
+      nob_cmd_append(&format, "go", "fmt", outputPath.c_str());
+      if (!nob_cmd_run(&format)) {
+        std::cerr << "error: failed to format generated Go source"
+                  << std::endl;
+        std::exit(EXIT_FAILURE);
+      }
+    }
+    return;
+  }
+
+  std::filesystem::path binaryPath;
+  if (outfile) {
+    binaryPath = outfile.Get();
+  } else {
+    binaryPath = project_binary_path(project);
+  }
+  std::filesystem::path goPath = go_source_path(binaryPath);
+  const std::string goPathString = goPath.string();
+  const std::string binaryPathString = binaryPath.string();
+  std::error_code dirError;
+  if (!binaryPath.parent_path().empty()) {
+    std::filesystem::create_directories(binaryPath.parent_path(), dirError);
+    if (dirError) {
+      std::cerr << "error: failed to create output directory `"
+                << binaryPath.parent_path().string() << "`: "
+                << dirError.message() << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+  }
+  if (!compile(entryPath, goPathString, false, &resolver)) {
+    std::exit(EXIT_FAILURE);
+  }
+
+  Nob_Cmd format = {};
+  nob_cmd_append(&format, "go", "fmt", goPathString.c_str());
+  if (!nob_cmd_run(&format)) {
+    std::cerr << "error: failed to format generated Go source" << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
+
+  Nob_Cmd cmd = {};
+  nob_cmd_append(&cmd, "go", "build", "-o", binaryPathString.c_str(),
+                 goPathString.c_str());
+  if (!nob_cmd_run(&cmd)) {
+    std::cerr << "error: failed to build Go executable" << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
+  std::cout << "Built " << binaryPathString << std::endl;
 }
 
+
+void init_project(args::Subparser& parser) {
+  args::Positional<std::string> directory(
+      parser, "DIR", "Directory to initialize (default: current directory).",
+      args::Options::None);
+  parser.Parse();
+
+  const std::filesystem::path target =
+      directory ? std::filesystem::path(directory.Get())
+                : std::filesystem::current_path();
+  std::string error;
+  if (!ProjectConfig::initialize(target, error)) {
+    std::cerr << "error: " << error << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
+  const std::filesystem::path root = absolute_normalized(target);
+  std::cout << "Initialized Glang project in " << root.string() << std::endl;
+  std::cout << "  glang.toml" << std::endl;
+  std::cout << "  src/main.g" << std::endl;
+}
 
 void run(args::Subparser& parser) {
   args::Positional<std::string> file(parser, "FILE", "Source file to run.",
@@ -283,59 +453,79 @@ void run(args::Subparser& parser) {
     return;
   }
 
+  std::string sourcePath;
+  ModuleResolver resolver = ModuleResolver::forExecutable(g_executablePath);
   if (file) {
-    std::filesystem::path generatedPath =
-        std::filesystem::temp_directory_path() /
-        ("glang_run_" +
-         std::to_string(std::chrono::steady_clock::now()
-                            .time_since_epoch()
-                            .count()) +
-         ".go");
-    const std::string generatedSource = generatedPath.string();
-    if (!compile(args::get(file), generatedSource, false)) {
-      std::exit(EXIT_FAILURE);
-    }
-
-    Nob_Cmd format = {};
-    nob_cmd_append(&format, "go", "fmt", generatedSource.c_str());
-    if (!nob_cmd_run(&format)) {
-      std::cerr << "error: failed to format generated Go source" << std::endl;
-      std::exit(EXIT_FAILURE);
-    }
-
-    Nob_Cmd cmd = {};
-    nob_cmd_append(&cmd, "go", "run", generatedSource.c_str());
-    const bool runSucceeded = nob_cmd_run(&cmd);
-    std::error_code cleanupError;
-    std::filesystem::remove(generatedPath, cleanupError);
-    if (cleanupError) {
-      std::cerr << "error: failed to remove generated Go source `"
-                << generatedSource << "`: " << cleanupError.message()
-                << std::endl;
-      std::exit(EXIT_FAILURE);
-    }
-    if (!runSucceeded) {
-      std::cerr << "error: compiled Go program exited unsuccessfully"
-                << std::endl;
-      std::exit(EXIT_FAILURE);
-    }
+    sourcePath = args::get(file);
+    resolver = resolver_for_source(sourcePath);
   } else {
-    std::cout << "Running project\n";
+    ProjectConfig project;
+    if (!find_current_project(project)) {
+      std::exit(EXIT_FAILURE);
+    }
+    sourcePath = project_entry_path(project).string();
+    resolver = project.moduleResolver(g_executablePath);
+    std::cout << "Running " << project.name << std::endl;
+  }
+
+  std::filesystem::path generatedPath =
+      std::filesystem::temp_directory_path() /
+      ("glang_run_" +
+       std::to_string(std::chrono::steady_clock::now()
+                          .time_since_epoch()
+                          .count()) +
+       ".go");
+  const std::string generatedSource = generatedPath.string();
+  if (!compile(sourcePath, generatedSource, false, &resolver)) {
+    std::exit(EXIT_FAILURE);
+  }
+
+  Nob_Cmd format = {};
+  nob_cmd_append(&format, "go", "fmt", generatedSource.c_str());
+  if (!nob_cmd_run(&format)) {
+    std::cerr << "error: failed to format generated Go source" << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
+
+  Nob_Cmd cmd = {};
+  nob_cmd_append(&cmd, "go", "run", generatedSource.c_str());
+  const bool runSucceeded = nob_cmd_run(&cmd);
+  std::error_code cleanupError;
+  std::filesystem::remove(generatedPath, cleanupError);
+  if (cleanupError) {
+    std::cerr << "error: failed to remove generated Go source `"
+              << generatedSource << "`: " << cleanupError.message()
+              << std::endl;
+    std::exit(EXIT_FAILURE);
+  }
+  if (!runSucceeded) {
+    std::cerr << "error: compiled Go program exited unsuccessfully"
+              << std::endl;
+    std::exit(EXIT_FAILURE);
   }
 }
 
 
 int main(int argc, char** argv) {
+  if (argc > 0 && argv[0]) {
+    g_executablePath = argv[0];
+  }
+
   args::ArgumentParser parser(
       "glang cli", "The command line interface for the glang compiler");
 
   args::Group commands(parser, "commands");
 
-  args::Command build_command(commands, "build",
-                              "Build the project or source file.", &build_file);
+  args::Command build_command(
+      commands, "build",
+      "Build a source file or the current glang.toml project.", &build_file);
 
-  args::Command run_command(commands, "run", "Run the project or source file.",
-                            &run);
+  args::Command run_command(
+      commands, "run",
+      "Run a source file or the current glang.toml project.", &run);
+
+  args::Command init_command(
+      commands, "init", "Create a new glang.toml project.", &init_project);
 
   args::HelpFlag help(parser, "HELP", "Display this help menu.", {'h', "help"});
 

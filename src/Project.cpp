@@ -325,9 +325,10 @@ bool ProjectConfig::initialize(const fs::path& directory, std::string& error) {
       error = "Could not write project entry file: " + entry.string();
       return false;
     }
-    source << "import std.io.print;\n\n"
+    source << "import std.prelude;\n"
+           << "import std.print;\n\n"
            << "void main() {\n"
-           << "  println(\"Hello from " << escapeTomlString(projectName)
+           << "  std::println(\"Hello from " << escapeTomlString(projectName)
            << "!\");\n"
            << "}\n";
   }
@@ -337,8 +338,12 @@ bool ProjectConfig::initialize(const fs::path& directory, std::string& error) {
 ModuleResolver ProjectConfig::moduleResolver(
     const fs::path& executablePath) const {
   std::vector<fs::path> directories;
-  directories.reserve(includeDirs.size() + 1);
+  directories.reserve(includeDirs.size() + 2);
   directories.push_back(root);
+  const fs::path entryPath = entry.is_absolute() ? entry : root / entry;
+  if (!entryPath.parent_path().empty()) {
+    directories.push_back(entryPath.parent_path());
+  }
   for (const auto& directory : includeDirs) {
     directories.push_back(directory.is_absolute() ? directory
                                                   : root / directory);
