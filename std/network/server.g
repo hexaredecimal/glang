@@ -104,7 +104,7 @@ void serve_http_connection(
         metrics_inc_requests(metrics);
 
         std::network::Response resp = router.handle(req);
-        bool should_close = (!keep_alive) || resp.is_sse;
+        bool should_close = (!keep_alive) || is_sse(resp);
         bool head_only = (req.method == std::network::Method::Head);
         std::Result<bool> wr = std::network::write_http_response(&conn.stream, resp, should_close, head_only);
         if (is_error(wr) || should_close) {

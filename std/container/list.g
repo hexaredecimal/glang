@@ -5,7 +5,6 @@ import std.panic;
 import std.option;
 import std.result;
 import std.iter;
-
 /// A growable, indexed sequence.
 ///
 /// `List<T>` owns dynamic storage and supports appending, indexed access, and
@@ -228,3 +227,16 @@ void truncate(std::List<T>* self, int n) {
 void clear(std::List<T>* self) {
     self.items = [];
 }
+
+/// Convert the list tp a string
+std::string to_string_of<T>(std::List<T> list) {
+	std::string result = "";
+	for (auto s: list) {
+		result += s; // todo format this.
+	}
+	return result;
+}
+
+std::string to_string(std::List<std::string> list) => list.to_string_of();
+
+

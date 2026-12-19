@@ -19,12 +19,12 @@ void std::print(std::string pattern, std::any ... args) {
 
 /// Print any value followed by a newline to standard output.
 void std::println(std::any value) {
-    std::asm("fmt.Println(value)");
+    std::println("{}", value);
 }
 
 /// Print any value to standard output without a trailing newline.
 void std::print(std::any value) {
-    std::asm("fmt.Print(value)");
+    std::print("{}", value);
 }
 
 /// Print a formatted line to standard error (`stderr`).
@@ -41,5 +41,5 @@ void std::eprint(std::string pattern, std::any ... args) {
 
 /// Print a value to standard output without a trailing newline.
 void std::puts(std::any value) {
-    std::asm("fmt.Print(value)");
+    std::print(value);
 }

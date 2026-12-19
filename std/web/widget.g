@@ -367,6 +367,11 @@ struct std::web::Element {
     std::web::Widget[] children;
 }
 
+/// Verbatim HTML emitted without escaping (full documents, fragments, embeds).
+struct std::web::Raw {
+    std::string html;
+}
+
 /// Sum type representing any standard HTML web widget.
 union std::web::Widget {
     std::web::Div,
@@ -401,13 +406,18 @@ union std::web::Widget {
     std::web::Br,
     std::web::TextNode,
     std::web::Fragment,
-    std::web::Element
+    std::web::Element,
+    std::web::Raw
 };
 
 // --- Optional shorthand constructors for functional composition ---
 
 std::web::Widget std::web::text(std::string value) =>
     std::web::TextNode{value: value};
+
+/// Wrap an already-rendered HTML string so it can be returned as a `Widget`.
+std::web::Widget std::web::raw(std::string html) =>
+    std::web::Raw{html: html};
 
 std::web::Widget std::web::div(std::web::Widget[] children) =>
     std::web::Div{children: children};
@@ -756,6 +766,7 @@ std::string render_widget_node(
     std::web::EventTable* events
 ) =>
     switch (node) {
+        case std::web::Raw raw -> raw.html
         case std::web::TextNode t -> std::web::escape_html(t.value)
         case std::web::Br{} -> "<br>"
         case std::web::Hr h -> {

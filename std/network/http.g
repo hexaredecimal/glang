@@ -13,6 +13,7 @@ import std.codec.json;
 import std.reflect;
 import std.concurrency.channel;
 import std.network.tcp;
+import std.web.widget;
 
 /// Supported HTTP request methods.
 enum std::network::Method {
@@ -270,8 +271,8 @@ std::Option<V> extension<V>(std::network::Request self, std::string key) {
     return some(unwrap(res));
 }
 
-/// HTTP/1.1 response value produced by handlers, middleware, and the HTTP client.
-struct std::network::Response {
+/// Concrete HTTP/1.1 response payload (status, headers, body, or Streaming SSE channel).
+struct std::network::HttpResponse {
     int status;
     std::string[std::string] headers;
     uchar[] body_bytes;
@@ -280,11 +281,24 @@ struct std::network::Response {
     std::channel<std::network::SseEvent> sse_channel;
 }
 
-/// Construct an HTTP response with `status` and plain text `body`.
-std::network::Response std::network::Response::new(int status, std::string body) {
+/// HTTP response value produced by handlers, middleware, and the HTTP client.
+///
+/// A `Response` is either a concrete `HttpResponse` or a `std::web::Widget`
+/// rendered as an HTML document response (`200 OK`, `text/html; charset=utf-8`).
+union std::network::Response {
+    std::network::HttpResponse,
+    std::web::Widget
+}
+
+/// Build a concrete non-streaming `HttpResponse` with `content_type`.
+std::network::HttpResponse std::network::http_response_new(
+    int status,
+    std::string body,
+    std::string content_type
+) {
     std::string[std::string] hdrs = [:];
-    set(&hdrs, "content-type", "text/plain; charset=utf-8");
-    return std::network::Response{
+    set(&hdrs, "content-type", content_type);
+    return std::network::HttpResponse{
         status: status,
         headers: hdrs,
         body_bytes: std::binary::to_bytes(body),
@@ -292,6 +306,16 @@ std::network::Response std::network::Response::new(int status, std::string body)
         is_sse: false,
         sse_channel: std::channel<std::network::SseEvent>::buffered(1)
     };
+}
+
+/// Construct an HTTP response with `status` and plain text `body`.
+std::network::Response std::network::Response::new(int status, std::string body) {
+    std::network::HttpResponse r = std::network::http_response_new(
+        status,
+        body,
+        "text/plain; charset=utf-8"
+    );
+    return r;
 }
 
 /// Construct a `200 OK` plain text response.
@@ -304,15 +328,21 @@ std::network::Response std::network::text(std::string body) =>
 
 /// Construct a `200 OK` `text/html` response.
 std::network::Response std::network::html(std::string body) {
-    std::network::Response r = std::network::Response::new(200, body);
-    set(&r.headers, "content-type", "text/html; charset=utf-8");
+    std::network::HttpResponse r = std::network::http_response_new(
+        200,
+        body,
+        "text/html; charset=utf-8"
+    );
     return r;
 }
 
 /// Construct a `200 OK` raw JSON response without re-encoding.
 std::network::Response std::network::json_raw(std::string raw_json) {
-    std::network::Response r = std::network::Response::new(200, raw_json);
-    set(&r.headers, "content-type", "application/json; charset=utf-8");
+    std::network::HttpResponse r = std::network::http_response_new(
+        200,
+        raw_json,
+        "application/json; charset=utf-8"
+    );
     return r;
 }
 
@@ -328,8 +358,7 @@ std::network::Response std::network::json<T>(T value) {
 /// Serialize `value` as JSON with custom HTTP status `code`.
 std::network::Response std::network::status_json<T>(int code, T value) {
     std::network::Response r = std::network::json<T>(value);
-    r.status = code;
-    return r;
+    return with_status(r, code);
 }
 
 /// Construct a response with custom HTTP `code` and plain text `body`.
@@ -338,7 +367,11 @@ std::network::Response std::network::status(int code, std::string body) =>
 
 /// Construct a `302 Found` redirect response to `location`.
 std::network::Response std::network::redirect(std::string location) {
-    std::network::Response r = std::network::Response::new(302, "");
+    std::network::HttpResponse r = std::network::http_response_new(
+        302,
+        "",
+        "text/plain; charset=utf-8"
+    );
     set(&r.headers, "location", location);
     return r;
 }
@@ -395,9 +428,55 @@ std::network::Response std::network::too_many_requests(std::string msg) =>
 std::network::Response std::network::internal_error(std::string msg) =>
     std::network::Response::new(500, msg);
 
+/// Convert any `Response` variant into a concrete `HttpResponse`.
+///
+/// `std::web::Widget` responses are rendered to HTML with status `200 OK`
+/// and `content-type: text/html; charset=utf-8`.
+std::network::HttpResponse std::network::to_http_response(std::network::Response self) =>
+    switch (self) {
+        case std::network::HttpResponse h -> h
+        case std::web::Widget w -> {
+            std::string rendered = std::web::render_widget(w);
+            std::string[std::string] hdrs = [:];
+            set(&hdrs, "content-type", "text/html; charset=utf-8");
+            yield std::network::HttpResponse{
+                status: 200,
+                headers: hdrs,
+                body_bytes: std::binary::to_bytes(rendered),
+                body: rendered,
+                is_sse: false,
+                sse_channel: std::channel<std::network::SseEvent>::buffered(1)
+            };
+        }
+    };
+
+/// Return the HTTP status code of a `Response`.
+int status(std::network::Response self) =>
+    std::network::to_http_response(self).status;
+
+/// Return the textual body of a `Response` (rendering `Widget` values as HTML).
+std::string body(std::network::Response self) =>
+    std::network::to_http_response(self).body;
+
+/// Return the raw body bytes of a `Response` (rendering `Widget` values as HTML).
+uchar[] body_bytes(std::network::Response self) =>
+    std::network::to_http_response(self).body_bytes;
+
+/// Return the header map of a `Response`.
+std::string[std::string] headers(std::network::Response self) =>
+    std::network::to_http_response(self).headers;
+
+/// Report whether a `Response` is a streaming Server-Sent Events response.
+bool is_sse(std::network::Response self) =>
+    std::network::to_http_response(self).is_sse;
+
+/// Return the SSE channel of a `Response` (empty channel for non-SSE responses).
+std::channel<std::network::SseEvent> sse_channel(std::network::Response self) =>
+    std::network::to_http_response(self).sse_channel;
+
 /// Report whether `self.status` is a 2xx success code.
 bool is_success(std::network::Response self) =>
-    self.status >= 200 && self.status < 300;
+    status(self) >= 200 && status(self) < 300;
 
 /// Construct a streaming Server-Sent Events (`text/event-stream`) response fed concurrently from `ch`.
 std::network::Response std::network::sse(std::channel<std::network::SseEvent> ch) {
@@ -406,7 +485,7 @@ std::network::Response std::network::sse(std::channel<std::network::SseEvent> ch
     set(&hdrs, "cache-control", "no-cache");
     set(&hdrs, "connection", "keep-alive");
     set(&hdrs, "x-accel-buffering", "no");
-    return std::network::Response{
+    std::network::HttpResponse r = std::network::HttpResponse{
         status: 200,
         headers: hdrs,
         body_bytes: [],
@@ -414,28 +493,94 @@ std::network::Response std::network::sse(std::channel<std::network::SseEvent> ch
         is_sse: true,
         sse_channel: ch
     };
+    return r;
 }
 
 /// Return a copy of `self` with updated HTTP status `code`.
 std::network::Response with_status(std::network::Response self, int code) {
+    std::network::HttpResponse h = std::network::to_http_response(self);
+    h.status = code;
+    return h;
+}
+
+/// Return a copy of a concrete `HttpResponse` with updated HTTP status `code`.
+std::network::Response with_status(std::network::HttpResponse self, int code) {
     self.status = code;
     return self;
 }
 
+/// Return a `200 OK` HTML response from a `Widget` with updated HTTP status `code`.
+std::network::Response with_status(std::web::Widget self, int code) {
+    std::network::Response r = self;
+    return with_status(r, code);
+}
+
+/// Return a response from any widget variant with updated HTTP status `code`.
+std::network::Response with_status<T>(T self, int code) {
+    std::web::Widget w = self;
+    return with_status(w, code);
+}
+
 /// Return a copy of `self` with header `key: value` added/updated.
 std::network::Response with_header(std::network::Response self, std::string key, std::string value) {
+    std::network::HttpResponse h = std::network::to_http_response(self);
+    set(&h.headers, std::string::to_lower(key), value);
+    return h;
+}
+
+/// Return a copy of a concrete `HttpResponse` with header `key: value` added/updated.
+std::network::Response with_header(std::network::HttpResponse self, std::string key, std::string value) {
     set(&self.headers, std::string::to_lower(key), value);
     return self;
 }
 
+/// Return a `Widget` response with header `key: value` added/updated.
+std::network::Response with_header(std::web::Widget self, std::string key, std::string value) {
+    std::network::Response r = self;
+    return with_header(r, key, value);
+}
+
+/// Return a response from any widget variant with header `key: value` added/updated.
+std::network::Response with_header<T>(T self, std::string key, std::string value) {
+    std::web::Widget w = self;
+    return with_header(w, key, value);
+}
+
 /// Return a copy of `self` with `Content-Type` header set to `content_type`.
 std::network::Response with_content_type(std::network::Response self, std::string content_type) {
+    std::network::HttpResponse h = std::network::to_http_response(self);
+    set(&h.headers, "content-type", content_type);
+    return h;
+}
+
+/// Return a copy of a concrete `HttpResponse` with `Content-Type` header set.
+std::network::Response with_content_type(std::network::HttpResponse self, std::string content_type) {
     set(&self.headers, "content-type", content_type);
     return self;
 }
 
+/// Return a `Widget` response with `Content-Type` header set to `content_type`.
+std::network::Response with_content_type(std::web::Widget self, std::string content_type) {
+    std::network::Response r = self;
+    return with_content_type(r, content_type);
+}
+
+/// Return a response from any widget variant with `Content-Type` header set.
+std::network::Response with_content_type<T>(T self, std::string content_type) {
+    std::web::Widget w = self;
+    return with_content_type(w, content_type);
+}
+
 /// Return a copy of `self` carrying raw binary bytes `data`.
 std::network::Response with_bytes(std::network::Response self, uchar[] data) {
+    std::network::HttpResponse h = std::network::to_http_response(self);
+    h.body_bytes = data;
+    h.body = std::binary::from_bytes(data);
+    return h;
+}
+
+/// Return a copy of a concrete `HttpResponse` carrying raw binary bytes `data`.
+std::network::Response with_bytes(std::network::HttpResponse self, uchar[] data) {
     self.body_bytes = data;
     self.body = std::binary::from_bytes(data);
     return self;
@@ -443,7 +588,7 @@ std::network::Response with_bytes(std::network::Response self, uchar[] data) {
 
 /// Look up a response header case-insensitively.
 std::Option<std::string> header(std::network::Response self, std::string key) =>
-    get_opt(self.headers, std::string::to_lower(key));
+    get_opt(std::network::to_http_response(self).headers, std::string::to_lower(key));
 
 int http_hex_val(int b) {
     if (b >= 48 && b <= 57) { return b - 48; }
@@ -780,19 +925,20 @@ std::Result<bool> std::network::write_http_response(
     bool close_conn,
     bool head_only
 ) {
+    std::network::HttpResponse http = std::network::to_http_response(resp);
     std::StringBuilder sb = std::StringBuilder::new();
     append(&sb, "HTTP/1.1 ");
-    append_int(&sb, resp.status);
+    append_int(&sb, http.status);
     append(&sb, " ");
-    append(&sb, std::network::status_reason(resp.status));
+    append(&sb, std::network::status_reason(http.status));
     append(&sb, "\r\n");
 
-    if (resp.is_sse) {
+    if (http.is_sse) {
         append(&sb, "content-type: text/event-stream; charset=utf-8\r\n");
         append(&sb, "cache-control: no-cache\r\n");
         append(&sb, "connection: close\r\n");
         append(&sb, "x-accel-buffering: no\r\n");
-        std::string[] ks = keys(resp.headers);
+        std::string[] ks = keys(http.headers);
         for (int i = 0; i < ks.length; i += 1) {
             std::string k = std::string::to_lower(ks[i]);
             if (k == "content-type" || k == "cache-control" || k == "connection" || k == "content-length" || k == "x-accel-buffering") {
@@ -800,7 +946,7 @@ std::Result<bool> std::network::write_http_response(
             }
             append(&sb, ks[i]);
             append(&sb, ": ");
-            append(&sb, get(resp.headers, ks[i]));
+            append(&sb, get(http.headers, ks[i]));
             append(&sb, "\r\n");
         }
         append(&sb, "\r\n");
@@ -809,7 +955,7 @@ std::Result<bool> std::network::write_http_response(
             return std::error<bool>(unwrap_error(wh));
         }
         while (true) {
-            auto (ev, open) = resp.sse_channel.fetch_ok();
+            auto (ev, open) = http.sse_channel.fetch_ok();
             if (!open || ev.done) {
                 break;
             }
@@ -839,12 +985,12 @@ std::Result<bool> std::network::write_http_response(
         return std::ok(true);
     }
 
-    uchar[] payload = resp.body_bytes;
-    if (payload.length == 0 && !is_empty(resp.body)) {
-        payload = std::binary::to_bytes(resp.body);
+    uchar[] payload = http.body_bytes;
+    if (payload.length == 0 && !is_empty(http.body)) {
+        payload = std::binary::to_bytes(http.body);
     }
 
-    std::string[] ks = keys(resp.headers);
+    std::string[] ks = keys(http.headers);
     bool has_cl = false;
     bool has_conn = false;
     for (int i = 0; i < ks.length; i += 1) {
@@ -853,7 +999,7 @@ std::Result<bool> std::network::write_http_response(
         if (k == "connection") { has_conn = true; }
         append(&sb, ks[i]);
         append(&sb, ": ");
-        append(&sb, get(resp.headers, ks[i]));
+        append(&sb, get(http.headers, ks[i]));
         append(&sb, "\r\n");
     }
     if (!has_cl) {
@@ -870,7 +1016,7 @@ std::Result<bool> std::network::write_http_response(
     if (is_error(w_hdr)) {
         return std::error<bool>(unwrap_error(w_hdr));
     }
-    if (!head_only && payload.length > 0 && resp.status != 204 && resp.status != 304) {
+    if (!head_only && payload.length > 0 && http.status != 204 && http.status != 304) {
         std::Result<int> w_body = write_bytes(stream, payload);
         if (is_error(w_body)) {
             return std::error<bool>(unwrap_error(w_body));
@@ -994,14 +1140,16 @@ std::Result<std::network::Response> std::network::read_http_response(std::networ
         body_bytes = as_slice(&rem_acc);
     }
 
-    return std::ok(std::network::Response{
+    std::network::HttpResponse http = std::network::HttpResponse{
         status: code,
         headers: hdrs,
         body_bytes: body_bytes,
         body: std::binary::from_bytes(body_bytes),
         is_sse: false,
         sse_channel: std::channel<std::network::SseEvent>::buffered(1)
-    });
+    };
+    std::network::Response resp = http;
+    return std::ok(resp);
 }
 
 /// Send an HTTP/1.1 request to `url` with explicit method, headers, and body.
@@ -1095,7 +1243,7 @@ std::Result<std::network::Response> std::network::post_json<T>(std::string url, 
 
 /// Decode a JSON response body into type `T`.
 std::Result<T> decode_json<T>(std::network::Response self) =>
-    std::codec::json::decode<T>(self.body);
+    std::codec::json::decode<T>(std::network::to_http_response(self).body);
 
 /// Concise alias for `get_url(url)`.
 std::Result<std::network::Response> fetch(std::string url) =>

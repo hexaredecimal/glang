@@ -6,6 +6,7 @@ import std.string.builder;
 import std.container.list;
 import std.container.map;
 import std.network.http;
+import std.web.widget;
 
 /// Continuation handle passed to Axum-style middleware functions (`(Request, Next) -> Response`).
 struct std::network::Next {
@@ -159,8 +160,23 @@ std::network::Response invoke_middleware_chain(
     return mw.fn(req, std::network::Next{dispatch: dispatch_fn});
 }
 
-/// Register a route handler for `method` and `path`.
-std::network::Router route(
+/// Normalize a route handler return value into a `std::network::Response`.
+std::network::Response to_response_value(std::network::Response value) => value;
+
+/// Wrap a `Widget` handler return value as a `Response`.
+std::network::Response to_response_value(std::web::Widget value) {
+    std::network::Response r = value;
+    return r;
+}
+
+/// Wrap any concrete widget variant handler return value as a `Response`.
+std::network::Response to_response_value<T>(T value) {
+    std::web::Widget w = value;
+    std::network::Response r = w;
+    return r;
+}
+
+std::network::Router register_route_entry(
     std::network::Router self,
     std::network::Method method,
     std::string path,
@@ -179,12 +195,41 @@ std::network::Router route(
     return self;
 }
 
+/// Register a route handler for `method` and `path`.
+std::network::Router route(
+    std::network::Router self,
+    std::network::Method method,
+    std::string path,
+    std::network::Response (*handler)(std::network::Request)
+) => register_route_entry(self, method, path, handler);
+
+/// Register a route handler returning `Widget`, a widget variant, or `Response`.
+std::network::Router route<R>(
+    std::network::Router self,
+    std::network::Method method,
+    std::string path,
+    R (*handler)(std::network::Request)
+) {
+    std::network::Response (*adapted)(std::network::Request) = {
+        (std::network::Request req) -> to_response_value(handler(req))
+    };
+    return register_route_entry(self, method, path, adapted);
+}
+
 /// Concise alias for `route(self, method, path, handler)`.
 std::network::Router on(
     std::network::Router self,
     std::network::Method method,
     std::string path,
     std::network::Response (*handler)(std::network::Request)
+) => route(self, method, path, handler);
+
+/// Concise alias for `route(self, method, path, handler)` accepting widget handlers.
+std::network::Router on<R>(
+    std::network::Router self,
+    std::network::Method method,
+    std::string path,
+    R (*handler)(std::network::Request)
 ) => route(self, method, path, handler);
 
 /// Register a `GET` route handler at `path`.
@@ -194,11 +239,25 @@ std::network::Router get(
     std::network::Response (*handler)(std::network::Request)
 ) => route(self, std::network::Method::Get, path, handler);
 
+/// Register a `GET` route handler returning `Widget`, a widget variant, or `Response`.
+std::network::Router get<R>(
+    std::network::Router self,
+    std::string path,
+    R (*handler)(std::network::Request)
+) => route(self, std::network::Method::Get, path, handler);
+
 /// Register a `POST` route handler at `path`.
 std::network::Router post(
     std::network::Router self,
     std::string path,
     std::network::Response (*handler)(std::network::Request)
+) => route(self, std::network::Method::Post, path, handler);
+
+/// Register a `POST` route handler returning `Widget`, a widget variant, or `Response`.
+std::network::Router post<R>(
+    std::network::Router self,
+    std::string path,
+    R (*handler)(std::network::Request)
 ) => route(self, std::network::Method::Post, path, handler);
 
 /// Register a `PUT` route handler at `path`.
@@ -208,11 +267,25 @@ std::network::Router put(
     std::network::Response (*handler)(std::network::Request)
 ) => route(self, std::network::Method::Put, path, handler);
 
+/// Register a `PUT` route handler returning `Widget`, a widget variant, or `Response`.
+std::network::Router put<R>(
+    std::network::Router self,
+    std::string path,
+    R (*handler)(std::network::Request)
+) => route(self, std::network::Method::Put, path, handler);
+
 /// Register a `DELETE` route handler at `path`.
 std::network::Router del(
     std::network::Router self,
     std::string path,
     std::network::Response (*handler)(std::network::Request)
+) => route(self, std::network::Method::Delete, path, handler);
+
+/// Register a `DELETE` route handler returning `Widget`, a widget variant, or `Response`.
+std::network::Router del<R>(
+    std::network::Router self,
+    std::string path,
+    R (*handler)(std::network::Request)
 ) => route(self, std::network::Method::Delete, path, handler);
 
 /// Alias for `del` matching HTTP DELETE method name.
@@ -222,6 +295,13 @@ std::network::Router delete_route(
     std::network::Response (*handler)(std::network::Request)
 ) => route(self, std::network::Method::Delete, path, handler);
 
+/// Alias for `del` accepting widget handlers.
+std::network::Router delete_route<R>(
+    std::network::Router self,
+    std::string path,
+    R (*handler)(std::network::Request)
+) => route(self, std::network::Method::Delete, path, handler);
+
 /// Register a `PATCH` route handler at `path`.
 std::network::Router patch(
     std::network::Router self,
@@ -229,11 +309,25 @@ std::network::Router patch(
     std::network::Response (*handler)(std::network::Request)
 ) => route(self, std::network::Method::Patch, path, handler);
 
+/// Register a `PATCH` route handler returning `Widget`, a widget variant, or `Response`.
+std::network::Router patch<R>(
+    std::network::Router self,
+    std::string path,
+    R (*handler)(std::network::Request)
+) => route(self, std::network::Method::Patch, path, handler);
+
 /// Register a handler matching any HTTP method at `path`.
 std::network::Router any(
     std::network::Router self,
     std::string path,
     std::network::Response (*handler)(std::network::Request)
+) => route(self, std::network::Method::Any, path, handler);
+
+/// Register an any-method handler returning `Widget`, a widget variant, or `Response`.
+std::network::Router any<R>(
+    std::network::Router self,
+    std::string path,
+    R (*handler)(std::network::Request)
 ) => route(self, std::network::Method::Any, path, handler);
 
 /// Attach shared state `state` to all routes currently registered on `self`
@@ -336,6 +430,19 @@ std::network::Router fallback(
 ) {
     self.has_fallback = true;
     self.fallback_handler = handler;
+    return self;
+}
+
+/// Register a fallback handler returning `Widget`, a widget variant, or `Response`.
+std::network::Router fallback<R>(
+    std::network::Router self,
+    R (*handler)(std::network::Request)
+) {
+    std::network::Response (*adapted)(std::network::Request) = {
+        (std::network::Request req) -> to_response_value(handler(req))
+    };
+    self.has_fallback = true;
+    self.fallback_handler = adapted;
     return self;
 }
 
