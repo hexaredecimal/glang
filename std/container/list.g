@@ -228,15 +228,7 @@ void clear(std::List<T>* self) {
     self.items = [];
 }
 
-/// Convert the list tp a string
-std::string to_string_of<T>(std::List<T> list) {
-	std::string result = "";
-	for (auto s: list) {
-		result += s; // todo format this.
-	}
-	return result;
-}
-
-std::string to_string(std::List<std::string> list) => list.to_string_of();
-
+/// Read a List element with `values[index]`.
+[[index_operator]]
+T `[]`<T>(const std::List<T> values, int index) => values.get(index);
 

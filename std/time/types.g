@@ -41,7 +41,7 @@ int std::time::month_number(std::time::Month m) => (m as int) + 1;
 
 /// Convert a 1-based calendar month number (`1..12`) into `std::time::Month`.
 std::Result<std::time::Month> std::time::month_from_int(int m) {
-    if (m < 1 || m > 12) {
+    if ((1..12).is_inbounds(m) == false) {
         return err<std::time::Month>("time::month_from_int: month out of range 1..12");
     }
     int zero_based = m - 1;

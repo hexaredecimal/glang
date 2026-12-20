@@ -103,11 +103,11 @@ std::network::Response handle_web_toggle(std::network::Request req) {
 
 std::network::Response handle_web_events(std::network::Request req) {
     std::Result<std::web::WebApp> app_res = state_as<std::web::WebApp>(req);
-    if (is_error(app_res)) {
+    if (app_res.is_error()) {
         return std::network::internal_error(unwrap_error(app_res));
     }
-    std::web::WebApp app = unwrap(app_res);
-    std::channel<bool> updates = subscribe_updates(app);
+    std::web::WebApp app = app_res.unwrap();
+    std::channel<bool> updates = app.subscribe_updates();
     std::channel<std::network::SseEvent> sse_ch = std::channel<std::network::SseEvent>::buffered(16);
 
     sse_ch.try_push(std::network::SseEvent::named("ready", "connected"));

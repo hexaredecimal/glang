@@ -47,6 +47,8 @@ BuilderState create_empty_builder_state() {
         blocks: std::List<BlockDef>::new(),
         partials: std::List<PartialDef>::new(),
         layouts: std::List<LayoutDef>::new(),
+        collections: std::List<DataCollection>::new(),
+        changes: std::List<ChangeEntry>::new(),
         next_id: 1,
         last_export_time: "",
         last_export_error: "",
@@ -116,6 +118,14 @@ SiteSnapshot take_snapshot() {
     for (int i = 0; i < g_composer.layouts.items.length; i += 1) {
         push(&layouts, g_composer.layouts.items[i]);
     }
+    std::List<DataCollection> collections = std::List<DataCollection>::new();
+    for (int i = 0; i < g_composer.collections.items.length; i += 1) {
+        push(&collections, g_composer.collections.items[i]);
+    }
+    std::List<ChangeEntry> changes = std::List<ChangeEntry>::new();
+    for (int i = 0; i < g_composer.changes.items.length; i += 1) {
+        push(&changes, g_composer.changes.items[i]);
+    }
     SiteConfig cfg = g_composer.config;
     SiteSnapshot snap = SiteSnapshot{
         project_dir: g_composer.project_dir,
@@ -127,6 +137,8 @@ SiteSnapshot take_snapshot() {
         blocks: blocks,
         partials: partials,
         layouts: layouts,
+        collections: collections,
+        changes: changes,
         site_title: cfg.site_title,
         tagline: cfg.tagline,
         site_url: cfg.site_url,
@@ -262,6 +274,49 @@ std::Option<LayoutDef> snapshot_default_layout(SiteSnapshot snap) {
     return none<LayoutDef>();
 }
 
+std::Option<DataCollection> snapshot_collection_by_slug(SiteSnapshot snap, std::string slug) {
+    for (int i = 0; i < snap.collections.items.length; i += 1) {
+        if (snap.collections.items[i].slug == slug) {
+            return some(snap.collections.items[i]);
+        }
+    }
+    return none<DataCollection>();
+}
+
+void log_change_locked(std::string category, std::string action, std::string target, std::string summary) {
+    ChangeEntry entry = ChangeEntry{
+        timestamp: current_timestamp(),
+        category: category,
+        action: action,
+        target: target,
+        summary: summary
+    };
+    push(&g_composer.changes, entry);
+    int max_keep = 300;
+    if (g_composer.changes.items.length > max_keep) {
+        std::List<ChangeEntry> trimmed = std::List<ChangeEntry>::new();
+        int start = g_composer.changes.items.length - max_keep;
+        for (int i = start; i < g_composer.changes.items.length; i += 1) {
+            push(&trimmed, g_composer.changes.items[i]);
+        }
+        g_composer.changes = trimmed;
+    }
+    write_changes_to_disk(g_composer.project_dir, g_composer.changes);
+}
+
+void record_change(std::string category, std::string action, std::string target, std::string summary) {
+    g_composer.mu.lock();
+    log_change_locked(category, action, target, summary);
+    g_composer.mu.unlock();
+}
+
+void clear_changes() {
+    g_composer.mu.lock();
+    g_composer.changes = std::List<ChangeEntry>::new();
+    write_changes_to_disk(g_composer.project_dir, g_composer.changes);
+    g_composer.mu.unlock();
+}
+
 int save_item(Post p) {
     g_composer.mu.lock();
     if (p.id <= 0) {
@@ -317,6 +372,9 @@ int save_item(Post p) {
         }
     }
     write_post_to_disk(g_composer.project_dir, p);
+    std::string act = "created";
+    if (updated) { act = "updated"; }
+    log_change_locked("content", act, p.file_path, p.kind + " \"" + p.title + "\" (" + p.status + ")");
 
     int saved_id = p.id;
     g_composer.mu.unlock();
@@ -329,6 +387,10 @@ void set_item_status(int id, std::string status) {
         if (g_composer.items.items[i].id == id) {
             g_composer.items.items[i].status = status;
             write_post_to_disk(g_composer.project_dir, g_composer.items.items[i]);
+            std::string act = "updated";
+            if (status == "trash") { act = "trashed"; }
+            else if (status == "publish") { act = "restored"; }
+            log_change_locked("content", act, g_composer.items.items[i].file_path, "Status set to " + status + " for \"" + g_composer.items.items[i].title + "\"");
             break;
         }
     }
@@ -342,6 +404,7 @@ bool delete_item(int id) {
     for (int i = 0; i < g_composer.items.items.length; i += 1) {
         if (g_composer.items.items[i].id == id) {
             removed = true;
+            log_change_locked("content", "deleted", g_composer.items.items[i].file_path, "Deleted \"" + g_composer.items.items[i].title + "\"");
             remove_post_from_disk(g_composer.project_dir, g_composer.items.items[i]);
         } else {
             push(&next, g_composer.items.items[i]);
@@ -392,6 +455,7 @@ int save_upload_bytes(std::string folder, std::string filename, uchar[] data) {
             gradient: media_gradient(saved_id)
         });
     }
+    log_change_locked("media", "uploaded", rel, "Saved " + kind + " (" + sz + ")");
     g_composer.mu.unlock();
     return saved_id;
 }
@@ -411,6 +475,7 @@ bool delete_media_item(int id) {
     for (int i = 0; i < g_composer.media.items.length; i += 1) {
         if (g_composer.media.items[i].id == id) {
             removed = true;
+            log_change_locked("media", "deleted", g_composer.media.items[i].rel_path, "Deleted upload " + g_composer.media.items[i].title);
             std::string full = disk_full_path(g_composer.project_dir, g_composer.media.items[i].rel_path);
             if (unwrap_or(std::fs::is_file(full), false)) {
                 std::fs::remove_file(full);
@@ -492,6 +557,9 @@ AssetFile save_asset_file(std::string kind, std::string filename, std::string co
     if (!updated) {
         push(&g_composer.assets, file);
     }
+    std::string asset_act = "created";
+    if (updated) { asset_act = "updated"; }
+    log_change_locked("asset", asset_act, rel, "Saved " + clean_kind + " asset " + clean_name);
     g_composer.mu.unlock();
     return file;
 }
@@ -514,6 +582,7 @@ bool delete_asset_file(std::string rel_path) {
         g_composer.config.global_js = update_global_asset_csv(g_composer.config.global_js, rel_path, false);
         g_composer.config.raw_text = serialize_uicomposer_toml(g_composer.config);
         write_config_to_disk(g_composer.project_dir, g_composer.config.raw_text);
+        log_change_locked("asset", "deleted", rel_path, "Deleted asset file");
     }
     g_composer.mu.unlock();
     return removed;
@@ -563,6 +632,9 @@ int save_block(BlockDef b) {
         remove_block_from_disk(g_composer.project_dir, old_slug);
     }
     write_block_to_disk(g_composer.project_dir, b);
+    std::string b_act = "created";
+    if (updated) { b_act = "updated"; }
+    log_change_locked("template", b_act, "layouts/components/" + b.slug + ".html", "Component \"" + b.name + "\"");
     int saved_id = b.id;
     g_composer.mu.unlock();
     return saved_id;
@@ -575,6 +647,7 @@ bool delete_block(int id) {
     for (int i = 0; i < g_composer.blocks.items.length; i += 1) {
         if (g_composer.blocks.items[i].id == id) {
             removed = true;
+            log_change_locked("template", "deleted", "layouts/components/" + g_composer.blocks.items[i].slug + ".html", "Deleted component \"" + g_composer.blocks.items[i].name + "\"");
             remove_block_from_disk(g_composer.project_dir, g_composer.blocks.items[i].slug);
         } else {
             push(&next, g_composer.blocks.items[i]);
@@ -629,6 +702,9 @@ int save_partial(PartialDef p) {
         remove_partial_from_disk(g_composer.project_dir, old_slug);
     }
     write_partial_to_disk(g_composer.project_dir, p);
+    std::string p_act = "created";
+    if (updated) { p_act = "updated"; }
+    log_change_locked("template", p_act, "layouts/partials/" + p.slug + ".html", "Partial \"" + p.name + "\"");
     int saved_id = p.id;
     g_composer.mu.unlock();
     return saved_id;
@@ -641,6 +717,7 @@ bool delete_partial(int id) {
     for (int i = 0; i < g_composer.partials.items.length; i += 1) {
         if (g_composer.partials.items[i].id == id) {
             removed = true;
+            log_change_locked("template", "deleted", "layouts/partials/" + g_composer.partials.items[i].slug + ".html", "Deleted partial \"" + g_composer.partials.items[i].name + "\"");
             remove_partial_from_disk(g_composer.project_dir, g_composer.partials.items[i].slug);
         } else {
             push(&next, g_composer.partials.items[i]);
@@ -702,6 +779,9 @@ int save_layout(LayoutDef l) {
         }
     }
     write_layout_to_disk(g_composer.project_dir, l);
+    std::string l_act = "created";
+    if (updated) { l_act = "updated"; }
+    log_change_locked("template", l_act, "layouts/" + l.slug + ".html", "Layout \"" + l.name + "\"");
     int saved_id = l.id;
     g_composer.mu.unlock();
     return saved_id;
@@ -725,6 +805,7 @@ bool activate_layout(int id) {
         g_composer.config.default_layout = active_slug;
         g_composer.config.raw_text = serialize_uicomposer_toml(g_composer.config);
         write_config_to_disk(g_composer.project_dir, g_composer.config.raw_text);
+        log_change_locked("config", "updated", "uicomposer.toml", "Set default layout to \"" + active_slug + "\"");
     }
     g_composer.mu.unlock();
     return found;
@@ -738,6 +819,7 @@ bool delete_layout(int id) {
         LayoutDef l = g_composer.layouts.items[i];
         if (l.id == id) {
             removed = true;
+            log_change_locked("template", "deleted", "layouts/" + l.slug + ".html", "Deleted layout \"" + l.name + "\"");
             remove_layout_from_disk(g_composer.project_dir, l.slug);
         } else {
             push(&next, l);
@@ -752,6 +834,7 @@ void save_config_raw(std::string raw_text) {
     g_composer.mu.lock();
     write_config_to_disk(g_composer.project_dir, raw_text);
     load_project_into_state(&g_composer, g_composer.project_dir, g_composer.out_dir);
+    log_change_locked("config", "updated", "uicomposer.toml", "Updated raw TOML configuration");
     g_composer.mu.unlock();
 }
 
@@ -799,7 +882,115 @@ void save_settings_values(
     for (int i = 0; i < g_composer.layouts.items.length; i += 1) {
         g_composer.layouts.items[i].active = (g_composer.layouts.items[i].slug == g_composer.config.default_layout);
     }
+    log_change_locked("config", "updated", "uicomposer.toml", "Saved site settings");
     g_composer.mu.unlock();
+}
+
+std::string save_data_collection(DataCollection col) {
+    g_composer.mu.lock();
+    std::string clean_slug = slugify(col.slug);
+    if (is_empty(clean_slug)) {
+        clean_slug = slugify(col.name);
+    }
+    if (is_empty(clean_slug)) {
+        clean_slug = "collection";
+    }
+    col.slug = clean_slug;
+    if (is_empty(std::string::trim(col.name))) {
+        col.name = humanize_slug(clean_slug);
+    }
+    sync_collection_schema(&col);
+    bool updated = false;
+    for (int i = 0; i < g_composer.collections.items.length; i += 1) {
+        if (g_composer.collections.items[i].slug == clean_slug) {
+            g_composer.collections.items[i] = col;
+            updated = true;
+            break;
+        }
+    }
+    if (!updated) {
+        push(&g_composer.collections, col);
+    }
+    write_collection_to_disk(g_composer.project_dir, col);
+    std::string act = "created";
+    if (updated) { act = "updated"; }
+    log_change_locked("data", act, "data/" + clean_slug + ".json", "Collection \"" + col.name + "\" (" + int_text(col.records.items.length) + " records)");
+    g_composer.mu.unlock();
+    return clean_slug;
+}
+
+bool delete_data_collection(std::string slug) {
+    g_composer.mu.lock();
+    std::List<DataCollection> next = std::List<DataCollection>::new();
+    bool removed = false;
+    for (int i = 0; i < g_composer.collections.items.length; i += 1) {
+        if (g_composer.collections.items[i].slug == slug) {
+            removed = true;
+            remove_collection_from_disk(g_composer.project_dir, slug);
+            log_change_locked("data", "deleted", "data/" + slug + ".json", "Deleted collection \"" + g_composer.collections.items[i].name + "\"");
+        } else {
+            push(&next, g_composer.collections.items[i]);
+        }
+    }
+    g_composer.collections = next;
+    g_composer.mu.unlock();
+    return removed;
+}
+
+bool save_collection_record(std::string col_slug, DataRecord rec) {
+    g_composer.mu.lock();
+    bool found = false;
+    for (int i = 0; i < g_composer.collections.items.length; i += 1) {
+        if (g_composer.collections.items[i].slug == col_slug) {
+            found = true;
+            if (is_empty(std::string::trim(rec.id))) {
+                rec.id = next_record_id(g_composer.collections.items[i], "rec");
+            }
+            bool updated = false;
+            for (int r = 0; r < g_composer.collections.items[i].records.items.length; r += 1) {
+                if (g_composer.collections.items[i].records.items[r].id == rec.id) {
+                    g_composer.collections.items[i].records.items[r] = rec;
+                    updated = true;
+                    break;
+                }
+            }
+            if (!updated) {
+                push(&g_composer.collections.items[i].records, rec);
+            }
+            write_collection_to_disk(g_composer.project_dir, g_composer.collections.items[i]);
+            std::string act = "created";
+            if (updated) { act = "updated"; }
+            log_change_locked("data", act, "data/" + col_slug + ".json", "Record \"" + rec.id + "\" in " + col_slug);
+            break;
+        }
+    }
+    g_composer.mu.unlock();
+    return found;
+}
+
+bool delete_collection_record(std::string col_slug, std::string rec_id) {
+    g_composer.mu.lock();
+    bool removed = false;
+    for (int i = 0; i < g_composer.collections.items.length; i += 1) {
+        if (g_composer.collections.items[i].slug == col_slug) {
+            std::List<DataRecord> next = std::List<DataRecord>::new();
+            for (int r = 0; r < g_composer.collections.items[i].records.items.length; r += 1) {
+                if (g_composer.collections.items[i].records.items[r].id == rec_id) {
+                    removed = true;
+                } else {
+                    push(&next, g_composer.collections.items[i].records.items[r]);
+                }
+            }
+            g_composer.collections.items[i].records = next;
+            if (removed) {
+                write_collection_to_disk(g_composer.project_dir, g_composer.collections.items[i]);
+                log_change_locked("data", "deleted", "data/" + col_slug + ".json", "Deleted record \"" + rec_id + "\" from " + col_slug);
+            }
+            break;
+        }
+    }
+    g_composer.mu.unlock();
+    return removed;
 }
 
 void record_export(bool ok, std::string err) {
@@ -809,8 +1000,10 @@ void record_export(bool ok, std::string err) {
         g_composer.export_count = g_composer.export_count + 1;
         g_composer.last_export_time = current_timestamp();
         g_composer.last_export_error = "";
+        log_change_locked("build", "built", "public/", "Exported static site (run #" + int_text(g_composer.export_count) + ")");
     } else {
         g_composer.last_export_error = err;
+        log_change_locked("build", "error", "public/", "Export failed: " + err);
     }
     g_composer.mu.unlock();
 }

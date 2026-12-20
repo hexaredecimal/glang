@@ -11,6 +11,7 @@ import std.network.http;
 import std.web;
 import models;
 import util;
+import project;
 import state;
 import template;
 
@@ -206,6 +207,9 @@ std::string[] exported_files(SiteSnapshot snap) {
     for (int i = 0; i < snap.media.items.length; i += 1) {
         push(&out, snap.media.items[i].rel_path);
     }
+    for (int i = 0; i < snap.collections.items.length; i += 1) {
+        push(&out, "data/" + snap.collections.items[i].slug + ".json");
+    }
     for (int i = 0; i < snap.items.items.length; i += 1) {
         Post p = snap.items.items[i];
         if (p.status == "publish" && p.slug != "_index") {
@@ -227,6 +231,7 @@ ExportSummary perform_export() {
         root,
         std::fs::path::join(root, "posts"),
         std::fs::path::join(root, "pages"),
+        std::fs::path::join(root, "data"),
         std::fs::path::join(std::fs::path::join(root, "assets"), "css"),
         std::fs::path::join(std::fs::path::join(root, "assets"), "js"),
         std::fs::path::join(std::fs::path::join(root, "uploads"), "images"),
@@ -265,6 +270,18 @@ ExportSummary perform_export() {
                 if (is_error(cp)) { err = unwrap_error(cp); break; }
                 files += 1;
             }
+        }
+    }
+
+    // Export data collections (data/*.json -> public/data/*.json)
+    if (is_empty(err)) {
+        std::string out_data_dir = std::fs::path::join(root, "data");
+        for (int i = 0; i < snap.collections.items.length; i += 1) {
+            DataCollection col = snap.collections.items[i];
+            std::string dst = std::fs::path::join(out_data_dir, col.slug + ".json");
+            std::string e = write_export_file(dst, serialize_collection_json(col));
+            if (!is_empty(e)) { err = e; break; }
+            files += 1;
         }
     }
 

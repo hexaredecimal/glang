@@ -7,6 +7,7 @@ import std.container.map;
 import std.web;
 import models;
 import util;
+import project;
 import state;
 
 struct ShortcodeCall {
@@ -210,9 +211,16 @@ TemplateInvocation parse_invocation(std::string inner) {
     return inv;
 }
 
+bool is_control_keyword(std::string s) {
+    return s == "for" || s == "if" || s == "else" || s == "end" || s == "let" || s == "in";
+}
+
 bool is_var_expression(std::string inner) {
     std::string s = std::string::trim(inner);
-    if (is_empty(s)) {
+    if (is_empty(s) || is_control_keyword(s)) {
+        return false;
+    }
+    if (std::string::has_prefix(s, "for ") || std::string::has_prefix(s, "if ") || std::string::has_prefix(s, "let ")) {
         return false;
     }
     bool has_name = false;
@@ -248,7 +256,7 @@ bool is_builtin_template_name(std::string key) {
     if (key == "HeadAssets" || key == "BodyAssets" || key == "BodyContent") {
         return true;
     }
-    if (key == "DateDisplay") {
+    if (key == "DateDisplay" || key == "i" || key == "idx" || key == "loop") {
         return true;
     }
     return false;
@@ -262,10 +270,10 @@ std::string template_prop_name(std::string expr) {
     if (std::string::has_prefix(key, "Params.")) {
         key = key[7..key.length];
     }
-    if (is_builtin_template_name(key)) {
+    if (is_builtin_template_name(key) || is_control_keyword(key)) {
         return "";
     }
-    if (std::string::has_prefix(key, "Site.")) {
+    if (std::string::has_prefix(key, "Site.") || std::string::has_prefix(key, "loop.") || std::string::has_prefix(key, "collections.")) {
         return "";
     }
     if (std::string::contains(key, ".")) {
@@ -289,8 +297,40 @@ void add_unique_prop_name(std::List<std::string>* out, std::string name) {
     push(out, name);
 }
 
+(std::string, std::string, std::string) parse_for_header(std::string inner) {
+    std::string empty_s = "";
+    std::string s = std::string::trim(inner);
+    if (!std::string::has_prefix(s, "for ")) {
+        return (empty_s, empty_s, empty_s);
+    }
+    std::string rest = std::string::trim(s[4..s.length]);
+    int in_pos = find_substring(rest, " in ", 0);
+    if (in_pos <= 0) {
+        return (empty_s, empty_s, empty_s);
+    }
+    std::string lhs = std::string::trim(rest[0..in_pos]);
+    std::string source = std::string::trim(rest[in_pos + 4..rest.length]);
+    std::string item_var = lhs;
+    std::string idx_var = "";
+    int comma = find_substring(lhs, ",", 0);
+    if (comma > 0) {
+        item_var = std::string::trim(lhs[0..comma]);
+        idx_var = std::string::trim(lhs[comma + 1..lhs.length]);
+    }
+    return (item_var, idx_var, source);
+}
+
+bool is_static_loop_source(std::string source) {
+    if (is_empty(source)) { return true; }
+    if ((source[0] as int) == 64) { return true; } // @posts, @pages, @tags, @nav, @footer, @pager
+    if (std::string::has_prefix(source, "collections.")) { return true; }
+    if (std::string::contains(source, "..")) { return true; }
+    return false;
+}
+
 std::string[] detect_template_vars(std::string tpl) {
     std::List<std::string> out = std::List<std::string>::new();
+    std::List<std::string> loop_vars = std::List<std::string>::new();
     int cursor = 0;
     while (cursor < tpl.length) {
         int open = find_substring(tpl, "{{", cursor);
@@ -310,16 +350,15 @@ std::string[] detect_template_vars(std::string tpl) {
             int ic = 0;
             while (ic < inner.length) {
                 int io = find_substring(inner, "{{", ic);
-                if (io < 0) {
-                    break;
-                }
+                if (io < 0) { break; }
                 int jc = find_substring(inner, "}}", io + 2);
-                if (jc < 0) {
-                    break;
-                }
+                if (jc < 0) { break; }
                 std::string expr = std::string::trim(inner[io + 2..jc]);
                 if (is_var_expression(expr)) {
-                    add_unique_prop_name(&out, template_prop_name(expr));
+                    std::string pn = template_prop_name(expr);
+                    if (!name_in_list(as_slice(&loop_vars), pn)) {
+                        add_unique_prop_name(&out, pn);
+                    }
                 }
                 ic = jc + 2;
             }
@@ -331,8 +370,20 @@ std::string[] detect_template_vars(std::string tpl) {
             break;
         }
         std::string inner = std::string::trim(tpl[open + 2..close]);
-        if (is_var_expression(inner)) {
-            add_unique_prop_name(&out, template_prop_name(inner));
+        if (std::string::has_prefix(inner, "for ")) {
+            auto (iv, idxv, src) = parse_for_header(inner);
+            if (!is_empty(iv)) { push(&loop_vars, iv); }
+            if (!is_empty(idxv)) { push(&loop_vars, idxv); }
+            if (!is_static_loop_source(src) && is_valid_identifier(src)) {
+                add_unique_prop_name(&out, src);
+            }
+        } else if (inner == "end" && loop_vars.items.length > 0) {
+            // Leave loop_vars tracked simply so inner names stay masked across siblings
+        } else if (is_var_expression(inner)) {
+            std::string pn = template_prop_name(inner);
+            if (!is_empty(pn) && !name_in_list(as_slice(&loop_vars), pn)) {
+                add_unique_prop_name(&out, pn);
+            }
         }
         cursor = close + 2;
     }
@@ -1199,21 +1250,187 @@ std::string markdown_to_html(std::string content) {
     return std::string::join(as_slice(&out), "\n");
 }
 
-std::string expand_repeated_template(
+(int, int, int) find_block_split(std::string input, int body_start) {
+    int depth = 0;
+    int else_start = -1;
+    int else_end = -1;
+    int cursor = body_start;
+    while (cursor < input.length) {
+        int open = find_substring(input, "{{", cursor);
+        if (open < 0) {
+            break;
+        }
+        int close = find_substring(input, "}}", open + 2);
+        if (close < 0) {
+            break;
+        }
+        std::string inner = std::string::trim(input[open + 2..close]);
+        if (std::string::has_prefix(inner, "for ") || std::string::has_prefix(inner, "if ")) {
+            depth += 1;
+        } else if (inner == "else" && depth == 0 && else_start < 0) {
+            else_start = open;
+            else_end = close + 2;
+        } else if (inner == "end") {
+            if (depth == 0) {
+                return (open, else_start, else_end);
+            }
+            depth -= 1;
+        }
+        cursor = close + 2;
+    }
+    return (-1, else_start, else_end);
+}
+
+std::string strip_wrapping_quotes(std::string s) {
+    std::string t = std::string::trim(s);
+    if (t.length >= 2) {
+        int a = t[0] as int;
+        int b = t[t.length - 1] as int;
+        if ((a == 34 && b == 34) || (a == 39 && b == 39)) {
+            return t[1..t.length - 1];
+        }
+    }
+    return t;
+}
+
+std::string eval_cond_side(
+    std::string raw,
+    std::string[std::string] ctx,
+    std::string[std::string] props
+) {
+    std::string t = std::string::trim(raw);
+    if (t.length >= 2) {
+        int a = t[0] as int;
+        int b = t[t.length - 1] as int;
+        if ((a == 34 && b == 34) || (a == 39 && b == 39)) {
+            return t[1..t.length - 1];
+        }
+    }
+    if (t == "true" || t == "false") {
+        return t;
+    }
+    return resolve_template_var(t, ctx, props);
+}
+
+bool eval_template_condition(
+    std::string expr,
+    std::string[std::string] ctx,
+    std::string[std::string] props
+) {
+    std::string s = std::string::trim(expr);
+    if (is_empty(s)) {
+        return false;
+    }
+    int neq = find_substring(s, "!=", 0);
+    if (neq >= 0) {
+        std::string lhs = eval_cond_side(s[0..neq], ctx, props);
+        std::string rhs = eval_cond_side(s[neq + 2..s.length], ctx, props);
+        return lhs != rhs;
+    }
+    int eq = find_substring(s, "==", 0);
+    if (eq >= 0) {
+        std::string lhs = eval_cond_side(s[0..eq], ctx, props);
+        std::string rhs = eval_cond_side(s[eq + 2..s.length], ctx, props);
+        return lhs == rhs;
+    }
+    if (std::string::has_prefix(s, "!")) {
+        return !eval_template_condition(s[1..s.length], ctx, props);
+    }
+    std::string val = std::string::trim(eval_cond_side(s, ctx, props));
+    if (is_empty(val) || val == "false" || val == "0") {
+        return false;
+    }
+    return true;
+}
+
+void set_loop_meta(
+    std::string[std::string]* ctx,
+    std::string[std::string]* props,
+    std::string idx_var,
+    int i,
+    int count
+) {
+    std::string idx1 = int_text(i + 1);
+    std::string idx0 = int_text(i);
+    std::string cnt = int_text(count);
+    std::string first_s = "false";
+    if (i == 0) { first_s = "true"; }
+    std::string last_s = "false";
+    if (i == count - 1) { last_s = "true"; }
+    set(ctx, "Index", idx1);
+    set(ctx, "index", idx1);
+    set(ctx, "Count", cnt);
+    set(ctx, "count", cnt);
+    set(ctx, "First", first_s);
+    set(ctx, "first", first_s);
+    set(ctx, "Last", last_s);
+    set(ctx, "last", last_s);
+    set(ctx, "loop.index", idx1);
+    set(ctx, "loop.index0", idx0);
+    set(ctx, "loop.count", cnt);
+    set(ctx, "loop.first", first_s);
+    set(ctx, "loop.last", last_s);
+    set(props, "index", idx1);
+    set(props, "count", cnt);
+    set(props, "first", first_s);
+    set(props, "last", last_s);
+    set(props, "loop.index", idx1);
+    set(props, "loop.index0", idx0);
+    set(props, "loop.count", cnt);
+    set(props, "loop.first", first_s);
+    set(props, "loop.last", last_s);
+    if (!is_empty(idx_var)) {
+        set(ctx, idx_var, idx1);
+        set(props, idx_var, idx1);
+    }
+}
+
+void bind_post_into_var(
+    std::string[std::string]* ctx,
+    std::string[std::string]* props,
+    std::string item_var,
+    Post p,
+    std::string url,
+    std::string html
+) {
+    std::string excerpt = p.excerpt;
+    if (is_empty(excerpt)) { excerpt = p.content; }
+    std::string date_display = format_display_date(p.date);
+    set(ctx, item_var, p.title);
+    set(props, item_var, p.title);
+    set(props, item_var + ".title", p.title);
+    set(props, item_var + ".slug", p.slug);
+    set(props, item_var + ".date", p.date);
+    set(props, item_var + ".date_display", date_display);
+    set(props, item_var + ".author", p.author);
+    set(props, item_var + ".category", p.category);
+    set(props, item_var + ".tags", p.tags);
+    set(props, item_var + ".excerpt", excerpt);
+    set(props, item_var + ".content", html);
+    set(props, item_var + ".kind", p.kind);
+    set(props, item_var + ".url", url);
+}
+
+std::string expand_for_loop(
     SiteSnapshot snap,
     std::string[std::string] page_ctx,
-    std::string body,
     std::string[std::string] base_props,
-    std::string repeat_spec,
+    std::string item_var,
+    std::string idx_var,
+    std::string source_raw,
+    std::string body,
+    std::string else_body,
     int depth
 ) {
-    if (depth > 12) {
+    if (depth > 14 || is_empty(item_var)) {
         return "";
     }
-    std::string spec = std::string::trim(repeat_spec);
+    std::string source = std::string::trim(source_raw);
     std::string prefix = get_or(page_ctx, "Prefix", "");
     std::StringBuilder sb = std::StringBuilder::new();
-    if (spec == "@posts") {
+    int rendered = 0;
+
+    if (source == "@posts") {
         Post[] posts = published_posts_sorted(snap);
         for (int i = 0; i < posts.length; i += 1) {
             Post p = posts[i];
@@ -1222,11 +1439,12 @@ std::string expand_repeated_template(
             std::string[std::string] ctx = clone_string_map(page_ctx);
             std::string[std::string] props = clone_string_map(base_props);
             set_collection_item_context(&ctx, &props, p, url, i, posts.length, html);
+            bind_post_into_var(&ctx, &props, item_var, p, url, html);
+            set_loop_meta(&ctx, &props, idx_var, i, posts.length);
             append(&sb, expand_template_body(snap, ctx, body, props, depth + 1));
+            rendered += 1;
         }
-        return to_string(&sb);
-    }
-    if (spec == "@pages") {
+    } else if (source == "@pages") {
         std::List<Post> pages = std::List<Post>::new();
         for (int i = 0; i < snap.items.items.length; i += 1) {
             Post p = snap.items.items[i];
@@ -1238,153 +1456,348 @@ std::string expand_repeated_template(
         for (int i = 0; i < page_arr.length; i += 1) {
             Post p = page_arr[i];
             std::string url = prefix + "pages/" + p.slug + ".html";
+            if (p.slug == "_index") { url = prefix + "index.html"; }
             std::string html = render_page_content(snap, p);
             std::string[std::string] ctx = clone_string_map(page_ctx);
             std::string[std::string] props = clone_string_map(base_props);
             set_collection_item_context(&ctx, &props, p, url, i, page_arr.length, html);
+            bind_post_into_var(&ctx, &props, item_var, p, url, html);
+            set_loop_meta(&ctx, &props, idx_var, i, page_arr.length);
             append(&sb, expand_template_body(snap, ctx, body, props, depth + 1));
+            rendered += 1;
         }
-        return to_string(&sb);
-    }
-    if (spec == "@tags") {
+    } else if (source == "@tags") {
         std::string tags_text = get_or(page_ctx, "Tags", "");
         std::string[] raw_tags = std::string::split(tags_text, ",");
         std::List<std::string> tags = std::List<std::string>::new();
         for (int i = 0; i < raw_tags.length; i += 1) {
             std::string tag = std::string::trim(raw_tags[i]);
-            if (!is_empty(tag)) {
-                push(&tags, tag);
-            }
+            if (!is_empty(tag)) { push(&tags, tag); }
         }
         for (int i = 0; i < tags.items.length; i += 1) {
             std::string[std::string] ctx = clone_string_map(page_ctx);
             std::string[std::string] props = clone_string_map(base_props);
-            std::string tag_first = "false";
-            if (i == 0) {
-                tag_first = "true";
-            }
-            std::string tag_last = "false";
-            if (i == tags.items.length - 1) {
-                tag_last = "true";
-            }
             set(&ctx, "Item", tags.items[i]);
             set(&ctx, "item", tags.items[i]);
-            set(&ctx, "Index", int_text(i + 1));
-            set(&ctx, "index", int_text(i + 1));
-            set(&ctx, "Count", int_text(tags.items.length));
-            set(&ctx, "count", int_text(tags.items.length));
-            set(&ctx, "First", tag_first);
-            set(&ctx, "first", tag_first);
-            set(&ctx, "Last", tag_last);
-            set(&ctx, "last", tag_last);
-            set(&props, "item", tags.items[i]);
-            set(&props, "value", tags.items[i]);
+            set(&props, item_var, tags.items[i]);
             set(&props, "tag", tags.items[i]);
-            set(&props, "index", int_text(i + 1));
-            set(&props, "count", int_text(tags.items.length));
-            set(&props, "first", tag_first);
-            set(&props, "last", tag_last);
+            set(&props, "value", tags.items[i]);
+            set_loop_meta(&ctx, &props, idx_var, i, tags.items.length);
             append(&sb, expand_template_body(snap, ctx, body, props, depth + 1));
+            rendered += 1;
         }
-        return to_string(&sb);
-    }
-    if (spec == "@pager") {
+    } else if (source == "@pager") {
         std::string current_slug = get_or(page_ctx, "Slug", "");
         Post[] posts = published_posts_sorted(snap);
         int cur = -1;
         for (int i = 0; i < posts.length; i += 1) {
-            if (posts[i].slug == current_slug) {
-                cur = i;
-                break;
+            if (posts[i].slug == current_slug) { cur = i; break; }
+        }
+        std::List<Post> nav_posts = std::List<Post>::new();
+        std::List<std::string> nav_dirs = std::List<std::string>::new();
+        if (cur >= 0) {
+            if (cur + 1 < posts.length) { push(&nav_posts, posts[cur + 1]); push(&nav_dirs, "prev"); }
+            if (cur - 1 >= 0) { push(&nav_posts, posts[cur - 1]); push(&nav_dirs, "next"); }
+        }
+        for (int i = 0; i < nav_posts.items.length; i += 1) {
+            Post p = nav_posts.items[i];
+            std::string dir = nav_dirs.items[i];
+            std::string url = prefix + "posts/" + p.slug + ".html";
+            std::string[std::string] ctx = clone_string_map(page_ctx);
+            std::string[std::string] props = clone_string_map(base_props);
+            bind_post_into_var(&ctx, &props, item_var, p, url, "");
+            set(&props, item_var + ".direction", dir);
+            if (dir == "prev") {
+                set(&props, item_var + ".label", "Previous");
+                set(&props, "arrow_before", "&larr; ");
+                set(&props, "arrow_after", "");
+            } else {
+                set(&props, item_var + ".label", "Next");
+                set(&props, "arrow_before", "");
+                set(&props, "arrow_after", " &rarr;");
+            }
+            set(&props, "title", p.title);
+            set(&props, "url", url);
+            set_loop_meta(&ctx, &props, idx_var, i, nav_posts.items.length);
+            append(&sb, expand_template_body(snap, ctx, body, props, depth + 1));
+            rendered += 1;
+        }
+    } else if (source == "@nav" || source == "@footer" || std::string::has_prefix(source, "collections.")) {
+        std::string col_slug = source;
+        if (source == "@nav") { col_slug = "navigation"; }
+        else if (source == "@footer") { col_slug = "footer"; }
+        else { col_slug = source[12..source.length]; }
+        std::Option<DataCollection> col_opt = snapshot_collection_by_slug(snap, col_slug);
+        if (is_some(col_opt)) {
+            DataCollection col = unwrap_option(col_opt);
+            for (int i = 0; i < col.records.items.length; i += 1) {
+                DataRecord rec = col.records.items[i];
+                std::string[std::string] ctx = clone_string_map(page_ctx);
+                std::string[std::string] props = clone_string_map(base_props);
+                set(&props, item_var + ".id", rec.id);
+                set(&props, "id", rec.id);
+                std::string primary = rec.id;
+                for (int v = 0; v < rec.values.items.length; v += 1) {
+                    TemplateProp kv = rec.values.items[v];
+                    std::string ftype = collection_field_type(col, kv.name);
+                    std::string val = kv.value;
+                    if (ftype == "url") {
+                        val = prefix_repeat_url(prefix, val);
+                    }
+                    set(&props, item_var + "." + kv.name, val);
+                    set(&props, kv.name, val);
+                    if (ftype == "json") {
+                        std::List<TemplateProp> nested = flatten_json_pairs(kv.value, kv.name);
+                        for (int n = 0; n < nested.items.length; n += 1) {
+                            TemplateProp np = nested.items[n];
+                            if (is_empty(np.name)) {
+                                continue;
+                            }
+                            set(&props, item_var + "." + np.name, np.value);
+                            set(&props, np.name, np.value);
+                        }
+                    }
+                    if (v == 0 && !is_empty(val)) { primary = val; }
+                }
+                set(&props, item_var, primary);
+                set(&ctx, "Item", primary);
+                set_loop_meta(&ctx, &props, idx_var, i, col.records.items.length);
+                append(&sb, expand_template_body(snap, ctx, body, props, depth + 1));
+                rendered += 1;
             }
         }
-        if (cur < 0) {
-            return "";
+    } else if (find_substring(source, "..", 0) > 0) {
+        int dots = find_substring(source, "..", 0);
+        int start_n = parse_int_or(source[0..dots], 1);
+        int end_n = parse_int_or(source[dots + 2..source.length], 0);
+        if (end_n >= start_n && (end_n - start_n) <= 200) {
+            int count = (end_n - start_n) + 1;
+            for (int i = 0; i < count; i += 1) {
+                std::string n_str = int_text(start_n + i);
+                std::string[std::string] ctx = clone_string_map(page_ctx);
+                std::string[std::string] props = clone_string_map(base_props);
+                set(&props, item_var, n_str);
+                set(&ctx, "Item", n_str);
+                set_loop_meta(&ctx, &props, idx_var, i, count);
+                append(&sb, expand_template_body(snap, ctx, body, props, depth + 1));
+                rendered += 1;
+            }
         }
-        if (cur + 1 < posts.length) {
-            Post p = posts[cur + 1];
-            std::string url = prefix + "posts/" + p.slug + ".html";
-            std::string[std::string] ctx = clone_string_map(page_ctx);
-            std::string[std::string] props = clone_string_map(base_props);
-            set(&ctx, "URL", url);
-            set(&ctx, "url", url);
-            set(&ctx, "Title", p.title);
-            set(&ctx, "title", p.title);
-            set(&ctx, "Slug", p.slug);
-            set(&ctx, "slug", p.slug);
-            set(&props, "url", url);
-            set(&props, "title", p.title);
-            set(&props, "slug", p.slug);
-            set(&props, "arrow_before", "&larr; ");
-            set(&props, "arrow_after", "");
-            append(&sb, expand_template_body(snap, ctx, body, props, depth + 1));
+    } else {
+        std::string list_spec = resolve_template_var(source, page_ctx, base_props);
+        if (!is_empty(std::string::trim(list_spec))) {
+            RepeatItem[] items = parse_repeat_spec(list_spec);
+            for (int i = 0; i < items.length; i += 1) {
+                RepeatItem item = items[i];
+                std::string[std::string] ctx = clone_string_map(page_ctx);
+                std::string[std::string] props = clone_string_map(base_props);
+                for (int j = 0; j < item.order.length; j += 1) {
+                    std::string key = item.order[j];
+                    std::string val = get_or(item.fields, key, "");
+                    if (key == "url" || key == "href") {
+                        val = prefix_repeat_url(prefix, val);
+                        set(&ctx, "URL", val);
+                        set(&ctx, "url", val);
+                    }
+                    set(&props, key, val);
+                    set(&props, item_var + "." + key, val);
+                }
+                std::string primary = repeat_item_primary(item);
+                set(&props, item_var, primary);
+                set(&ctx, "Item", primary);
+                set_loop_meta(&ctx, &props, idx_var, i, items.length);
+                append(&sb, expand_template_body(snap, ctx, body, props, depth + 1));
+                rendered += 1;
+            }
         }
-        if (cur - 1 >= 0) {
-            Post p = posts[cur - 1];
-            std::string url = prefix + "posts/" + p.slug + ".html";
-            std::string[std::string] ctx = clone_string_map(page_ctx);
-            std::string[std::string] props = clone_string_map(base_props);
-            set(&ctx, "URL", url);
-            set(&ctx, "url", url);
-            set(&ctx, "Title", p.title);
-            set(&ctx, "title", p.title);
-            set(&ctx, "Slug", p.slug);
-            set(&ctx, "slug", p.slug);
-            set(&props, "url", url);
-            set(&props, "title", p.title);
-            set(&props, "slug", p.slug);
-            set(&props, "arrow_before", "");
-            set(&props, "arrow_after", " &rarr;");
-            append(&sb, expand_template_body(snap, ctx, body, props, depth + 1));
-        }
-        return to_string(&sb);
     }
-    RepeatItem[] items = parse_repeat_spec(spec);
-    for (int i = 0; i < items.length; i += 1) {
-        RepeatItem item = items[i];
-        std::string[std::string] ctx = clone_string_map(page_ctx);
-        std::string[std::string] props = clone_string_map(base_props);
-        for (int j = 0; j < item.order.length; j += 1) {
-            std::string key = item.order[j];
-            std::string val = get_or(item.fields, key, "");
-            if (key == "url") {
-                val = prefix_repeat_url(prefix, val);
-                set(&ctx, "URL", val);
-                set(&ctx, "url", val);
-            }
-            set(&props, key, val);
-        }
-        std::string primary = repeat_item_primary(item);
-        std::string idx_text = int_text(i + 1);
-        std::string count_text = int_text(items.length);
-        std::string item_first = "false";
-        if (i == 0) {
-            item_first = "true";
-        }
-        std::string item_last = "false";
-        if (i == items.length - 1) {
-            item_last = "true";
-        }
-        set(&ctx, "Item", primary);
-        set(&ctx, "item", primary);
-        set(&ctx, "Index", idx_text);
-        set(&ctx, "index", idx_text);
-        set(&ctx, "Count", count_text);
-        set(&ctx, "count", count_text);
-        set(&ctx, "First", item_first);
-        set(&ctx, "first", item_first);
-        set(&ctx, "Last", item_last);
-        set(&ctx, "last", item_last);
-        set(&props, "index", idx_text);
-        set(&props, "count", count_text);
-        set(&props, "first", item_first);
-        set(&props, "last", item_last);
-        if (!contains(props, "item")) {
-            set(&props, "item", primary);
-        }
-        append(&sb, expand_template_body(snap, ctx, body, props, depth + 1));
+
+    if (rendered == 0 && !is_empty(else_body)) {
+        return expand_template_body(snap, page_ctx, else_body, base_props, depth + 1);
     }
     return to_string(&sb);
+}
+
+std::string data_view_json_summary(std::string raw) {
+    std::List<TemplateProp> pairs = flatten_json_pairs(raw, "");
+    if (pairs.items.length == 0) {
+        return raw;
+    }
+    std::List<std::string> parts = std::List<std::string>::new();
+    for (int i = 0; i < pairs.items.length; i += 1) {
+        TemplateProp p = pairs.items[i];
+        if (is_empty(p.name)) {
+            push(&parts, p.value);
+        } else {
+            push(&parts, p.name + ": " + p.value);
+        }
+    }
+    return std::string::join(as_slice(&parts), " · ");
+}
+
+std::string render_builtin_data_view(
+    SiteSnapshot snap,
+    std::string[std::string] attrs,
+    std::string prefix
+) {
+    std::string col_slug = std::string::trim(get_or(attrs, "collection", ""));
+    std::string title = std::string::trim(get_or(attrs, "title", ""));
+    std::string layout = std::string::trim(get_or(attrs, "layout", "cards"));
+    std::string fields_csv = std::string::trim(get_or(attrs, "fields", ""));
+    int limit = parse_int_or(get_or(attrs, "limit", "50"), 50);
+    if (limit <= 0) { limit = 50; }
+    if (is_empty(col_slug)) {
+        return "<div class=\"uic-dataview uic-dataview-empty\">Data View: select a collection slug in the inspector.</div>";
+    }
+    std::Option<DataCollection> col_opt = snapshot_collection_by_slug(snap, col_slug);
+    if (is_none(col_opt)) {
+        return "<div class=\"uic-dataview uic-dataview-empty\">Data collection <code>" + std::web::escape_html(col_slug) + "</code> not found in data/.</div>";
+    }
+    DataCollection col = unwrap_option(col_opt);
+    sync_collection_schema(&col);
+    if (is_empty(fields_csv)) {
+        fields_csv = col.fields_csv;
+    }
+    std::string[] flds = split_csv(fields_csv);
+    std::StringBuilder sb = std::StringBuilder::new();
+    append(&sb, "<section class=\"uic-dataview uic-dataview-" + std::web::escape_attr(layout) + "\" data-collection=\"" + std::web::escape_attr(col.slug) + "\">");
+    if (!is_empty(title)) {
+        append(&sb, "<h3 class=\"uic-dataview-title\">" + std::web::escape_html(title) + "</h3>");
+    }
+    if (col.records.items.length == 0) {
+        append(&sb, "<p class=\"uic-dataview-empty\">No records in " + std::web::escape_html(col.name) + " yet.</p>");
+        append(&sb, "</section>");
+        return to_string(&sb);
+    }
+    int count = col.records.items.length;
+    if (count > limit) { count = limit; }
+    if (layout == "table") {
+        append(&sb, "<table class=\"uic-dataview-table\"><thead><tr>");
+        for (int f = 0; f < flds.length; f += 1) {
+            append(&sb, "<th>" + std::web::escape_html(flds[f]) + "</th>");
+        }
+        append(&sb, "</tr></thead><tbody>");
+        for (int r = 0; r < count; r += 1) {
+            append(&sb, "<tr>");
+            for (int f = 0; f < flds.length; f += 1) {
+                std::string val = record_field_value(col.records.items[r], flds[f]);
+                std::string ftype = collection_field_type(col, flds[f]);
+                if (ftype == "url") {
+                    std::string href = prefix_repeat_url(prefix, val);
+                    append(&sb, "<td><a href=\"" + std::web::escape_attr(href) + "\">" + std::web::escape_html(val) + "</a></td>");
+                } else if (ftype == "json") {
+                    append(&sb, "<td>" + std::web::escape_html(data_view_json_summary(val)) + "</td>");
+                } else {
+                    append(&sb, "<td>" + std::web::escape_html(val) + "</td>");
+                }
+            }
+            append(&sb, "</tr>");
+        }
+        append(&sb, "</tbody></table>");
+    } else if (layout == "list") {
+        append(&sb, "<ul class=\"uic-dataview-list\">");
+        for (int r = 0; r < count; r += 1) {
+            append(&sb, "<li>");
+            for (int f = 0; f < flds.length; f += 1) {
+                std::string val = record_field_value(col.records.items[r], flds[f]);
+                if (is_empty(val)) { continue; }
+                std::string ftype = collection_field_type(col, flds[f]);
+                std::string display = val;
+                if (ftype == "json") { display = data_view_json_summary(val); }
+                if (f == 0) {
+                    append(&sb, "<strong>" + std::web::escape_html(display) + "</strong>");
+                } else if (ftype == "url") {
+                    append(&sb, " <a href=\"" + std::web::escape_attr(prefix_repeat_url(prefix, val)) + "\">" + std::web::escape_html(val) + "</a>");
+                } else {
+                    append(&sb, " <span class=\"uic-dv-sep\">·</span> <span>" + std::web::escape_html(display) + "</span>");
+                }
+            }
+            append(&sb, "</li>");
+        }
+        append(&sb, "</ul>");
+    } else {
+        append(&sb, "<div class=\"uic-dataview-grid\" style=\"display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px\">");
+        for (int r = 0; r < count; r += 1) {
+            append(&sb, "<article class=\"uic-dataview-card\" style=\"border:1px solid #dcdcde;border-radius:4px;padding:12px;background:#fff\">");
+            for (int f = 0; f < flds.length; f += 1) {
+                std::string val = record_field_value(col.records.items[r], flds[f]);
+                if (is_empty(val)) { continue; }
+                std::string ftype = collection_field_type(col, flds[f]);
+                std::string display = val;
+                if (ftype == "json") { display = data_view_json_summary(val); }
+                if (f == 0) {
+                    append(&sb, "<h4 style=\"margin:0 0 4px\">" + std::web::escape_html(display) + "</h4>");
+                } else if (ftype == "url") {
+                    append(&sb, "<a href=\"" + std::web::escape_attr(prefix_repeat_url(prefix, val)) + "\">" + std::web::escape_html(val) + "</a>");
+                } else {
+                    append(&sb, "<p style=\"margin:0 0 4px;font-size:13px;color:#50575e\">" + std::web::escape_html(display) + "</p>");
+                }
+            }
+            append(&sb, "</article>");
+        }
+        append(&sb, "</div>");
+    }
+    append(&sb, "</section>");
+    return to_string(&sb);
+}
+
+std::string render_builtin_component_fallback(
+    SiteSnapshot snap,
+    std::string slug,
+    std::string[std::string] attrs,
+    std::string[std::string] page_ctx
+) {
+    std::string prefix = get_or(page_ctx, "Prefix", "");
+    if (slug == "data-view") {
+        return render_builtin_data_view(snap, attrs, prefix);
+    }
+    if (slug == "pager") {
+        int current = parse_int_or(get_or(attrs, "current", "1"), 1);
+        int total = parse_int_or(get_or(attrs, "total", "5"), 5);
+        std::string base_url = get_or(attrs, "base_url", "?page=");
+        if (total < 1) { total = 1; }
+        std::StringBuilder sb = std::StringBuilder::new();
+        append(&sb, "<nav class=\"uic-pager\" aria-label=\"Pagination\" style=\"display:flex;gap:6px;align-items:center;flex-wrap:wrap\">");
+        if (current > 1) {
+            append(&sb, "<a class=\"uic-pager-link\" href=\"" + std::web::escape_attr(base_url + int_text(current - 1)) + "\" style=\"padding:5px 10px;border:1px solid #c3c4c7;border-radius:3px;text-decoration:none;color:#2271b1\">&larr; Prev</a>");
+        }
+        for (int p = 1; p <= total; p += 1) {
+            std::string style = "padding:5px 10px;border:1px solid #c3c4c7;border-radius:3px;text-decoration:none;color:#1d2327";
+            if (p == current) {
+                style = "padding:5px 10px;border:1px solid #2271b1;border-radius:3px;text-decoration:none;background:#2271b1;color:#fff;font-weight:600";
+            }
+            append(&sb, "<a class=\"uic-pager-link\" href=\"" + std::web::escape_attr(base_url + int_text(p)) + "\" style=\"" + style + "\">" + int_text(p) + "</a>");
+        }
+        if (current < total) {
+            append(&sb, "<a class=\"uic-pager-link\" href=\"" + std::web::escape_attr(base_url + int_text(current + 1)) + "\" style=\"padding:5px 10px;border:1px solid #c3c4c7;border-radius:3px;text-decoration:none;color:#2271b1\">Next &rarr;</a>");
+        }
+        append(&sb, "</nav>");
+        return to_string(&sb);
+    }
+    if (slug == "next-prev") {
+        std::string prev_label = get_or(attrs, "prev_label", "Previous");
+        std::string prev_url = get_or(attrs, "prev_url", "#");
+        std::string next_label = get_or(attrs, "next_label", "Next");
+        std::string next_url = get_or(attrs, "next_url", "#");
+        return "<nav class=\"uic-next-prev\" style=\"display:flex;justify-content:space-between;gap:12px;padding:12px 0;border-top:1px solid #dcdcde\">" +
+            "<a href=\"" + std::web::escape_attr(prefix_repeat_url(prefix, prev_url)) + "\" style=\"color:#2271b1;text-decoration:none\">&larr; " + std::web::escape_html(prev_label) + "</a>" +
+            "<a href=\"" + std::web::escape_attr(prefix_repeat_url(prefix, next_url)) + "\" style=\"color:#2271b1;text-decoration:none\">" + std::web::escape_html(next_label) + " &rarr;</a>" +
+            "</nav>";
+    }
+    if (slug == "breadcrumb") {
+        std::string home_label = get_or(attrs, "home_label", "Home");
+        std::string section = get_or(attrs, "section", "");
+        std::string current = get_or(attrs, "current", get_or(page_ctx, "Title", "Current Page"));
+        std::StringBuilder sb = std::StringBuilder::new();
+        append(&sb, "<nav class=\"uic-breadcrumb\" aria-label=\"Breadcrumb\" style=\"font-size:13px;color:#646970\">");
+        append(&sb, "<a href=\"" + std::web::escape_attr(prefix + "index.html") + "\" style=\"color:#2271b1\">" + std::web::escape_html(home_label) + "</a>");
+        if (!is_empty(section)) {
+            append(&sb, " / <span>" + std::web::escape_html(section) + "</span>");
+        }
+        append(&sb, " / <strong>" + std::web::escape_html(current) + "</strong></nav>");
+        return to_string(&sb);
+    }
+    return "";
 }
 
 std::string expand_template_with_props(
@@ -1397,19 +1810,11 @@ std::string expand_template_with_props(
     int depth
 ) {
     std::string[std::string] child_props = template_props_map(defaults);
-    std::string repeat_spec = "";
     for (int i = 0; i < call.order.length; i += 1) {
         std::string k = call.order[i];
         std::string v = get_or(call.attrs, k, "");
         v = expand_template_body(snap, page_ctx, v, parent_props, depth + 1);
-        if (k == "repeat") {
-            repeat_spec = v;
-        } else {
-            set(&child_props, k, v);
-        }
-    }
-    if (!is_empty(std::string::trim(repeat_spec))) {
-        return expand_repeated_template(snap, page_ctx, body, child_props, repeat_spec, depth + 1);
+        set(&child_props, k, v);
     }
     return expand_template_body(snap, page_ctx, body, child_props, depth + 1);
 }
@@ -1421,9 +1826,10 @@ std::string expand_template_body(
     std::string[std::string] props,
     int depth
 ) {
-    if (depth > 12) {
+    if (depth > 14) {
         return "";
     }
+    std::string[std::string] local_props = clone_string_map(props);
     std::StringBuilder sb = std::StringBuilder::new();
     int cursor = 0;
     while (cursor < input.length) {
@@ -1451,8 +1857,65 @@ std::string expand_template_body(
         }
         append(&sb, input[cursor..open]);
         std::string inner = std::string::trim(input[open + 2..close]);
-        if (is_var_expression(inner)) {
-            append(&sb, resolve_template_var(inner, page_ctx, props));
+        if (std::string::has_prefix(inner, "for ")) {
+            auto (end_pos, else_start, else_end) = find_block_split(input, close + 2);
+            if (end_pos < 0) {
+                append(&sb, input[open..close + 2]);
+                cursor = close + 2;
+                continue;
+            }
+            std::string body = input[close + 2..end_pos];
+            std::string else_body = "";
+            if (else_start >= 0 && else_end >= 0 && else_start < end_pos) {
+                body = input[close + 2..else_start];
+                else_body = input[else_end..end_pos];
+            }
+            auto (item_var, idx_var, source) = parse_for_header(inner);
+            append(&sb, expand_for_loop(snap, page_ctx, local_props, item_var, idx_var, source, body, else_body, depth + 1));
+            cursor = end_pos;
+            int end_close = find_substring(input, "}}", end_pos + 2);
+            if (end_close >= 0) {
+                cursor = end_close + 2;
+            }
+            continue;
+        } else if (std::string::has_prefix(inner, "if ")) {
+            auto (end_pos, else_start, else_end) = find_block_split(input, close + 2);
+            if (end_pos < 0) {
+                append(&sb, input[open..close + 2]);
+                cursor = close + 2;
+                continue;
+            }
+            std::string then_body = input[close + 2..end_pos];
+            std::string else_body = "";
+            if (else_start >= 0 && else_end >= 0 && else_start < end_pos) {
+                then_body = input[close + 2..else_start];
+                else_body = input[else_end..end_pos];
+            }
+            std::string cond = std::string::trim(inner[3..inner.length]);
+            if (eval_template_condition(cond, page_ctx, local_props)) {
+                append(&sb, expand_template_body(snap, page_ctx, then_body, local_props, depth + 1));
+            } else if (!is_empty(else_body)) {
+                append(&sb, expand_template_body(snap, page_ctx, else_body, local_props, depth + 1));
+            }
+            cursor = end_pos;
+            int end_close = find_substring(input, "}}", end_pos + 2);
+            if (end_close >= 0) {
+                cursor = end_close + 2;
+            }
+            continue;
+        } else if (std::string::has_prefix(inner, "let ")) {
+            std::string assign = std::string::trim(inner[4..inner.length]);
+            int eq = find_substring(assign, "=", 0);
+            if (eq > 0) {
+                std::string k = std::string::trim(assign[0..eq]);
+                std::string v = strip_wrapping_quotes(assign[eq + 1..assign.length]);
+                v = expand_template_body(snap, page_ctx, v, local_props, depth + 1);
+                if (!is_empty(k)) {
+                    set(&local_props, k, v);
+                }
+            }
+        } else if (is_var_expression(inner)) {
+            append(&sb, resolve_template_var(inner, page_ctx, local_props));
         } else {
             TemplateInvocation inv = parse_invocation(inner);
             if (inv.valid) {
@@ -1461,16 +1924,22 @@ std::string expand_template_body(
                     if (is_some(found)) {
                         BlockDef b = unwrap_option(found);
                         append(&sb, expand_template_with_props(
-                            snap, page_ctx, b.body, b.props, inv.call, props, depth + 1
+                            snap, page_ctx, b.body, b.props, inv.call, local_props, depth + 1
                         ));
+                    } else {
+                        std::string fallback = render_builtin_component_fallback(snap, inv.call.slug, inv.call.attrs, page_ctx);
+                        append(&sb, fallback);
                     }
                 } else if (inv.kind == "partial") {
                     std::Option<PartialDef> found = snapshot_partial_by_slug(snap, inv.call.slug);
                     if (is_some(found)) {
                         PartialDef p = unwrap_option(found);
                         append(&sb, expand_template_with_props(
-                            snap, page_ctx, p.body, p.props, inv.call, props, depth + 1
+                            snap, page_ctx, p.body, p.props, inv.call, local_props, depth + 1
                         ));
+                    } else {
+                        std::string fallback = render_builtin_component_fallback(snap, inv.call.slug, inv.call.attrs, page_ctx);
+                        append(&sb, fallback);
                     }
                 }
             } else {
@@ -1677,22 +2146,20 @@ TemplateUse[] extract_template_uses(std::string content) {
 
 std::string[] template_repeat_props(std::string body) {
     std::List<std::string> out = std::List<std::string>::new();
-    TemplateUse[] uses = extract_template_uses(body);
-    for (int u = 0; u < uses.length; u += 1) {
-        if (!contains(uses[u].attrs, "repeat")) {
-            continue;
+    int cursor = 0;
+    while (cursor < body.length) {
+        int open = find_substring(body, "{{", cursor);
+        if (open < 0) { break; }
+        int close = find_substring(body, "}}", open + 2);
+        if (close < 0) { break; }
+        std::string inner = std::string::trim(body[open + 2..close]);
+        if (std::string::has_prefix(inner, "for ")) {
+            auto (_iv, _idxv, src) = parse_for_header(inner);
+            if (!is_static_loop_source(src) && is_valid_identifier(src)) {
+                add_unique_prop_name(&out, src);
+            }
         }
-        std::string spec = std::string::trim(get_or(uses[u].attrs, "repeat", ""));
-        if (!std::string::has_prefix(spec, "{{") || !std::string::has_suffix(spec, "}}")) {
-            continue;
-        }
-        if (spec.length < 4) {
-            continue;
-        }
-        std::string expr = std::string::trim(spec[2..spec.length - 2]);
-        if (is_var_expression(expr)) {
-            add_unique_prop_name(&out, template_prop_name(expr));
-        }
+        cursor = close + 2;
     }
     return as_slice(&out);
 }

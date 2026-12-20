@@ -29,15 +29,16 @@ enum std::network::Method {
 
 /// Convert an HTTP method name (e.g. `"GET"`) into `std::network::Method`.
 std::network::Method std::network::parse_method(std::string m) {
-    std::string up = std::string::to_upper(std::string::trim(m));
-    if (up == "GET") { return std::network::Method::Get; }
-    if (up == "POST") { return std::network::Method::Post; }
-    if (up == "PUT") { return std::network::Method::Put; }
-    if (up == "DELETE") { return std::network::Method::Delete; }
-    if (up == "PATCH") { return std::network::Method::Patch; }
-    if (up == "HEAD") { return std::network::Method::Head; }
-    if (up == "OPTIONS") { return std::network::Method::Options; }
-    return std::network::Method::Any;
+    return switch (std::string::to_upper(std::string::trim(m))) {
+        case "GET" -> return std::network::Method::Get; 
+        case "POST" -> return std::network::Method::Post;
+        case "PUT" ->  std::network::Method::Put;
+        case "DELETE" -> std::network::Method::Delete;
+        case "PATCH" -> std::network::Method::Patch;
+        case "HEAD" -> std::network::Method::Head;
+        case "OPTIONS" -> :network::Method::Options;
+        default std::network::Method::Any;
+    }
 }
 
 /// Convert a `std::network::Method` enum variant into its wire method name.
@@ -55,32 +56,34 @@ std::string std::network::method_name(std::network::Method m) =>
 
 /// Standard HTTP/1.1 reason phrase for status code `code`.
 std::string std::network::status_reason(int code) {
-    if (code == 100) { return "Continue"; }
-    if (code == 101) { return "Switching Protocols"; }
-    if (code == 200) { return "OK"; }
-    if (code == 201) { return "Created"; }
-    if (code == 202) { return "Accepted"; }
-    if (code == 204) { return "No Content"; }
-    if (code == 301) { return "Moved Permanently"; }
-    if (code == 302) { return "Found"; }
-    if (code == 304) { return "Not Modified"; }
-    if (code == 307) { return "Temporary Redirect"; }
-    if (code == 308) { return "Permanent Redirect"; }
-    if (code == 400) { return "Bad Request"; }
-    if (code == 401) { return "Unauthorized"; }
-    if (code == 403) { return "Forbidden"; }
-    if (code == 404) { return "Not Found"; }
-    if (code == 405) { return "Method Not Allowed"; }
-    if (code == 408) { return "Request Timeout"; }
-    if (code == 409) { return "Conflict"; }
-    if (code == 413) { return "Payload Too Large"; }
-    if (code == 415) { return "Unsupported Media Type"; }
-    if (code == 422) { return "Unprocessable Entity"; }
-    if (code == 429) { return "Too Many Requests"; }
-    if (code == 500) { return "Internal Server Error"; }
-    if (code == 502) { return "Bad Gateway"; }
-    if (code == 503) { return "Service Unavailable"; }
-    return "OK";
+    return switch (code) {
+        case 100 -> "Continue";
+        case 101 -> "Switching Protocols";
+        case 200 -> "OK";
+        case 201 -> "Created";
+        case 202 -> "Accepted";
+        case 204 -> "No Content";
+        case 301 -> "Moved Permanently";
+        case 302 -> "Found";
+        case 304 -> "Not Modified";
+        case 307 -> "Temporary Redirect";
+        case 308 -> "Permanent Redirect";
+        case 400 -> "Bad Request";
+        case 401 -> "Unauthorized";
+        case 403 -> "Forbidden";
+        case 404 -> "Not Found";
+        case 405 -> "Method Not Allowed";
+        case 408 -> "Request Timeout";
+        case 409 -> "Conflict";
+        case 413 -> "Payload Too Large";
+        case 415 -> "Unsupported Media Type";
+        case 422 -> "Unprocessable Entity";
+        case 429 -> "Too Many Requests";
+        case 500 -> "Internal Server Error";
+        case 502 -> "Bad Gateway";
+        case 503 -> "Service Unavailable";
+        default -> "OK";
+    }
 }
 
 /// Server-Sent Event frame streamed from `Response::sse(ch)`.

@@ -115,48 +115,57 @@ std::string composer_bootstrap_json(SiteSnapshot snap, Post active_post, bool is
         if (i > 0) { append(&sb, ","); }
         append(&sb, "{\"id\":" + int_text(m.id) + ",\"title\":" + js_string(m.title) + ",\"folder\":" + js_string(m.folder) + ",\"kind\":" + js_string(m.kind) + ",\"relPath\":" + js_string(m.rel_path) + ",\"size\":" + js_string(m.size) + ",\"gradient\":" + js_string(m.gradient) + "}");
     }
+    append(&sb, "],\n");
+
+    append(&sb, "  \"collections\": [");
+    for (int i = 0; i < snap.collections.items.length; i += 1) {
+        DataCollection col = snap.collections.items[i];
+        if (i > 0) { append(&sb, ","); }
+        append(&sb, "{\"slug\":" + js_string(col.slug) + ",\"name\":" + js_string(col.name) + ",\"description\":" + js_string(col.description) + ",\"fields\":" + js_string(col.fields_csv) + ",\"count\":" + int_text(col.records.items.length) + "}");
+    }
     append(&sb, "]\n}");
     return to_string(&sb);
 }
 
 std::string composer_css() {
     std::StringBuilder sb = std::StringBuilder::new();
-    append_line(&sb, ":root{--bg-toolbar:#1e1e1e;--bg-toolbar-hover:#2c2c2c;--border-toolbar:#333;--bg-panel:#ffffff;--border-panel:#e5e7eb;--bg-canvas:#f1f3f5;--dot-canvas:#cbd5e1;--ink-1:#111827;--ink-2:#4b5563;--ink-3:#6b7280;--accent:#0d99ff;--accent-soft:#e8f4ff;--accent-dark:#0277cc;--danger:#dc2626;--font-sans:'Plus Jakarta Sans','DM Sans',-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;--font-mono:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}");
+    append_line(&sb, ":root{--bg-toolbar:#1d2327;--bg-toolbar-hover:#2c3338;--border-toolbar:#3c434a;--bg-panel:#ffffff;--border-panel:#c3c4c7;--bg-canvas:#f0f0f1;--dot-canvas:#dcdcde;--ink-1:#1d2327;--ink-2:#3c434a;--ink-3:#646970;--accent:#2271b1;--accent-soft:#f0f6fc;--accent-dark:#135e96;--danger:#b32d2e;--font-sans:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Oxygen-Sans,Ubuntu,Cantarell,'Helvetica Neue',sans-serif;--font-mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}");
     append_line(&sb, "*{box-sizing:border-box}");
     append_line(&sb, "html,body{margin:0;padding:0;height:100%;overflow:hidden;background:var(--bg-canvas);color:var(--ink-1);font-family:var(--font-sans);font-size:13px;line-height:1.45}");
     append_line(&sb, "button,input,select,textarea{font-family:inherit}");
     append_line(&sb, ".uic-shell{display:flex;flex-direction:column;height:100vh;width:100vw;overflow:hidden}");
-    append_line(&sb, ".uic-topbar{height:48px;background:var(--bg-toolbar);color:#f9fafb;border-bottom:1px solid #111;display:flex;align-items:center;justify-content:space-between;padding:0 12px;gap:10px;flex-shrink:0;z-index:50}");
-    append_line(&sb, ".uic-top-left,.uic-top-center,.uic-top-right{display:flex;align-items:center;gap:8px;min-width:0}");
+    append_line(&sb, ".uic-topbar{height:40px;background:var(--bg-toolbar);color:#f0f0f1;border-bottom:1px solid #0f1316;display:flex;align-items:center;justify-content:space-between;padding:0 10px;gap:8px;flex-shrink:0;z-index:50}");
+    append_line(&sb, ".uic-top-left,.uic-top-center,.uic-top-right{display:flex;align-items:center;gap:6px;min-width:0}");
     append_line(&sb, ".uic-brand-wrap{position:relative;display:inline-flex;align-items:center}");
-    append_line(&sb, ".uic-brand-btn{display:inline-flex;align-items:center;gap:8px;height:32px;padding:0 10px 0 7px;border-radius:6px;background:transparent;border:1px solid transparent;color:#fff;cursor:pointer;font-weight:600;font-size:13px;white-space:nowrap;flex-shrink:0}");
+    append_line(&sb, ".uic-brand-btn{display:inline-flex;align-items:center;gap:7px;height:28px;padding:0 9px 0 6px;border-radius:3px;background:transparent;border:1px solid transparent;color:#fff;cursor:pointer;font-weight:600;font-size:13px;white-space:nowrap;flex-shrink:0}");
     append_line(&sb, ".uic-brand-btn:hover{background:var(--bg-toolbar-hover);border-color:var(--border-toolbar)}");
-    append_line(&sb, ".uic-logo-mark{width:22px;height:22px;border-radius:6px;background:var(--accent);color:#fff;display:inline-flex;align-items:center;justify-content:center;font-weight:800;font-size:12px}");
-    append_line(&sb, ".uic-nav-menu{display:none;position:absolute;top:40px;left:0;width:236px;background:#252526;border:1px solid #3c3c3c;border-radius:8px;box-shadow:0 12px 28px rgba(0,0,0,.45);padding:6px;z-index:200}");
+    append_line(&sb, ".uic-logo-mark{width:20px;height:20px;border-radius:3px;background:var(--accent);color:#fff;display:inline-flex;align-items:center;justify-content:center;font-weight:700;font-size:11px}");
+    append_line(&sb, ".uic-nav-menu{display:none;position:absolute;top:34px;left:0;width:228px;background:#1d2327;border:1px solid #3c434a;border-radius:3px;box-shadow:0 8px 20px rgba(0,0,0,.38);padding:4px 0;z-index:200}");
     append_line(&sb, ".uic-nav-menu.is-open{display:block}");
-    append_line(&sb, ".uic-nav-link{display:flex;align-items:center;justify-content:space-between;padding:7px 10px;color:#e5e7eb;text-decoration:none;border-radius:5px;font-size:12.5px;white-space:nowrap}");
-    append_line(&sb, ".uic-nav-link:hover{background:#353537;color:#fff}");
-    append_line(&sb, ".uic-nav-sep{height:1px;background:#3a3a3c;margin:5px 4px}");
-    append_line(&sb, ".uic-doc-select{height:30px;max-width:210px;background:#2c2c2c;color:#f3f4f6;border:1px solid #3e3e42;border-radius:6px;padding:0 8px;font-size:12.5px;cursor:pointer}");
-    append_line(&sb, ".uic-top-btn{height:30px;padding:0 10px;border-radius:6px;border:1px solid #3e3e42;background:#2a2a2d;color:#e5e7eb;cursor:pointer;font-size:12px;font-weight:500;display:inline-flex;align-items:center;gap:6px;white-space:nowrap;flex-shrink:0;text-decoration:none}");
-    append_line(&sb, ".uic-top-btn:hover{background:#36363a;border-color:#52525b;color:#fff}");
-    append_line(&sb, ".uic-top-btn.is-active{background:#0d99ff;border-color:#0d99ff;color:#fff}");
-    append_line(&sb, ".uic-top-btn-primary{background:#0d99ff;border-color:#0d99ff;color:#fff;font-weight:600}");
-    append_line(&sb, ".uic-top-btn-primary:hover{background:#0284df;border-color:#0284df}");
-    append_line(&sb, ".uic-segmented{display:inline-flex;align-items:center;background:#2a2a2d;border:1px solid #3e3e42;border-radius:7px;padding:2px;gap:2px;flex-shrink:0}");
-    append_line(&sb, ".uic-seg-btn{height:26px;padding:0 11px;border:none;border-radius:5px;background:transparent;color:#cbd5e1;font-size:12px;font-weight:500;cursor:pointer;white-space:nowrap;flex-shrink:0}");
-    append_line(&sb, ".uic-seg-btn:hover{color:#fff;background:rgba(255,255,255,.07)}");
-    append_line(&sb, ".uic-seg-btn.is-active{background:#0d99ff;color:#fff;font-weight:600}");
-    append_line(&sb, ".uic-zoom-group{display:inline-flex;align-items:center;background:#2a2a2d;border:1px solid #3e3e42;border-radius:7px;padding:2px;gap:2px;flex-shrink:0}");
-    append_line(&sb, ".uic-zoom-btn{width:26px;height:26px;border:none;border-radius:5px;background:transparent;color:#e5e7eb;cursor:pointer;font-size:14px;font-weight:600;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0}");
-    append_line(&sb, ".uic-zoom-btn:hover{background:#3a3a3f;color:#fff}");
-    append_line(&sb, ".uic-zoom-select{height:26px;background:transparent;border:none;color:#f3f4f6;font-size:12px;font-weight:600;padding:0 4px;cursor:pointer;font-variant-numeric:tabular-nums}");
-    append_line(&sb, ".uic-zoom-select option{background:#1e1e1e;color:#f3f4f6}");
+    append_line(&sb, ".uic-nav-link{display:flex;align-items:center;justify-content:space-between;padding:7px 12px;color:#c3c4c7;text-decoration:none;font-size:12.5px;white-space:nowrap}");
+    append_line(&sb, ".uic-nav-link:hover{background:#2c3338;color:#72aee6}");
+    append_line(&sb, ".uic-nav-sep{height:1px;background:#2c3338;margin:4px 0}");
+    append_line(&sb, ".uic-doc-select{height:28px;max-width:200px;background:#2c3338;color:#f0f0f1;border:1px solid #3c434a;border-radius:3px;padding:0 7px;font-size:12px;cursor:pointer}");
+    append_line(&sb, ".uic-top-btn{height:28px;padding:0 9px;border-radius:3px;border:1px solid #3c434a;background:#2c3338;color:#f0f0f1;cursor:pointer;font-size:12px;font-weight:500;display:inline-flex;align-items:center;gap:5px;white-space:nowrap;flex-shrink:0;text-decoration:none}");
+    append_line(&sb, ".uic-top-btn:hover{background:#3c434a;border-color:#72aee6;color:#fff}");
+    append_line(&sb, ".uic-top-btn.is-active{background:var(--accent);border-color:#72aee6;color:#fff}");
+    append_line(&sb, ".uic-top-btn-primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}");
+    append_line(&sb, ".uic-top-btn-primary:hover{background:var(--accent-dark);border-color:var(--accent-dark)}");
+    append_line(&sb, ".uic-segmented{display:inline-flex;align-items:center;background:#2c3338;border:1px solid #3c434a;border-radius:3px;padding:2px;gap:2px;flex-shrink:0}");
+    append_line(&sb, ".uic-seg-btn{height:22px;padding:0 9px;border:none;border-radius:2px;background:transparent;color:#c3c4c7;font-size:12px;font-weight:500;cursor:pointer;white-space:nowrap;flex-shrink:0}");
+    append_line(&sb, ".uic-seg-btn:hover{color:#fff;background:rgba(255,255,255,.08)}");
+    append_line(&sb, ".uic-seg-btn.is-active{background:var(--accent);color:#fff;font-weight:600}");
+    append_line(&sb, ".uic-zoom-group{display:inline-flex;align-items:center;background:#2c3338;border:1px solid #3c434a;border-radius:3px;padding:1px;gap:1px;flex-shrink:0}");
+    append_line(&sb, ".uic-zoom-btn{width:24px;height:24px;border:none;border-radius:2px;background:transparent;color:#f0f0f1;cursor:pointer;font-size:13px;font-weight:600;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0}");
+    append_line(&sb, ".uic-zoom-btn:hover{background:#3c434a;color:#fff}");
+    append_line(&sb, ".uic-zoom-select{height:24px;background:transparent;border:none;color:#f0f0f1;font-size:12px;font-weight:600;padding:0 4px;cursor:pointer;font-variant-numeric:tabular-nums}");
+    append_line(&sb, ".uic-zoom-select option{background:#1d2327;color:#f0f0f1}");
     append_line(&sb, ".uic-workspace{flex:1;display:flex;min-height:0;overflow:hidden}");
-    append_line(&sb, ".uic-left-rail{width:276px;flex-shrink:0;background:var(--bg-panel);border-right:1px solid var(--border-panel);display:flex;flex-direction:column;min-height:0}");
-    append_line(&sb, ".uic-right-rail{width:332px;flex-shrink:0;background:var(--bg-panel);border-left:1px solid var(--border-panel);display:flex;flex-direction:column;min-height:0}");
-    append_line(&sb, ".uic-panel-tabs{display:flex;border-bottom:1px solid var(--border-panel);padding:0 8px;gap:4px;background:#fafafa;flex-shrink:0}");
-    append_line(&sb, ".uic-panel-tab{padding:9px 10px;border:none;border-bottom:2px solid transparent;background:transparent;color:var(--ink-2);font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap}");
+    append_line(&sb, ".uic-left-rail{width:272px;flex-shrink:0;background:var(--bg-panel);border-right:1px solid var(--border-panel);display:flex;flex-direction:column;min-height:0}");
+    append_line(&sb, ".uic-right-rail{width:320px;flex-shrink:0;background:var(--bg-panel);border-left:1px solid var(--border-panel);display:flex;flex-direction:column;min-height:0}");
+    append_line(&sb, ".uic-left-rail.is-collapsed,.uic-right-rail.is-collapsed{display:none}");
+    append_line(&sb, ".uic-panel-tabs{display:flex;border-bottom:1px solid var(--border-panel);padding:0 6px;gap:2px;background:#f6f7f7;flex-shrink:0;align-items:center}");
+    append_line(&sb, ".uic-panel-tab{padding:8px 9px;border:none;border-bottom:2px solid transparent;background:transparent;color:var(--ink-2);font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap}");
     append_line(&sb, ".uic-panel-tab:hover{color:var(--ink-1)}");
     append_line(&sb, ".uic-panel-tab.is-active{color:var(--accent-dark);border-bottom-color:var(--accent)}");
     append_line(&sb, ".uic-panel-scroll{flex:1;overflow-y:auto;padding:12px}");
@@ -281,6 +290,20 @@ std::string composer_css() {
     append_line(&sb, ".uic-modal-head{padding:12px 16px;border-bottom:1px solid #e5e7eb;display:flex;align-items:center;justify-content:space-between}");
     append_line(&sb, ".uic-modal-pre{margin:0;padding:16px;background:#0f172a;color:#e2e8f0;font-family:var(--font-mono);font-size:12.5px;line-height:1.6;overflow:auto;flex:1;white-space:pre-wrap}");
     append_line(&sb, ".uic-modal-body{padding:16px;overflow:auto;display:flex;flex-direction:column;gap:10px}");
+    append_line(&sb, ".uic-search-input{width:100%;height:30px;border:1px solid #8c8f94;border-radius:3px;padding:0 8px;font-size:12px;background:#fff;color:var(--ink-1);margin-bottom:8px}");
+    append_line(&sb, ".uic-search-input:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}");
+    append_line(&sb, ".uic-tree-folder{margin-bottom:4px}");
+    append_line(&sb, ".uic-tree-folder-btn{display:flex;align-items:center;justify-content:space-between;width:100%;padding:5px 6px;border:none;background:transparent;color:var(--ink-1);font-size:12px;font-weight:600;cursor:pointer;border-radius:3px;text-align:left}");
+    append_line(&sb, ".uic-tree-folder-btn:hover{background:#f0f0f1}");
+    append_line(&sb, ".uic-tree-caret{display:inline-block;width:12px;color:var(--ink-3);font-size:10px}");
+    append_line(&sb, ".uic-tree-children{padding-left:14px;border-left:1px solid #dcdcde;margin-left:9px;margin-top:2px;display:flex;flex-direction:column;gap:2px}");
+    append_line(&sb, ".uic-tree-children.is-closed{display:none}");
+    append_line(&sb, ".uic-tree-actions{display:flex;gap:3px;align-items:center}");
+    append_line(&sb, ".uic-prop-kv-row{display:flex;align-items:center;gap:4px;margin-bottom:6px}");
+    append_line(&sb, ".uic-prop-kv-row input{flex:1;min-width:0}");
+    append_line(&sb, ".uic-add-prop-box{background:#f6f7f7;border:1px solid #dcdcde;border-radius:3px;padding:8px;margin-top:8px}");
+    append_line(&sb, ".uic-sc-live-html{padding:4px 0}");
+    append_line(&sb, ".uic-sc-live-meta{display:flex;align-items:center;justify-content:space-between;font-family:var(--font-mono);font-size:10px;color:#646970;background:#f6f7f7;border:1px solid #e0e0e0;border-radius:2px;padding:2px 6px;margin-bottom:6px}");
     append_line(&sb, "@media (max-width:1100px){.uic-left-rail{width:232px}.uic-right-rail{width:280px}}");
     return to_string(&sb);
 }
@@ -318,10 +341,10 @@ std::string composer_js_app() {
     append_line(&sb, "  var m=line.trim().match(/^\\{\\{<\\s*(block|partial|component)\\s+\"([^\"]+)\"([\\s\\S]*)>\\}\\}$/);");
     append_line(&sb, "  if(!m)return null;");
     append_line(&sb, "  var kind=m[1]==='component'?'block':m[1],slug=m[2],rest=m[3]||'';");
-    append_line(&sb, "  var props={},order=[],repeat='';");
+    append_line(&sb, "  var props={},order=[];");
     append_line(&sb, "  var re=/([a-zA-Z0-9_]+)\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s]+))/g,am;");
-    append_line(&sb, "  while((am=re.exec(rest))!==null){var k=am[1],v=decodeAttr(am[2]!==undefined?am[2]:(am[3]!==undefined?am[3]:am[4]));if(k==='repeat'){repeat=v;}else{props[k]=v;if(order.indexOf(k)<0)order.push(k);}}");
-    append_line(&sb, "  return {id:uid(),type:'shortcode',scKind:kind,slug:slug,props:props,propOrder:order,repeat:repeat};");
+    append_line(&sb, "  while((am=re.exec(rest))!==null){var k=am[1],v=decodeAttr(am[2]!==undefined?am[2]:(am[3]!==undefined?am[3]:am[4]));if(k!=='repeat'){props[k]=v;if(order.indexOf(k)<0)order.push(k);}}");
+    append_line(&sb, "  return {id:uid(),type:'shortcode',scKind:kind,slug:slug,props:props,propOrder:order};");
     append_line(&sb, "}");
 
     append_line(&sb, "function parseHtmlBlockMeta(raw){");
@@ -428,7 +451,7 @@ std::string composer_js_app() {
     append_line(&sb, "  if(b.type==='table'){var hdrs=b.headers&&b.headers.length?b.headers:['Column 1','Column 2'];var sep=hdrs.map(function(){if(b.align==='center')return ':---:';if(b.align==='right')return '---:';return '---';});var lines=['| '+hdrs.join(' | ')+' |','| '+sep.join(' | ')+' |'];(b.rows||[]).forEach(function(r){var padded=hdrs.map(function(_,ci){return r[ci]||'';});lines.push('| '+padded.join(' | ')+' |');});return appendElementExtras(b,lines.join('\\n'));}");
     append_line(&sb, "  if(b.type==='hr'){return b.marker||'---';}");
     append_line(&sb, "  if(b.type==='html'){return forCleanExport?serializeCustomHtml(b):serializeCustomHtml(Object.assign({},b,{exportMode:'raw-html'}));}");
-    append_line(&sb, "  if(b.type==='shortcode'){var parts=['{{< '+(b.scKind||'block')+' \"'+(b.slug||'')+'\"'];var keys=b.propOrder&&b.propOrder.length?b.propOrder:Object.keys(b.props||{});keys.forEach(function(k){if(b.props&&b.props[k]!==undefined)parts.push(k+'=\"'+encodeAttr(b.props[k])+'\"');});if(b.repeat)parts.push('repeat=\"'+encodeAttr(b.repeat)+'\"');return parts.join(' ')+' >}}';}");
+    append_line(&sb, "  if(b.type==='shortcode'){var parts=['{{< '+(b.scKind||'block')+' \"'+(b.slug||'')+'\"'];var keys=b.propOrder&&b.propOrder.length?b.propOrder:Object.keys(b.props||{});keys.forEach(function(k){if(b.props&&b.props[k]!==undefined&&k!=='repeat')parts.push(k+'=\"'+encodeAttr(b.props[k])+'\"');});return parts.join(' ')+' >}}';}");
     append_line(&sb, "  return '';");
     append_line(&sb, "}");
 
@@ -463,7 +486,11 @@ std::string composer_js_app() {
     append_line(&sb, "    if(!slug){var pool=scKind==='partial'?(BOOT.partials||[]):(BOOT.blocks||[]);slug=pool.length?pool[0].slug:'';}");
     append_line(&sb, "    var def=findDef(scKind,slug);var props={},order=[];");
     append_line(&sb, "    if(def&&def.props){def.props.forEach(function(p){props[p.name]=p.value;order.push(p.name);});}");
-    append_line(&sb, "    return {id:uid(),type:'shortcode',scKind:scKind,slug:slug,props:props,propOrder:order,repeat:''};");
+    append_line(&sb, "    if(slug==='data-view'&&order.length===0){var firstCol=(BOOT.collections||[])[0];props={collection:firstCol?firstCol.slug:'',layout:'cards',fields:'',limit:'12',title:firstCol?firstCol.name:'Collection'};order=['collection','layout','fields','limit','title'];}");
+    append_line(&sb, "    if(slug==='pager'&&order.length===0){props={current:'1',total:'5',base_url:'?page='};order=['current','total','base_url'];}");
+    append_line(&sb, "    if(slug==='next-prev'&&order.length===0){props={prev_label:'Previous',prev_url:'#',next_label:'Next',next_url:'#'};order=['prev_label','prev_url','next_label','next_url'];}");
+    append_line(&sb, "    if(slug==='breadcrumb'&&order.length===0){props={home_label:'Home',section:'Docs',current:'Current Page'};order=['home_label','section','current'];}");
+    append_line(&sb, "    return {id:uid(),type:'shortcode',scKind:scKind,slug:slug,props:props,propOrder:order};");
     append_line(&sb, "  }");
     append_line(&sb, "  return Object.assign({id:uid(),type:'paragraph',text:'',align:'left',lead:false},baseExtra);");
     append_line(&sb, "}");
@@ -547,12 +574,34 @@ std::string composer_js_app() {
     append_line(&sb, "    return '<div class=\"uic-html-preview-tag\">CUSTOM HTML'+(b.wrapperTag&&b.wrapperTag!=='none'?' · &lt;'+escHtml(b.wrapperTag)+'&gt;':'')+(b.cssClass?' · .'+escHtml(b.cssClass):'')+(b.js&&b.js.trim()?' · JS':'')+'</div><div class=\"uic-html-live\">'+raw.replace(/<script[\\s\\S]*?<\\/script>/gi,'')+'</div>';");
     append_line(&sb, "  }");
     append_line(&sb, "  if(b.type==='shortcode'){");
-    append_line(&sb, "    var def=findDef(b.scKind,b.slug);var title=def?def.name:(b.slug||'Select partial or component');");
-    append_line(&sb, "    var kv=Object.keys(b.props||{}).map(function(k){return escHtml(k)+'='+escHtml(b.props[k]);}).join(' · ');");
-    append_line(&sb, "    return '<div class=\"uic-shortcode-card\"><div class=\"uic-shortcode-head\"><span>'+escHtml(title)+'</span><span class=\"uic-prop-kind\">'+escHtml(b.scKind)+'</span></div><div class=\"uic-shortcode-meta\">{{&lt; '+escHtml(b.scKind)+' \"'+escHtml(b.slug)+'\" &gt;}}'+(kv?'<div style=\"margin-top:4px;color:#334155\">'+kv+'</div>':'')+'</div></div>';");
+    append_line(&sb, "    var cKey=shortcodeCacheKey(b);");
+    append_line(&sb, "    var cached=scHtmlCache[cKey];");
+    append_line(&sb, "    var meta='<div class=\"uic-sc-live-meta\"><span>{{&lt; '+escHtml(b.scKind==='partial'?'partial':'component')+' \"'+escHtml(b.slug)+'\" &gt;}}</span><span>'+(cached?'Live HTML':'Rendering...')+'</span></div>';");
+    append_line(&sb, "    if(cached){return meta+'<div class=\"uic-sc-live-html\">'+cached.html+'</div>';}");
+    append_line(&sb, "    requestShortcodeRender(b);");
+    append_line(&sb, "    return meta+'<div class=\"uic-shortcode-card\"><div class=\"uic-shortcode-head\"><span>'+escHtml(b.slug)+'</span><span class=\"uic-prop-kind\">'+escHtml(b.scKind)+'</span></div><div class=\"uic-shortcode-meta\">Loading rendered HTML...</div></div>';");
     append_line(&sb, "  }");
     append_line(&sb, "  return '';");
     append_line(&sb, "}");
+    append_line(&sb, "var scHtmlCache={};var scPending={};var scTimers={};");
+    append_line(&sb, "function shortcodeCacheKey(b){var keys=b.propOrder&&b.propOrder.length?b.propOrder:Object.keys(b.props||{});var parts=[b.scKind||'block',b.slug||''];keys.forEach(function(k){if(b.props&&b.props[k]!==undefined)parts.push(k+'='+b.props[k]);});return parts.join('|');}");
+    append_line(&sb, "function injectShortcodeCss(){var el=document.getElementById('uic-live-shortcode-styles');if(!el)return;var seen={},css=[];state.blocks.forEach(function(b){if(b.type==='shortcode'){var c=scHtmlCache[shortcodeCacheKey(b)];if(c&&c.css&&!seen[c.css]){seen[c.css]=true;css.push(c.css);}}});el.textContent=css.join('\\n');}");
+    append_line(&sb, "function requestShortcodeRender(b,immediate){");
+    append_line(&sb, "  var key=shortcodeCacheKey(b);");
+    append_line(&sb, "  if(!b.slug||scPending[key])return;");
+    append_line(&sb, "  var run=function(){");
+    append_line(&sb, "    if(scPending[key])return;scPending[key]=true;");
+    append_line(&sb, "    var p=new URLSearchParams();p.set('kind',b.scKind||'block');p.set('slug',b.slug||'');p.set('page_title',state.doc.title||'');p.set('page_slug',state.doc.slug||'');");
+    append_line(&sb, "    Object.keys(b.props||{}).forEach(function(k){p.set('prop_'+k,b.props[k]);});");
+    append_line(&sb, "    fetch('/api/template/render',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:p.toString()})");
+    append_line(&sb, "      .then(function(r){return r.json();})");
+    append_line(&sb, "      .then(function(res){delete scPending[key];if(res&&res.ok){scHtmlCache[key]={html:res.html||'',css:res.css||''};injectShortcodeCss();renderCanvas();}})");
+    append_line(&sb, "      .catch(function(){delete scPending[key];});");
+    append_line(&sb, "  };");
+    append_line(&sb, "  if(immediate){run();return;}");
+    append_line(&sb, "  clearTimeout(scTimers[b.id]);scTimers[b.id]=setTimeout(run,80);");
+    append_line(&sb, "}");
+    append_line(&sb, "function clearShortcodeCache(){scHtmlCache={};}");
 
     append_line(&sb, "function getSelectedBlock(){for(var i=0;i<state.blocks.length;i+=1){if(state.blocks[i].id===state.selectedId)return state.blocks[i];}return null;}");
     append_line(&sb, "function syncCodeFromBlocks(){if(state.fileEditor)return;var ta=document.getElementById('uic-code-editor');if(!ta)return;ta.value=serializeDocumentMarkdown(false);state.doc.content=ta.value;}");
@@ -726,56 +775,54 @@ std::string composer_js_app() {
     append_line(&sb, "  else if(res.kind==='layout'){BOOT.layouts=BOOT.layouts||[];var hit3=false;for(var k=0;k<BOOT.layouts.length;k+=1){if(BOOT.layouts[k].id===res.id){BOOT.layouts[k]=Object.assign({},res,{body:body});hit3=true;break;}}if(!hit3)BOOT.layouts.push(Object.assign({},res,{body:body}));}");
     append_line(&sb, "}");
 
-    // Left panel: Project tree + Dynamic Blocks Library refresh
+    // Left panel: Hugo-style Collapsible Project Tree + Block Search Filtering
+    append_line(&sb, "var treeOpen={content:true,data:true,partials:true,components:true,layouts:false,assets:false,uploads:false};");
+    append_line(&sb, "try{var savedTree=localStorage.getItem('uicomposer.tree.open');if(savedTree)treeOpen=Object.assign(treeOpen,JSON.parse(savedTree));}catch(e){}");
+    append_line(&sb, "function saveTreeState(){try{localStorage.setItem('uicomposer.tree.open',JSON.stringify(treeOpen));}catch(e){}}");
+    append_line(&sb, "function treeFolderHtml(key,label,count,actionsHtml,bodyHtml){");
+    append_line(&sb, "  var isOpen=treeOpen[key]!==false;");
+    append_line(&sb, "  return '<div class=\"uic-tree-folder\"><div class=\"uic-tree-folder-btn\" data-tree-toggle=\"'+key+'\"><span><span class=\"uic-tree-caret\">'+(isOpen?'&#9662;':'&#9656;')+'</span>'+escHtml(label)+' <span style=\"color:#646970;font-weight:400\">('+count+')</span></span><span class=\"uic-tree-actions\">'+actionsHtml+'</span></div><div class=\"uic-tree-children'+(isOpen?'':' is-closed')+'\">'+bodyHtml+'</div></div>';");
+    append_line(&sb, "}");
+    append_line(&sb, "function applyBlockSearch(){");
+    append_line(&sb, "  var inp=document.getElementById('uic-block-search');var q=inp?inp.value.trim().toLowerCase():'';");
+    append_line(&sb, "  document.querySelectorAll('#uic-blocks-pane .uic-palette-card').forEach(function(card){");
+    append_line(&sb, "    var txt=(card.textContent||'').toLowerCase()+' '+(card.getAttribute('data-sc-slug')||'')+' '+(card.getAttribute('data-block-type')||'');");
+    append_line(&sb, "    card.style.display=(!q||txt.indexOf(q)>=0)?'':'none';");
+    append_line(&sb, "  });");
+    append_line(&sb, "}");
     append_line(&sb, "function renderProjectPanel(){");
     append_line(&sb, "  var compBox=document.getElementById('uic-dynamic-components');");
     append_line(&sb, "  if(compBox){");
-    append_line(&sb, "    compBox.innerHTML=(BOOT.blocks||[]).length?(BOOT.blocks||[]).map(function(b){return '<button type=\"button\" class=\"uic-palette-card\" data-dyn-sc=\"block\" data-sc-slug=\"'+escHtml(b.slug)+'\"><span class=\"uic-palette-icon\">COMP</span><span class=\"uic-palette-name\">'+escHtml(b.name)+'</span><span class=\"uic-palette-desc\">'+escHtml(b.slug)+'</span></button>';}).join(''):'<p class=\"uic-empty-note\">No components in layouts/components/ yet.</p>';");
+    append_line(&sb, "    compBox.innerHTML=(BOOT.blocks||[]).length?(BOOT.blocks||[]).map(function(b){return '<button type=\"button\" class=\"uic-palette-card\" data-dyn-sc=\"block\" data-sc-slug=\"'+escHtml(b.slug)+'\"><span class=\"uic-palette-icon\">COMP</span><span class=\"uic-palette-name\">'+escHtml(b.name)+'</span><span class=\"uic-palette-desc\">'+escHtml(b.slug)+'</span></button>';}).join(''):'<p class=\"uic-empty-note\">No components yet.</p>';");
     append_line(&sb, "    compBox.querySelectorAll('[data-dyn-sc]').forEach(function(btn){btn.addEventListener('click',function(){var nb=makeBlock('shortcode',{scKind:'block',slug:btn.getAttribute('data-sc-slug')});if(!state.doc.title)state.doc.title='Untitled Page';state.blocks.push(nb);state.selectedId=nb.id;updateAllViews(false);});});");
     append_line(&sb, "  }");
     append_line(&sb, "  var partBox=document.getElementById('uic-dynamic-partials');");
     append_line(&sb, "  if(partBox){");
-    append_line(&sb, "    partBox.innerHTML=(BOOT.partials||[]).length?(BOOT.partials||[]).map(function(p){return '<button type=\"button\" class=\"uic-palette-card\" data-dyn-part=\"1\" data-sc-slug=\"'+escHtml(p.slug)+'\"><span class=\"uic-palette-icon\">PART</span><span class=\"uic-palette-name\">'+escHtml(p.name)+'</span><span class=\"uic-palette-desc\">'+escHtml(p.slug)+'</span></button>';}).join(''):'<p class=\"uic-empty-note\">No partials in layouts/partials/ yet.</p>';");
+    append_line(&sb, "    partBox.innerHTML=(BOOT.partials||[]).length?(BOOT.partials||[]).map(function(p){return '<button type=\"button\" class=\"uic-palette-card\" data-dyn-part=\"1\" data-sc-slug=\"'+escHtml(p.slug)+'\"><span class=\"uic-palette-icon\">PART</span><span class=\"uic-palette-name\">'+escHtml(p.name)+'</span><span class=\"uic-palette-desc\">'+escHtml(p.slug)+'</span></button>';}).join(''):'<p class=\"uic-empty-note\">No partials yet.</p>';");
     append_line(&sb, "    partBox.querySelectorAll('[data-dyn-part]').forEach(function(btn){btn.addEventListener('click',function(){var nb=makeBlock('shortcode',{scKind:'partial',slug:btn.getAttribute('data-sc-slug')});if(!state.doc.title)state.doc.title='Untitled Page';state.blocks.push(nb);state.selectedId=nb.id;updateAllViews(false);});});");
     append_line(&sb, "  }");
+    append_line(&sb, "  applyBlockSearch();");
     append_line(&sb, "  var pane=document.getElementById('uic-project-pane');if(!pane)return;");
     append_line(&sb, "  var h='';");
-    // Config
-    append_line(&sb, "  h+='<div class=\"uic-group-head\"><span class=\"uic-group-title\">Configuration</span></div>';");
-    append_line(&sb, "  h+='<div class=\"uic-tree-list\"><div class=\"uic-layer-item'+(state.fileEditor&&state.fileEditor.kind==='config'?' is-selected':'')+'\" data-open-toml=\"1\"><span class=\"uic-layer-left\"><span class=\"uic-layer-tag\">TOML</span><span class=\"uic-layer-label\">uicomposer.toml</span></span></div></div>';");
-    // Content
-    append_line(&sb, "  h+='<div class=\"uic-group-head\"><span class=\"uic-group-title\">Content</span><div><button type=\"button\" class=\"uic-mini-btn\" data-new-doc=\"home\">+ Home</button> <button type=\"button\" class=\"uic-mini-btn\" data-new-doc=\"page\">+ Page</button> <button type=\"button\" class=\"uic-mini-btn\" data-new-doc=\"post\">+ Post</button></div></div>';");
-    append_line(&sb, "  h+='<div class=\"uic-tree-list\">';");
-    append_line(&sb, "  if(!(BOOT.documents||[]).length){h+='<p class=\"uic-empty-note\">content/ is empty. Create a Home page or Article.</p>';}");
-    append_line(&sb, "  (BOOT.documents||[]).forEach(function(d){var tag=d.slug==='_index'?'HOME':(d.kind==='page'?'PAGE':'POST');var active=(!state.fileEditor&&d.id===state.doc.id)?' is-selected':'';h+='<div class=\"uic-layer-item'+active+'\" data-open-doc=\"'+d.kind+':'+d.id+'\"><span class=\"uic-layer-left\"><span class=\"uic-layer-tag\">'+tag+'</span><span class=\"uic-layer-label\">'+escHtml(d.title)+'</span></span></div>';});");
-    append_line(&sb, "  h+='</div>';");
-    // Assets CSS/JS
-    append_line(&sb, "  h+='<div class=\"uic-group-head\"><span class=\"uic-group-title\">Assets (CSS &amp; JS)</span><div><button type=\"button\" class=\"uic-mini-btn\" data-new-asset=\"css\">+ .css</button> <button type=\"button\" class=\"uic-mini-btn\" data-new-asset=\"js\">+ .js</button></div></div>';");
-    append_line(&sb, "  h+='<div class=\"uic-tree-list\">';");
-    append_line(&sb, "  (BOOT.assets||[]).forEach(function(a){var active=(state.fileEditor&&state.fileEditor.relPath===a.relPath)?' is-selected':'';h+='<div class=\"uic-layer-item'+active+'\" data-open-asset=\"'+escHtml(a.relPath)+'\"><span class=\"uic-layer-left\"><span class=\"uic-layer-tag\">'+a.kind.toUpperCase()+'</span><span class=\"uic-layer-label\">'+escHtml(a.name)+(a.isGlobal?' (global)':'')+'</span></span></div>';});");
-    append_line(&sb, "  h+='</div>';");
-    // Partials & Components & Layouts
-    append_line(&sb, "  h+='<div class=\"uic-group-head\"><span class=\"uic-group-title\">Partials</span><button type=\"button\" class=\"uic-mini-btn\" data-new-tpl=\"partial\">+ New</button></div><div class=\"uic-tree-list\">';");
-    append_line(&sb, "  if(!(BOOT.partials||[]).length){h+='<p class=\"uic-empty-note\">No partials yet.</p>';}");
-    append_line(&sb, "  (BOOT.partials||[]).forEach(function(p){var active=(state.fileEditor&&state.fileEditor.kind==='partial'&&state.fileEditor.slug===p.slug)?' is-selected':'';h+='<div class=\"uic-layer-item'+active+'\" data-open-tpl=\"partial:'+escHtml(p.slug)+'\"><span class=\"uic-layer-left\"><span class=\"uic-layer-tag\">PART</span><span class=\"uic-layer-label\">'+escHtml(p.slug)+'.html</span></span></div>';});");
-    append_line(&sb, "  h+='</div>';");
-    append_line(&sb, "  h+='<div class=\"uic-group-head\"><span class=\"uic-group-title\">Components</span><button type=\"button\" class=\"uic-mini-btn\" data-new-tpl=\"component\">+ New</button></div><div class=\"uic-tree-list\">';");
-    append_line(&sb, "  if(!(BOOT.blocks||[]).length){h+='<p class=\"uic-empty-note\">No components yet.</p>';}");
-    append_line(&sb, "  (BOOT.blocks||[]).forEach(function(b){var active=(state.fileEditor&&state.fileEditor.kind==='component'&&state.fileEditor.slug===b.slug)?' is-selected':'';h+='<div class=\"uic-layer-item'+active+'\" data-open-tpl=\"component:'+escHtml(b.slug)+'\"><span class=\"uic-layer-left\"><span class=\"uic-layer-tag\">COMP</span><span class=\"uic-layer-label\">'+escHtml(b.slug)+'.html</span></span></div>';});");
-    append_line(&sb, "  h+='</div>';");
-    append_line(&sb, "  h+='<div class=\"uic-group-head\"><span class=\"uic-group-title\">Layouts</span><button type=\"button\" class=\"uic-mini-btn\" data-new-tpl=\"layout\">+ New</button></div><div class=\"uic-tree-list\">';");
-    append_line(&sb, "  (BOOT.layouts||[]).forEach(function(l){var active=(state.fileEditor&&state.fileEditor.kind==='layout'&&state.fileEditor.slug===l.slug)?' is-selected':'';h+='<div class=\"uic-layer-item'+active+'\" data-open-tpl=\"layout:'+escHtml(l.slug)+'\"><span class=\"uic-layer-left\"><span class=\"uic-layer-tag\">LAY</span><span class=\"uic-layer-label\">'+escHtml(l.slug)+'.html'+(l.active?' (default)':'')+'</span></span></div>';});");
-    append_line(&sb, "  h+='</div>';");
-    // Uploads
-    append_line(&sb, "  h+='<div class=\"uic-group-head\"><span class=\"uic-group-title\">Uploads</span></div>';");
-    append_line(&sb, "  h+='<div class=\"uic-upload-box\"><div class=\"uic-grid-2\"><select id=\"uic-upload-folder\" class=\"uic-select\"><option value=\"images\">images/</option><option value=\"video\">video/</option><option value=\"songs\">songs/</option></select><button type=\"button\" id=\"uic-upload-trigger\" class=\"uic-btn-small\">Upload File</button></div><input id=\"uic-upload-input\" type=\"file\" style=\"display:none\"/></div>';");
-    append_line(&sb, "  h+='<div class=\"uic-tree-list\">';");
-    append_line(&sb, "  if(!(BOOT.media||[]).length){h+='<p class=\"uic-empty-note\">No uploaded images, video, or songs.</p>';}");
-    append_line(&sb, "  (BOOT.media||[]).forEach(function(m){h+='<div class=\"uic-layer-item\" data-insert-media=\"'+escHtml(m.folder)+':'+escHtml(m.relPath)+'\"><span class=\"uic-layer-left\"><span class=\"uic-layer-tag\">'+escHtml(m.folder.slice(0,3).toUpperCase())+'</span><span class=\"uic-layer-label\">'+escHtml(m.title)+'</span></span><span class=\"uic-empty-note\" style=\"padding:0\">'+escHtml(m.size)+'</span></div>';});");
-    append_line(&sb, "  h+='</div>';");
+    append_line(&sb, "  h+='<div class=\"uic-tree-list\" style=\"margin-bottom:6px\"><div class=\"uic-layer-item'+(state.fileEditor&&state.fileEditor.kind==='config'?' is-selected':'')+'\" data-open-toml=\"1\"><span class=\"uic-layer-left\"><span class=\"uic-layer-tag\">TOML</span><span class=\"uic-layer-label\">uicomposer.toml</span></span></div></div>';");
+    append_line(&sb, "  var docRows=(BOOT.documents||[]).map(function(d){var tag=d.slug==='_index'?'HOME':(d.kind==='page'?'PAGE':'POST');var active=(!state.fileEditor&&d.id===state.doc.id)?' is-selected':'';return '<div class=\"uic-layer-item'+active+'\" data-open-doc=\"'+d.kind+':'+d.id+'\"><span class=\"uic-layer-left\"><span class=\"uic-layer-tag\">'+tag+'</span><span class=\"uic-layer-label\">'+escHtml(d.title)+'</span></span></div>';}).join('')||'<p class=\"uic-empty-note\">Empty folder</p>';");
+    append_line(&sb, "  h+=treeFolderHtml('content','content/',(BOOT.documents||[]).length,'<button type=\"button\" class=\"uic-mini-btn\" data-new-doc=\"page\">+Pg</button><button type=\"button\" class=\"uic-mini-btn\" data-new-doc=\"post\">+Art</button>',docRows);");
+    append_line(&sb, "  var colRows=(BOOT.collections||[]).map(function(c){return '<a class=\"uic-layer-item\" style=\"text-decoration:none\" href=\"/collections/'+escHtml(c.slug)+'\"><span class=\"uic-layer-left\"><span class=\"uic-layer-tag\">JSON</span><span class=\"uic-layer-label\">'+escHtml(c.slug)+'.json</span></span><span class=\"uic-empty-note\" style=\"padding:0\">'+c.count+'</span></a>';}).join('')||'<p class=\"uic-empty-note\">No collections yet</p>';");
+    append_line(&sb, "  h+=treeFolderHtml('data','data/',(BOOT.collections||[]).length,'<a class=\"uic-mini-btn\" style=\"text-decoration:none;display:inline-flex;align-items:center\" href=\"/collections\">Manage</a>',colRows);");
+    append_line(&sb, "  var partRows=(BOOT.partials||[]).map(function(p){var active=(state.fileEditor&&state.fileEditor.kind==='partial'&&state.fileEditor.slug===p.slug)?' is-selected':'';return '<div class=\"uic-layer-item'+active+'\" data-open-tpl=\"partial:'+escHtml(p.slug)+'\"><span class=\"uic-layer-left\"><span class=\"uic-layer-tag\">PART</span><span class=\"uic-layer-label\">'+escHtml(p.slug)+'.html</span></span></div>';}).join('')||'<p class=\"uic-empty-note\">No partials yet</p>';");
+    append_line(&sb, "  h+=treeFolderHtml('partials','layouts/partials/',(BOOT.partials||[]).length,'<button type=\"button\" class=\"uic-mini-btn\" data-new-tpl=\"partial\">+</button>',partRows);");
+    append_line(&sb, "  var compRows=(BOOT.blocks||[]).map(function(b){var active=(state.fileEditor&&state.fileEditor.kind==='component'&&state.fileEditor.slug===b.slug)?' is-selected':'';return '<div class=\"uic-layer-item'+active+'\" data-open-tpl=\"component:'+escHtml(b.slug)+'\"><span class=\"uic-layer-left\"><span class=\"uic-layer-tag\">COMP</span><span class=\"uic-layer-label\">'+escHtml(b.slug)+'.html</span></span></div>';}).join('')||'<p class=\"uic-empty-note\">No components yet</p>';");
+    append_line(&sb, "  h+=treeFolderHtml('components','layouts/components/',(BOOT.blocks||[]).length,'<button type=\"button\" class=\"uic-mini-btn\" data-new-tpl=\"component\">+</button>',compRows);");
+    append_line(&sb, "  var layRows=(BOOT.layouts||[]).map(function(l){var active=(state.fileEditor&&state.fileEditor.kind==='layout'&&state.fileEditor.slug===l.slug)?' is-selected':'';return '<div class=\"uic-layer-item'+active+'\" data-open-tpl=\"layout:'+escHtml(l.slug)+'\"><span class=\"uic-layer-left\"><span class=\"uic-layer-tag\">LAY</span><span class=\"uic-layer-label\">'+escHtml(l.slug)+'.html'+(l.active?' *':'')+'</span></span></div>';}).join('');");
+    append_line(&sb, "  h+=treeFolderHtml('layouts','layouts/',(BOOT.layouts||[]).length,'<button type=\"button\" class=\"uic-mini-btn\" data-new-tpl=\"layout\">+</button>',layRows);");
+    append_line(&sb, "  var assetRows=(BOOT.assets||[]).map(function(a){var active=(state.fileEditor&&state.fileEditor.relPath===a.relPath)?' is-selected':'';return '<div class=\"uic-layer-item'+active+'\" data-open-asset=\"'+escHtml(a.relPath)+'\"><span class=\"uic-layer-left\"><span class=\"uic-layer-tag\">'+a.kind.toUpperCase()+'</span><span class=\"uic-layer-label\">'+escHtml(a.name)+'</span></span></div>';}).join('')||'<p class=\"uic-empty-note\">No assets</p>';");
+    append_line(&sb, "  h+=treeFolderHtml('assets','assets/',(BOOT.assets||[]).length,'<button type=\"button\" class=\"uic-mini-btn\" data-new-asset=\"css\">.css</button><button type=\"button\" class=\"uic-mini-btn\" data-new-asset=\"js\">.js</button>',assetRows);");
+    append_line(&sb, "  var upBox='<div class=\"uic-upload-box\"><div class=\"uic-grid-2\"><select id=\"uic-upload-folder\" class=\"uic-select\"><option value=\"images\">images/</option><option value=\"video\">video/</option><option value=\"songs\">songs/</option></select><button type=\"button\" id=\"uic-upload-trigger\" class=\"uic-btn-small\">Upload</button></div><input id=\"uic-upload-input\" type=\"file\" style=\"display:none\"/></div>';");
+    append_line(&sb, "  var medRows=(BOOT.media||[]).map(function(m){return '<div class=\"uic-layer-item\" data-insert-media=\"'+escHtml(m.folder)+':'+escHtml(m.relPath)+'\"><span class=\"uic-layer-left\"><span class=\"uic-layer-tag\">'+escHtml(m.folder.slice(0,3).toUpperCase())+'</span><span class=\"uic-layer-label\">'+escHtml(m.title)+'</span></span></div>';}).join('')||'<p class=\"uic-empty-note\">No uploads yet</p>';");
+    append_line(&sb, "  h+=treeFolderHtml('uploads','uploads/',(BOOT.media||[]).length,'',upBox+medRows);");
     append_line(&sb, "  pane.innerHTML=h;");
 
-    // Wire project panel listeners
+    append_line(&sb, "  pane.querySelectorAll('[data-tree-toggle]').forEach(function(btn){btn.addEventListener('click',function(ev){if(ev.target.closest('button,a'))return;var k=btn.getAttribute('data-tree-toggle');treeOpen[k]=!(treeOpen[k]!==false);saveTreeState();renderProjectPanel();});});");
     append_line(&sb, "  var tBtn=pane.querySelector('[data-open-toml]');if(tBtn)tBtn.addEventListener('click',function(){openFileInEditor({kind:'config',relPath:'uicomposer.toml',title:'uicomposer.toml',code:(BOOT.config&&BOOT.config.rawText)||''});});");
     append_line(&sb, "  pane.querySelectorAll('[data-new-doc]').forEach(function(btn){btn.addEventListener('click',function(){window.location.href='/composer/new/'+btn.getAttribute('data-new-doc');});});");
     append_line(&sb, "  pane.querySelectorAll('[data-open-doc]').forEach(function(row){row.addEventListener('click',function(){var p=row.getAttribute('data-open-doc').split(':');window.location.href='/composer/'+p[0]+'/'+p[1];});});");
@@ -891,30 +938,31 @@ std::string composer_js_app() {
     append_line(&sb, "    html+=propField('Element Label','<input class=\"uic-input\" data-prop=\"label\" value=\"'+escHtml(b.label||'Custom HTML')+'\"/>');");
     append_line(&sb, "    var tags=['none','div','section','article','aside','figure'];");
     append_line(&sb, "    html+='<div class=\"uic-grid-2\">'+propField('Wrapper Tag','<select class=\"uic-select\" data-prop=\"wrapperTag\">'+tags.map(function(t){return '<option value=\"'+t+'\"'+(b.wrapperTag===t?' selected':'')+'>'+(t==='none'?'None':'<'+t+'> wrapper')+'</option>';}).join('')+'</select>')+propField('HTML id','<input class=\"uic-input uic-textarea-mono\" data-prop=\"htmlId\" value=\"'+escHtml(b.htmlId||'')+'\"/>')+'</div>';");
-    append_line(&sb, "    html+=propField('CSS Classes','<input class=\"uic-input uic-textarea-mono\" data-prop=\"cssClass\" value=\"'+escHtml(b.cssClass||'')+'\"/>');");
-    append_line(&sb, "    html+=propField('Inline Style','<input class=\"uic-input uic-textarea-mono\" data-prop=\"inlineStyle\" value=\"'+escHtml(b.inlineStyle||'')+'\"/>');");
-    append_line(&sb, "    html+=propField('Custom HTML Markup','<textarea class=\"uic-textarea uic-textarea-mono\" rows=\"5\" data-prop=\"html\">'+escHtml(b.html||'')+'</textarea>');");
-    append_line(&sb, "    html+=propField('Per-Component CSS (<style>)','<textarea class=\"uic-textarea uic-textarea-mono\" rows=\"3\" placeholder=\".custom-block{...}\" data-prop=\"css\">'+escHtml(b.css||'')+'</textarea>');");
-    append_line(&sb, "    html+=propField('Per-Component JS (<script>)','<textarea class=\"uic-textarea uic-textarea-mono\" rows=\"3\" placeholder=\"document.querySelector(...)\" data-prop=\"js\">'+escHtml(b.js||'')+'</textarea>');");
+    append_line(&sb, "    html+=propField('Custom HTML Markup','<textarea class=\"uic-textarea uic-textarea-mono\" rows=\"7\" data-prop=\"html\">'+escHtml(b.html||'')+'</textarea>');");
     append_line(&sb, "    var expOpts=[['raw-html','Preserve HTML in .md'],['strip-text','Strip tags to Plain Text'],['html-fence','Wrap in ```html fence']];");
     append_line(&sb, "    html+=propField('Markdown Export Mode','<select class=\"uic-select\" data-prop=\"exportMode\">'+expOpts.map(function(o){return '<option value=\"'+o[0]+'\"'+(b.exportMode===o[0]?' selected':'')+'>'+o[1]+'</option>';}).join('')+'</select>');");
     append_line(&sb, "  }else if(b.type==='shortcode'){");
     append_line(&sb, "    var def=findDef(b.scKind,b.slug);");
     append_line(&sb, "    html+=propField('Template Kind','<select class=\"uic-select\" data-sc-kind=\"1\"><option value=\"partial\"'+(b.scKind==='partial'?' selected':'')+'>Partial (layouts/partials)</option><option value=\"block\"'+(b.scKind==='block'?' selected':'')+'>Component (layouts/components)</option></select>');");
     append_line(&sb, "    var list=(b.scKind==='partial'?(BOOT.partials||[]):(BOOT.blocks||[]));");
-    append_line(&sb, "    html+=propField('Template Slug','<select class=\"uic-select\" data-sc-slug=\"1\"><option value=\"\">Choose template...</option>'+list.map(function(item){return '<option value=\"'+escHtml(item.slug)+'\"'+(b.slug===item.slug?' selected':'')+'>'+escHtml(item.name)+' ('+escHtml(item.slug)+')</option>';}).join('')+'</select>');");
-    append_line(&sb, "    html+=propField('Repeat Modifier (optional)','<input class=\"uic-input uic-textarea-mono\" data-prop=\"repeat\" placeholder=\"@posts or @pages\" value=\"'+escHtml(b.repeat||'')+'\"/>');");
-    append_line(&sb, "    var pKeys=b.propOrder&&b.propOrder.length?b.propOrder:Object.keys(b.props||{});");
-    append_line(&sb, "    if(def&&def.props){def.props.forEach(function(p){if(pKeys.indexOf(p.name)<0)pKeys.push(p.name);});}");
-    append_line(&sb, "    pKeys.forEach(function(k){var val=(b.props&&b.props[k]!==undefined)?b.props[k]:'';html+=propField('{{ '+k+' }}','<input class=\"uic-input\" data-sc-prop=\"'+escHtml(k)+'\" value=\"'+escHtml(val)+'\"/>');});");
-    append_line(&sb, "  }");
-
-    // Per-element custom styling & scripting for standard markdown blocks too
-    append_line(&sb, "  if(['heading','paragraph','list','quote','code','image','table'].indexOf(b.type)>=0){");
-    append_line(&sb, "    html+='</div><div class=\"uic-prop-section\"><label class=\"uic-label\">Element Styling &amp; Scripting</label>';");
-    append_line(&sb, "    html+='<div class=\"uic-grid-2\">'+propField('CSS Class','<input class=\"uic-input uic-textarea-mono\" data-prop=\"cssClass\" value=\"'+escHtml(b.cssClass||'')+'\"/>')+propField('Inline Style','<input class=\"uic-input uic-textarea-mono\" data-prop=\"inlineStyle\" value=\"'+escHtml(b.inlineStyle||'')+'\"/>')+'</div>';");
-    append_line(&sb, "    html+=propField('Element CSS','<textarea class=\"uic-textarea uic-textarea-mono\" rows=\"2\" data-prop=\"elementCss\">'+escHtml(b.elementCss||'')+'</textarea>');");
-    append_line(&sb, "    html+=propField('Element JS','<textarea class=\"uic-textarea uic-textarea-mono\" rows=\"2\" data-prop=\"elementJs\">'+escHtml(b.elementJs||'')+'</textarea>');");
+    append_line(&sb, "    html+=propField('Template Slug','<select class=\"uic-select\" data-sc-slug=\"1\"><option value=\"\">Choose template...</option>'");
+    append_line(&sb, "      +((b.scKind==='block')?'<option value=\"data-view\"'+(b.slug==='data-view'?' selected':'')+'>Built-in: Data View</option><option value=\"pager\"'+(b.slug==='pager'?' selected':'')+'>Built-in: Pager</option><option value=\"next-prev\"'+(b.slug==='next-prev'?' selected':'')+'>Built-in: Next / Prev</option><option value=\"breadcrumb\"'+(b.slug==='breadcrumb'?' selected':'')+'>Built-in: Breadcrumb</option>':'')");
+    append_line(&sb, "      +list.map(function(item){return '<option value=\"'+escHtml(item.slug)+'\"'+(b.slug===item.slug?' selected':'')+'>'+escHtml(item.name)+' ('+escHtml(item.slug)+')</option>';}).join('')+'</select>');");
+    append_line(&sb, "    if(b.slug==='data-view'){");
+    append_line(&sb, "      var colOpts='<option value=\"\">Select collection...</option>'+(BOOT.collections||[]).map(function(c){return '<option value=\"'+escHtml(c.slug)+'\"'+((b.props&&b.props.collection===c.slug)?' selected':'')+'>'+escHtml(c.name)+' ('+c.count+' rows)</option>';}).join('');");
+    append_line(&sb, "      html+=propField('Data Collection','<select class=\"uic-select\" data-sc-prop=\"collection\">'+colOpts+'</select>');");
+    append_line(&sb, "      var lay=(b.props&&b.props.layout)||'cards';");
+    append_line(&sb, "      html+=propField('Display Layout','<select class=\"uic-select\" data-sc-prop=\"layout\"><option value=\"cards\"'+(lay==='cards'?' selected':'')+'>Cards Grid</option><option value=\"table\"'+(lay==='table'?' selected':'')+'>Table</option><option value=\"list\"'+(lay==='list'?' selected':'')+'>List</option></select>');");
+    append_line(&sb, "      html+=propField('Title (optional)','<input class=\"uic-input\" data-sc-prop=\"title\" value=\"'+escHtml((b.props&&b.props.title)||'')+'\"/>');");
+    append_line(&sb, "      html+='<div class=\"uic-grid-2\">'+propField('Fields (csv)','<input class=\"uic-input uic-textarea-mono\" data-sc-prop=\"fields\" placeholder=\"all\" value=\"'+escHtml((b.props&&b.props.fields)||'')+'\"/>')+propField('Limit','<input class=\"uic-input\" data-sc-prop=\"limit\" value=\"'+escHtml((b.props&&b.props.limit)||'12')+'\"/>')+'</div>';");
+    append_line(&sb, "    }else{");
+    append_line(&sb, "      var pKeys=b.propOrder&&b.propOrder.length?b.propOrder.slice():Object.keys(b.props||{});");
+    append_line(&sb, "      if(def&&def.props){def.props.forEach(function(p){if(pKeys.indexOf(p.name)<0)pKeys.push(p.name);});}");
+    append_line(&sb, "      html+='<div class=\"uic-label-row\" style=\"margin-top:8px\"><label class=\"uic-label\">Values / Props</label><button type=\"button\" class=\"uic-mini-btn\" data-sc-refresh=\"1\">Refresh Preview</button></div>';");
+    append_line(&sb, "      if(!pKeys.length){html+='<p class=\"uic-empty-note\">No values yet. Add one below or define {{ prop }} inside the template.</p>';}");
+    append_line(&sb, "      pKeys.forEach(function(k){var val=(b.props&&b.props[k]!==undefined)?b.props[k]:'';html+='<div class=\"uic-field\"><div class=\"uic-label-row\"><span class=\"uic-label\" style=\"font-family:var(--font-mono);color:var(--accent-dark)\">{{ '+escHtml(k)+' }}</span><button type=\"button\" class=\"uic-mini-btn\" data-sc-del-prop=\"'+escHtml(k)+'\" title=\"Remove value\">&times;</button></div><input class=\"uic-input\" data-sc-prop=\"'+escHtml(k)+'\" value=\"'+escHtml(val)+'\"/></div>';});");
+    append_line(&sb, "    }");
+    append_line(&sb, "    html+='<div class=\"uic-add-prop-box\"><label class=\"uic-label\">+ Add Value</label><div class=\"uic-prop-kv-row\"><input id=\"uic-new-prop-key\" class=\"uic-input uic-textarea-mono\" placeholder=\"key\"/><input id=\"uic-new-prop-val\" class=\"uic-input\" placeholder=\"value\"/><button type=\"button\" id=\"uic-add-prop-btn\" class=\"uic-btn-small uic-btn-primary\">Add</button></div></div>';");
     append_line(&sb, "  }");
 
     append_line(&sb, "  html+='</div><div class=\"uic-prop-section\"><div class=\"uic-btn-row\"><button type=\"button\" class=\"uic-btn-small\" data-blk-act=\"up\">Up</button><button type=\"button\" class=\"uic-btn-small\" data-blk-act=\"down\">Down</button><button type=\"button\" class=\"uic-btn-small\" data-blk-act=\"dup\">Duplicate</button><button type=\"button\" class=\"uic-btn-small uic-btn-danger\" data-blk-act=\"del\">Delete</button></div></div>';");
@@ -952,9 +1000,12 @@ std::string composer_js_app() {
     append_line(&sb, "  var tblH=body.querySelector('[data-tbl-headers]');if(tblH){tblH.addEventListener('input',function(){b.headers=tblH.value.split(',').map(function(s){return s.trim();});syncCodeFromBlocks();renderCanvas();renderLayers();});}");
     append_line(&sb, "  var tblR=body.querySelector('[data-tbl-rows]');if(tblR){tblR.addEventListener('input',function(){b.rows=tblR.value.split('\\n').filter(function(l){return l.trim().length>0;}).map(function(l){return l.split(l.indexOf('|')>=0?'|':',').map(function(c){return c.trim();});});syncCodeFromBlocks();renderCanvas();renderLayers();});}");
     append_line(&sb, "  body.querySelectorAll('[data-tbl]').forEach(function(btn){btn.addEventListener('click',function(){var act=btn.getAttribute('data-tbl');if(act==='add-col'){b.headers.push('Col '+(b.headers.length+1));b.rows.forEach(function(r){r.push('');});}else if(act==='add-row'){b.rows.push(b.headers.map(function(){return 'Value';}));}else if(act==='del-row'&&b.rows.length>0){b.rows.pop();}updateAllViews(false);});});");
-    append_line(&sb, "  var scK=body.querySelector('[data-sc-kind]');if(scK){scK.addEventListener('change',function(){b.scKind=scK.value;var list=(b.scKind==='partial'?BOOT.partials:BOOT.blocks)||[];b.slug=list.length?list[0].slug:'';b.props={};b.propOrder=[];if(list.length){(list[0].props||[]).forEach(function(p){b.props[p.name]=p.value;b.propOrder.push(p.name);});}updateAllViews(false);});}");
-    append_line(&sb, "  var scS=body.querySelector('[data-sc-slug]');if(scS){scS.addEventListener('change',function(){b.slug=scS.value;var def=findDef(b.scKind,b.slug);b.props={};b.propOrder=[];if(def&&def.props){def.props.forEach(function(p){b.props[p.name]=p.value;b.propOrder.push(p.name);});}updateAllViews(false);});}");
-    append_line(&sb, "  body.querySelectorAll('[data-sc-prop]').forEach(function(inp){inp.addEventListener('input',function(){b.props=b.props||{};b.props[inp.getAttribute('data-sc-prop')]=inp.value;syncCodeFromBlocks();renderCanvas();renderLayers();});});");
+    append_line(&sb, "  var scK=body.querySelector('[data-sc-kind]');if(scK){scK.addEventListener('change',function(){b.scKind=scK.value;var list=(b.scKind==='partial'?BOOT.partials:BOOT.blocks)||[];b.slug=list.length?list[0].slug:(b.scKind==='block'?'data-view':'');b.props={};b.propOrder=[];if(list.length){(list[0].props||[]).forEach(function(p){b.props[p.name]=p.value;b.propOrder.push(p.name);});}clearShortcodeCache();updateAllViews(false);});}");
+    append_line(&sb, "  var scS=body.querySelector('[data-sc-slug]');if(scS){scS.addEventListener('change',function(){b.slug=scS.value;var def=findDef(b.scKind,b.slug);b.props={};b.propOrder=[];if(def&&def.props){def.props.forEach(function(p){b.props[p.name]=p.value;b.propOrder.push(p.name);});}else if(b.slug==='data-view'){var fc=(BOOT.collections||[])[0];b.props={collection:fc?fc.slug:'',layout:'cards',fields:'',limit:'12',title:fc?fc.name:'Collection'};b.propOrder=['collection','layout','fields','limit','title'];}else if(b.slug==='pager'){b.props={current:'1',total:'5',base_url:'?page='};b.propOrder=['current','total','base_url'];}else if(b.slug==='next-prev'){b.props={prev_label:'Previous',prev_url:'#',next_label:'Next',next_url:'#'};b.propOrder=['prev_label','prev_url','next_label','next_url'];}else if(b.slug==='breadcrumb'){b.props={home_label:'Home',section:'Docs',current:'Current Page'};b.propOrder=['home_label','section','current'];}clearShortcodeCache();updateAllViews(false);});}");
+    append_line(&sb, "  body.querySelectorAll('[data-sc-prop]').forEach(function(inp){var evN=inp.tagName==='SELECT'?'change':'input';inp.addEventListener(evN,function(){b.props=b.props||{};var k=inp.getAttribute('data-sc-prop');b.props[k]=inp.value;if(!b.propOrder)b.propOrder=[];if(b.propOrder.indexOf(k)<0)b.propOrder.push(k);syncCodeFromBlocks();renderCanvas();renderLayers();requestShortcodeRender(b);});});");
+    append_line(&sb, "  body.querySelectorAll('[data-sc-del-prop]').forEach(function(btn){btn.addEventListener('click',function(){var k=btn.getAttribute('data-sc-del-prop');if(b.props)delete b.props[k];if(b.propOrder)b.propOrder=b.propOrder.filter(function(x){return x!==k;});clearShortcodeCache();updateAllViews(false);});});");
+    append_line(&sb, "  var scRef=body.querySelector('[data-sc-refresh]');if(scRef){scRef.addEventListener('click',function(){clearShortcodeCache();requestShortcodeRender(b,true);renderCanvas();});}");
+    append_line(&sb, "  var addPropBtn=body.querySelector('#uic-add-prop-btn');if(addPropBtn){addPropBtn.addEventListener('click',function(){var ki=body.querySelector('#uic-new-prop-key');var vi=body.querySelector('#uic-new-prop-val');var k=(ki&&ki.value||'').trim().replace(/[^a-zA-Z0-9_]/g,'_');if(!k){showToast('Enter a key name');return;}b.props=b.props||{};b.props[k]=vi?vi.value:'';if(!b.propOrder)b.propOrder=[];if(b.propOrder.indexOf(k)<0)b.propOrder.push(k);clearShortcodeCache();updateAllViews(false);showToast('Added value '+k);});}");
     append_line(&sb, "  body.querySelectorAll('[data-blk-act]').forEach(function(btn){btn.addEventListener('click',function(){handleBlockAction(b.id,btn.getAttribute('data-blk-act'));});});");
     append_line(&sb, "}");
 
@@ -1132,8 +1183,15 @@ std::string composer_js_app() {
     append_line(&sb, "  canvasPane.addEventListener('click',function(ev){if(ev.target===canvasPane||ev.target.id==='uic-canvas-stage'){selectBlock(null);}});");
     append_line(&sb, "}");
 
-    // Left panel tabs: Blocks | Project | Layers
+    // Left panel tabs: Blocks | Project | Layers + Block Search + Collapsible Rails
     append_line(&sb, "document.querySelectorAll('[data-left-tab]').forEach(function(btn){btn.addEventListener('click',function(){var tab=btn.getAttribute('data-left-tab');state.leftTab=tab;document.querySelectorAll('[data-left-tab]').forEach(function(b){b.classList.toggle('is-active',b.getAttribute('data-left-tab')===tab);});document.getElementById('uic-blocks-pane').style.display=tab==='blocks'?'':'none';document.getElementById('uic-project-pane').style.display=tab==='project'?'':'none';document.getElementById('uic-layers-pane').style.display=tab==='layers'?'':'none';});});");
+    append_line(&sb, "var blkSearch=document.getElementById('uic-block-search');if(blkSearch){blkSearch.addEventListener('input',applyBlockSearch);}");
+    append_line(&sb, "var leftRail=document.getElementById('uic-left-rail');var rightRail=document.getElementById('uic-right-rail');");
+    append_line(&sb, "var leftTog=document.getElementById('uic-toggle-left');var rightTog=document.getElementById('uic-toggle-right');");
+    append_line(&sb, "function setRailCollapsed(side,collapsed){var el=side==='left'?leftRail:rightRail;var btn=side==='left'?leftTog:rightTog;if(el)el.classList.toggle('is-collapsed',collapsed);if(btn)btn.classList.toggle('is-active',!collapsed);try{localStorage.setItem('uicomposer.rail.'+side,collapsed?'1':'0');}catch(e){}renderZoom();}");
+    append_line(&sb, "try{if(localStorage.getItem('uicomposer.rail.left')==='1')setRailCollapsed('left',true);else if(leftTog)leftTog.classList.add('is-active');if(localStorage.getItem('uicomposer.rail.right')==='1')setRailCollapsed('right',true);else if(rightTog)rightTog.classList.add('is-active');}catch(e){}");
+    append_line(&sb, "if(leftTog){leftTog.addEventListener('click',function(){setRailCollapsed('left',!leftRail.classList.contains('is-collapsed'));});}");
+    append_line(&sb, "if(rightTog){rightTog.addEventListener('click',function(){setRailCollapsed('right',!rightRail.classList.contains('is-collapsed'));});}");
 
     // Static palette drag + click insert
     append_line(&sb, "document.querySelectorAll('.uic-palette-card[data-block-type]').forEach(function(card){");
@@ -1187,12 +1245,11 @@ std::web::Widget composer_document(SiteSnapshot snap, Post active_post, bool is_
     if (is_empty(doc_title)) { doc_title = snap.site_title; }
     append(&sb, std::web::escape_html("UIComposer Studio — " + doc_title));
     append_line(&sb, "</title>");
-    append_line(&sb, "<link rel=\"preconnect\" href=\"https://fonts.googleapis.com\"/>");
-    append_line(&sb, "<link rel=\"stylesheet\" href=\"https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap\"/>");
     append_line(&sb, "<style>");
     append(&sb, composer_css());
     append_line(&sb, "</style>");
     append_line(&sb, "<style id=\"uic-live-site-styles\"></style>");
+    append_line(&sb, "<style id=\"uic-live-shortcode-styles\"></style>");
     append_line(&sb, "</head>");
     append_line(&sb, "<body>");
     append_line(&sb, "<div class=\"uic-shell\">");
@@ -1202,18 +1259,22 @@ std::web::Widget composer_document(SiteSnapshot snap, Post active_post, bool is_
     append_line(&sb, "    <div class=\"uic-brand-wrap\">");
     append_line(&sb, "      <button type=\"button\" id=\"uic-brand-btn\" class=\"uic-brand-btn\"><span class=\"uic-logo-mark\">U</span><span>UIComposer</span><span style=\"opacity:.7;font-size:10px\">&#9662;</span></button>");
     append_line(&sb, "      <div id=\"uic-nav-menu\" class=\"uic-nav-menu\">");
-    append_line(&sb, "        <a class=\"uic-nav-link\" href=\"/\">Canvas Studio</a>");
-    append_line(&sb, "        <a class=\"uic-nav-link\" href=\"/dashboard\">Project Dashboard</a>");
+    append_line(&sb, "        <a class=\"uic-nav-link\" href=\"/\">Dashboard</a>");
+    append_line(&sb, "        <a class=\"uic-nav-link\" href=\"/composer\">Canvas Studio</a>");
     append_line(&sb, "        <div class=\"uic-nav-sep\"></div>");
     append_line(&sb, "        <a class=\"uic-nav-link\" href=\"/pages\">Pages &amp; Home</a>");
     append_line(&sb, "        <a class=\"uic-nav-link\" href=\"/posts\">Articles</a>");
-    append_line(&sb, "        <a class=\"uic-nav-link\" href=\"/assets\">Assets (CSS &amp; JS)</a>");
-    append_line(&sb, "        <a class=\"uic-nav-link\" href=\"/media\">Uploads (Images, Video, Songs)</a>");
+    append_line(&sb, "        <a class=\"uic-nav-link\" href=\"/collections\">Data Collections</a>");
+    append_line(&sb, "        <a class=\"uic-nav-link\" href=\"/navigation\">Nav &amp; Footer</a>");
     append_line(&sb, "        <a class=\"uic-nav-link\" href=\"/partials\">Partials</a>");
     append_line(&sb, "        <a class=\"uic-nav-link\" href=\"/blocks\">Components</a>");
     append_line(&sb, "        <a class=\"uic-nav-link\" href=\"/layouts\">Layouts</a>");
-    append_line(&sb, "        <a class=\"uic-nav-link\" href=\"/settings\">uicomposer.toml Config</a>");
+    append_line(&sb, "        <a class=\"uic-nav-link\" href=\"/assets\">Assets (CSS &amp; JS)</a>");
+    append_line(&sb, "        <a class=\"uic-nav-link\" href=\"/media\">Uploads</a>");
+    append_line(&sb, "        <a class=\"uic-nav-link\" href=\"/changes\">Changes Log</a>");
+    append_line(&sb, "        <a class=\"uic-nav-link\" href=\"/settings\">Config (TOML)</a>");
     append_line(&sb, "        <a class=\"uic-nav-link\" href=\"/tools\">Static Build</a>");
+    append_line(&sb, "        <a class=\"uic-nav-link\" href=\"/docs\">Documentation</a>");
     append_line(&sb, "        <div class=\"uic-nav-sep\"></div>");
     append_line(&sb, "        <a class=\"uic-nav-link\" href=\"/site/\" target=\"_blank\">Visit Site &#8599;</a>");
     append_line(&sb, "      </div>");
@@ -1245,7 +1306,8 @@ std::web::Widget composer_document(SiteSnapshot snap, Post active_post, bool is_
     append_line(&sb, "      <option value=\"new-page\">+ New Page</option>");
     append_line(&sb, "      <option value=\"new-post\">+ New Article</option>");
     append_line(&sb, "    </select>");
-    append_line(&sb, "    <a class=\"uic-top-btn\" href=\"/dashboard\">Project</a>");
+    append_line(&sb, "    <button type=\"button\" id=\"uic-toggle-left\" class=\"uic-top-btn\" title=\"Toggle left panel\">Left</button>");
+    append_line(&sb, "    <a class=\"uic-top-btn\" href=\"/\">Dashboard</a>");
     append_line(&sb, "  </div>");
 
     append_line(&sb, "  <div class=\"uic-top-center\">");
@@ -1273,6 +1335,7 @@ std::web::Widget composer_document(SiteSnapshot snap, Post active_post, bool is_
     append_line(&sb, "  </div>");
 
     append_line(&sb, "  <div class=\"uic-top-right\">");
+    append_line(&sb, "    <button type=\"button\" id=\"uic-toggle-right\" class=\"uic-top-btn\" title=\"Toggle inspector panel\">Inspector</button>");
     append_line(&sb, "    <button type=\"button\" id=\"uic-preview-md\" class=\"uic-top-btn\">Inspect .md</button>");
     append_line(&sb, "    <button type=\"button\" id=\"uic-export-md\" class=\"uic-top-btn\">Export .md</button>");
     append_line(&sb, "    <a class=\"uic-top-btn\" href=\"/site/\" target=\"_blank\">Preview</a>");
@@ -1281,7 +1344,7 @@ std::web::Widget composer_document(SiteSnapshot snap, Post active_post, bool is_
     append_line(&sb, "</header>");
 
     append_line(&sb, "<div class=\"uic-workspace\">");
-    append_line(&sb, "  <aside class=\"uic-left-rail\">");
+    append_line(&sb, "  <aside id=\"uic-left-rail\" class=\"uic-left-rail\">");
     append_line(&sb, "    <div class=\"uic-panel-tabs\">");
     append_line(&sb, "      <button type=\"button\" class=\"uic-panel-tab is-active\" data-left-tab=\"blocks\">Blocks</button>");
     append_line(&sb, "      <button type=\"button\" class=\"uic-panel-tab\" data-left-tab=\"project\">Project</button>");
@@ -1289,6 +1352,16 @@ std::web::Widget composer_document(SiteSnapshot snap, Post active_post, bool is_
     append_line(&sb, "    </div>");
     append_line(&sb, "    <div class=\"uic-panel-scroll\">");
     append_line(&sb, "      <div id=\"uic-blocks-pane\">");
+    append_line(&sb, "        <input type=\"search\" id=\"uic-block-search\" class=\"uic-search-input\" placeholder=\"Search blocks, widgets, partials...\"/>");
+    append_line(&sb, "        <div class=\"uic-group-head\"><span class=\"uic-group-title\">Built-in Widgets</span></div>");
+    append_line(&sb, "        <div class=\"uic-palette-grid\">");
+    append_line(&sb, "          <button type=\"button\" class=\"uic-palette-card\" draggable=\"true\" data-block-type=\"shortcode\" data-sc-kind=\"block\" data-sc-slug=\"data-view\"><span class=\"uic-palette-icon\">DATA</span><span class=\"uic-palette-name\">Data View</span><span class=\"uic-palette-desc\">Collection records</span></button>");
+    append_line(&sb, "          <button type=\"button\" class=\"uic-palette-card\" draggable=\"true\" data-block-type=\"shortcode\" data-sc-kind=\"block\" data-sc-slug=\"pager\"><span class=\"uic-palette-icon\">1 2 3</span><span class=\"uic-palette-name\">Pager</span><span class=\"uic-palette-desc\">Page numbers</span></button>");
+    append_line(&sb, "          <button type=\"button\" class=\"uic-palette-card\" draggable=\"true\" data-block-type=\"shortcode\" data-sc-kind=\"block\" data-sc-slug=\"next-prev\"><span class=\"uic-palette-icon\">&larr;/&rarr;</span><span class=\"uic-palette-name\">Next / Prev</span><span class=\"uic-palette-desc\">Adjacent links</span></button>");
+    append_line(&sb, "          <button type=\"button\" class=\"uic-palette-card\" draggable=\"true\" data-block-type=\"shortcode\" data-sc-kind=\"block\" data-sc-slug=\"breadcrumb\"><span class=\"uic-palette-icon\">A / B</span><span class=\"uic-palette-name\">Breadcrumb</span><span class=\"uic-palette-desc\">Path trail</span></button>");
+    append_line(&sb, "          <button type=\"button\" class=\"uic-palette-card\" draggable=\"true\" data-block-type=\"shortcode\" data-sc-kind=\"partial\" data-sc-slug=\"header\"><span class=\"uic-palette-icon\">NAV</span><span class=\"uic-palette-name\">Header Nav</span><span class=\"uic-palette-desc\">Site navigation</span></button>");
+    append_line(&sb, "          <button type=\"button\" class=\"uic-palette-card\" draggable=\"true\" data-block-type=\"shortcode\" data-sc-kind=\"partial\" data-sc-slug=\"footer\"><span class=\"uic-palette-icon\">FTR</span><span class=\"uic-palette-name\">Site Footer</span><span class=\"uic-palette-desc\">Footer partial</span></button>");
+    append_line(&sb, "        </div>");
     append_line(&sb, "        <div class=\"uic-group-head\"><span class=\"uic-group-title\">Markdown</span></div>");
     append_line(&sb, "        <div class=\"uic-palette-grid\">");
     append_line(&sb, "          <button type=\"button\" class=\"uic-palette-card\" draggable=\"true\" data-block-type=\"heading\"><span class=\"uic-palette-icon\">H1-6</span><span class=\"uic-palette-name\">Heading</span><span class=\"uic-palette-desc\">Section title</span></button>");
@@ -1304,7 +1377,7 @@ std::web::Widget composer_document(SiteSnapshot snap, Post active_post, bool is_
     append_line(&sb, "          <button type=\"button\" class=\"uic-palette-card\" draggable=\"true\" data-block-type=\"video\"><span class=\"uic-palette-icon\">VID</span><span class=\"uic-palette-name\">Video</span><span class=\"uic-palette-desc\">uploads/video</span></button>");
     append_line(&sb, "          <button type=\"button\" class=\"uic-palette-card\" draggable=\"true\" data-block-type=\"song\"><span class=\"uic-palette-icon\">AUD</span><span class=\"uic-palette-name\">Song / Audio</span><span class=\"uic-palette-desc\">uploads/songs</span></button>");
     append_line(&sb, "          <button type=\"button\" class=\"uic-palette-card\" draggable=\"true\" data-block-type=\"table\"><span class=\"uic-palette-icon\">| |</span><span class=\"uic-palette-name\">Table</span><span class=\"uic-palette-desc\">Markdown grid</span></button>");
-    append_line(&sb, "          <button type=\"button\" class=\"uic-palette-card\" draggable=\"true\" data-block-type=\"html\"><span class=\"uic-palette-icon\">&lt;/&gt;</span><span class=\"uic-palette-name\">Custom HTML</span><span class=\"uic-palette-desc\">HTML, CSS &amp; JS</span></button>");
+    append_line(&sb, "          <button type=\"button\" class=\"uic-palette-card\" draggable=\"true\" data-block-type=\"html\"><span class=\"uic-palette-icon\">&lt;/&gt;</span><span class=\"uic-palette-name\">Custom HTML</span><span class=\"uic-palette-desc\">Raw HTML markup</span></button>");
     append_line(&sb, "          <button type=\"button\" class=\"uic-palette-card\" draggable=\"true\" data-block-type=\"script\"><span class=\"uic-palette-icon\">.JS</span><span class=\"uic-palette-name\">Script (.js)</span><span class=\"uic-palette-desc\">File or inline</span></button>");
     append_line(&sb, "        </div>");
     append_line(&sb, "        <div class=\"uic-group-head\"><span class=\"uic-group-title\">Partials (layouts/partials)</span><button type=\"button\" id=\"uic-quick-new-part\" class=\"uic-mini-btn\">+ New</button></div>");
@@ -1369,7 +1442,7 @@ std::web::Widget composer_document(SiteSnapshot snap, Post active_post, bool is_
     append_line(&sb, "    </section>");
     append_line(&sb, "  </main>");
 
-    append_line(&sb, "  <aside class=\"uic-right-rail\">");
+    append_line(&sb, "  <aside id=\"uic-right-rail\" class=\"uic-right-rail\">");
     append_line(&sb, "    <div class=\"uic-prop-head\">");
     append_line(&sb, "      <span id=\"uic-prop-title\" class=\"uic-prop-title\">Properties</span>");
     append_line(&sb, "      <span id=\"uic-prop-kind\" class=\"uic-prop-kind\">DOC</span>");
@@ -1462,7 +1535,7 @@ std::network::Response handle_composer_item(std::network::Request req) {
     int id = parse_int_or(req.param_or("id", "0"), 0);
     std::Option<Post> found = snapshot_find(snap, id);
     if (is_none(found)) {
-        return std::network::redirect("/");
+        return std::network::redirect("/composer");
     }
     return composer_document(snap, unwrap_option(found), false);
 }
@@ -1575,4 +1648,93 @@ std::network::Response handle_composer_save(std::network::Request req) {
     }
     std::string json_out = "{\"ok\":true,\"id\":" + int_text(saved_id) + ",\"slug\":" + js_string(saved_slug) + ",\"filePath\":" + js_string(saved_path) + "}";
     return std::network::json_raw(json_out);
+}
+
+std::network::Response handle_api_template_render(std::network::Request req) {
+    SiteSnapshot snap = take_snapshot();
+    std::string kind = std::string::trim(req.form_or("kind", "block"));
+    std::string slug = std::string::trim(req.form_or("slug", ""));
+    std::string page_title = req.form_or("page_title", snap.site_title);
+    std::string page_slug = req.form_or("page_slug", "");
+    if (is_empty(slug)) {
+        return std::network::json_raw("{\"ok\":false,\"html\":\"\",\"css\":\"\"}");
+    }
+    std::string[std::string] attrs = ["__init__": ""];
+    std::List<std::string> order = std::List<std::string>::new();
+    std::string raw_qs = req.body;
+    if (!is_empty(raw_qs)) {
+        std::string[] pairs = std::string::split(raw_qs, "&");
+        for (int i = 0; i < pairs.length; i += 1) {
+            std::string pair = pairs[i];
+            if (is_empty(pair)) { continue; }
+            auto kv = std::string::cut(pair, "=");
+            std::string fk = pair;
+            std::string fv = "";
+            if (is_some(kv)) {
+                auto (rk, rv) = unwrap_option(kv);
+                fk = rk;
+                fv = rv;
+            }
+            if (fk.length > 5 && fk[0..5] == "prop_") {
+                std::string pk = fk[5..fk.length];
+                std::string dec_v = req.form_or(fk, fv);
+                set(&attrs, pk, dec_v);
+                push(&order, pk);
+            }
+        }
+    }
+    ShortcodeCall call = ShortcodeCall{
+        slug: slug,
+        attrs: attrs,
+        order: as_slice(&order)
+    };
+    std::string[std::string] page_ctx = [
+        "Title": page_title,
+        "Slug": page_slug,
+        "Url": page_slug + ".html",
+        "Prefix": "/site/",
+        "Date": current_date(),
+        "Author": snap.admin_user,
+        "SiteTitle": snap.site_title
+    ];
+    std::string[std::string] parent_props = ["__init__": ""];
+    std::string rendered_html = "";
+    std::List<std::string> visited = std::List<std::string>::new();
+    std::List<std::string> css_parts = std::List<std::string>::new();
+    std::List<std::string> js_parts = std::List<std::string>::new();
+    if (kind == "partial") {
+        std::Option<PartialDef> fp = snapshot_partial_by_slug(snap, slug);
+        if (is_some(fp)) {
+            PartialDef p = unwrap_option(fp);
+            rendered_html = expand_template_with_props(snap, page_ctx, p.body, p.props, call, parent_props, 0);
+            if (!is_empty(std::string::trim(p.css))) {
+                push(&css_parts, p.css);
+            }
+            push(&visited, "partial:" + p.slug);
+            collect_sidecars_walk(snap, p.body, &visited, &css_parts, &js_parts, 0);
+        } else {
+            rendered_html = render_builtin_component_fallback(snap, slug, attrs, page_ctx);
+        }
+    } else {
+        std::Option<BlockDef> fb = snapshot_block_by_slug(snap, slug);
+        if (is_some(fb)) {
+            BlockDef b = unwrap_option(fb);
+            rendered_html = expand_template_with_props(snap, page_ctx, b.body, b.props, call, parent_props, 0);
+            if (!is_empty(std::string::trim(b.css))) {
+                push(&css_parts, b.css);
+            }
+            push(&visited, "block:" + b.slug);
+            collect_sidecars_walk(snap, b.body, &visited, &css_parts, &js_parts, 0);
+        } else {
+            rendered_html = render_builtin_component_fallback(snap, slug, attrs, page_ctx);
+        }
+    }
+    if (is_empty(rendered_html)) {
+        rendered_html = "<div style=\"padding:10px 12px;border:1px dashed #c3c4c7;background:#f6f7f7;color:#646970;font-size:12px\">Template <strong>" + std::web::escape_html(slug) + "</strong> not found yet. Install starters or create it under layouts/.</div>";
+    }
+    std::StringBuilder css_sb = std::StringBuilder::new();
+    for (int i = 0; i < css_parts.items.length; i += 1) {
+        append_line(&css_sb, css_parts.items[i]);
+    }
+    return std::network::json_raw("{\"ok\":true,\"html\":" + js_string(rendered_html) + ",\"css\":" + js_string(to_string(&css_sb)) + "}");
 }

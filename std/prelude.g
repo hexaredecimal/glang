@@ -15,6 +15,11 @@ struct std::range {
     int end;
 }
 
+bool is_inbounds(const std::range r, int v) {
+    return !(v < r.start || v > r.end);
+}
+
+
 /// Return the number of elements in a slice.
 ///
 /// This compiler intrinsic backs slice `.length` access.

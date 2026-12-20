@@ -82,6 +82,7 @@ std::Result<bool> ensure_project_dirs(std::string root) {
         std::fs::path::join(root, "content"),
         std::fs::path::join(std::fs::path::join(root, "content"), "posts"),
         std::fs::path::join(std::fs::path::join(root, "content"), "pages"),
+        std::fs::path::join(root, "data"),
         std::fs::path::join(root, "layouts"),
         std::fs::path::join(std::fs::path::join(root, "layouts"), "partials"),
         std::fs::path::join(std::fs::path::join(root, "layouts"), "components"),
@@ -639,6 +640,873 @@ void write_config_to_disk(std::string project_dir, std::string raw_toml) {
     std::fs::write_file(std::fs::path::join(project_dir, "uicomposer.toml"), raw_toml);
 }
 
+std::string json_unescape(std::string s) {
+    std::StringBuilder sb = std::StringBuilder::new();
+    int i = 0;
+    while (i < s.length) {
+        int ch = s[i] as int;
+        if (ch == 92 && i + 1 < s.length) {
+            int nxt = s[i + 1] as int;
+            if (nxt == 110) { append(&sb, "\n"); }
+            else if (nxt == 114) { append(&sb, "\r"); }
+            else if (nxt == 116) { append(&sb, "\t"); }
+            else if (nxt == 34) { append(&sb, "\""); }
+            else if (nxt == 92) { append(&sb, "\\"); }
+            else { append(&sb, s[i + 1..i + 2]); }
+            i += 2;
+        } else {
+            append(&sb, s[i..i + 1]);
+            i += 1;
+        }
+    }
+    return to_string(&sb);
+}
+
+std::string json_escape_plain(std::string s) {
+    std::StringBuilder sb = std::StringBuilder::new();
+    for (int i = 0; i < s.length; i += 1) {
+        int ch = s[i] as int;
+        if (ch == 92) { append(&sb, "\\\\"); }
+        else if (ch == 34) { append(&sb, "\\\""); }
+        else if (ch == 10) { append(&sb, "\\n"); }
+        else if (ch == 13) { append(&sb, "\\r"); }
+        else if (ch == 9) { append(&sb, "\\t"); }
+        else { append(&sb, s[i..i + 1]); }
+    }
+    return to_string(&sb);
+}
+
+std::string json_quote_str(std::string s) => "\"" + json_escape_plain(s) + "\"";
+
+std::string normalize_field_name(std::string raw) {
+    std::string clean = std::string::trim(raw);
+    if (is_empty(clean)) {
+        return "";
+    }
+    if (is_valid_identifier(clean)) {
+        return clean;
+    }
+    std::StringBuilder sb = std::StringBuilder::new();
+    bool last_us = false;
+    for (int i = 0; i < clean.length; i += 1) {
+        int ch = clean[i] as int;
+        bool ok = (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95;
+        if (ok) {
+            append(&sb, clean[i..i + 1]);
+            last_us = false;
+        } else if (!last_us) {
+            append(&sb, "_");
+            last_us = true;
+        }
+    }
+    std::string out = to_string(&sb);
+    while (out.length > 0 && (out[0] as int) == 95) {
+        out = out[1..out.length];
+    }
+    while (out.length > 0 && (out[out.length - 1] as int) == 95) {
+        out = out[0..out.length - 1];
+    }
+    if (is_empty(out)) {
+        return "";
+    }
+    int first = out[0] as int;
+    if (first >= 48 && first <= 57) {
+        out = "_" + out;
+    }
+    return out;
+}
+
+std::string normalize_field_type(std::string raw, std::string field_name) {
+    std::string t = std::string::to_lower(std::string::trim(raw));
+    if (is_empty(t)) {
+        std::string n = std::string::to_lower(std::string::trim(field_name));
+        if (n == "url" || n == "href") {
+            return "url";
+        }
+        if (std::string::has_suffix(n, "_url") || std::string::has_suffix(n, "_link") || std::string::has_suffix(n, "_href")) {
+            return "url";
+        }
+        return "string";
+    }
+    if (t == "string" || t == "text" || t == "str" || t == "textarea") {
+        return "string";
+    }
+    if (t == "number" || t == "num" || t == "int" || t == "integer" || t == "float" || t == "decimal" || t == "double") {
+        return "number";
+    }
+    if (t == "url" || t == "link" || t == "uri") {
+        return "url";
+    }
+    if (t == "json" || t == "object" || t == "nested" || t == "nested_json" || t == "json_object") {
+        return "json";
+    }
+    return "string";
+}
+
+bool schema_has_field(DataCollection col, std::string field_name) {
+    for (int i = 0; i < col.schema.items.length; i += 1) {
+        if (col.schema.items[i].name == field_name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void sync_collection_schema(DataCollection* col) {
+    std::List<DataField> clean = std::List<DataField>::new();
+    if (col.schema.items.length > 0) {
+        for (int i = 0; i < col.schema.items.length; i += 1) {
+            DataField raw = col.schema.items[i];
+            std::string name = normalize_field_name(raw.name);
+            if (is_empty(name)) {
+                continue;
+            }
+            bool dup = false;
+            for (int j = 0; j < clean.items.length; j += 1) {
+                if (clean.items[j].name == name) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) {
+                continue;
+            }
+            std::string ftype = normalize_field_type(raw.field_type, name);
+            push(&clean, DataField{name: name, field_type: ftype});
+        }
+    } else if (!is_empty(std::string::trim(col.fields_csv))) {
+        std::string[] flds = split_csv(col.fields_csv);
+        for (int i = 0; i < flds.length; i += 1) {
+            std::string name = normalize_field_name(flds[i]);
+            if (is_empty(name)) {
+                continue;
+            }
+            bool dup = false;
+            for (int j = 0; j < clean.items.length; j += 1) {
+                if (clean.items[j].name == name) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) {
+                continue;
+            }
+            std::string ftype = normalize_field_type("", name);
+            push(&clean, DataField{name: name, field_type: ftype});
+        }
+    }
+    col.schema = clean;
+    std::List<std::string> names = std::List<std::string>::new();
+    for (int i = 0; i < clean.items.length; i += 1) {
+        push(&names, clean.items[i].name);
+    }
+    col.fields_csv = std::string::join(as_slice(&names), ", ");
+}
+
+std::string collection_field_type(DataCollection col, std::string field_name) {
+    for (int i = 0; i < col.schema.items.length; i += 1) {
+        DataField f = col.schema.items[i];
+        if (f.name == field_name || normalize_field_name(f.name) == field_name) {
+            return normalize_field_type(f.field_type, f.name);
+        }
+    }
+    return normalize_field_type("", field_name);
+}
+
+bool record_id_in_collection(DataCollection col, std::string rec_id) {
+    for (int i = 0; i < col.records.items.length; i += 1) {
+        if (col.records.items[i].id == rec_id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string next_record_id(DataCollection col, std::string prefix) {
+    std::string p = prefix;
+    if (is_empty(p)) {
+        p = "rec";
+    }
+    int n = col.records.items.length + 1;
+    if (n < 1) {
+        n = 1;
+    }
+    while (true) {
+        std::string candidate = p + "_" + int_text(n);
+        if (!record_id_in_collection(col, candidate)) {
+            return candidate;
+        }
+        n += 1;
+    }
+    return p + "_1";
+}
+
+std::string record_field_value(DataRecord rec, std::string field_name) {
+    for (int i = 0; i < rec.values.items.length; i += 1) {
+        if (rec.values.items[i].name == field_name) {
+            return rec.values.items[i].value;
+        }
+    }
+    return "";
+}
+
+int json_skip_ws(std::string s, int pos) {
+    int p = pos;
+    while (p < s.length && is_space_char(s[p] as int)) {
+        p += 1;
+    }
+    return p;
+}
+
+int json_scan_string_end(std::string s, int pos) {
+    int p = pos;
+    if (p >= s.length || (s[p] as int) != 34) {
+        return p;
+    }
+    p += 1;
+    while (p < s.length) {
+        int ch = s[p] as int;
+        if (ch == 92 && p + 1 < s.length) {
+            p += 2;
+        } else if (ch == 34) {
+            return p + 1;
+        } else {
+            p += 1;
+        }
+    }
+    return s.length;
+}
+
+int json_scan_value_end(std::string s, int pos) {
+    int p = json_skip_ws(s, pos);
+    if (p >= s.length) {
+        return p;
+    }
+    int ch = s[p] as int;
+    if (ch == 34) {
+        return json_scan_string_end(s, p);
+    }
+    if (ch == 123 || ch == 91) {
+        int depth = 0;
+        int i = p;
+        while (i < s.length) {
+            int c = s[i] as int;
+            if (c == 34) {
+                i = json_scan_string_end(s, i);
+            } else if (c == 123 || c == 91) {
+                depth += 1;
+                i += 1;
+            } else if (c == 125 || c == 93) {
+                depth -= 1;
+                i += 1;
+                if (depth <= 0) {
+                    return i;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        return i;
+    }
+    int start = p;
+    while (p < s.length) {
+        int c = s[p] as int;
+        if (c == 44 || c == 125 || c == 93 || is_space_char(c)) {
+            break;
+        }
+        p += 1;
+    }
+    return p;
+}
+
+(std::string, int) json_read_value_raw(std::string s, int pos) {
+    int p = json_skip_ws(s, pos);
+    if (p >= s.length) {
+        std::string empty_s = "";
+        return (empty_s, p);
+    }
+    int end = json_scan_value_end(s, p);
+    if (end <= p) {
+        std::string empty_s = "";
+        return (empty_s, p + 1);
+    }
+    return (std::string::trim(s[p..end]), end);
+}
+
+std::string json_decode_raw_value(std::string raw) {
+    std::string s = std::string::trim(raw);
+    if (is_empty(s)) {
+        return "";
+    }
+    int first = s[0] as int;
+    int last = s[s.length - 1] as int;
+    if (first == 34 && s.length >= 2 && last == 34) {
+        return json_unescape(s[1..s.length - 1]);
+    }
+    if (s == "null") {
+        return "";
+    }
+    return s;
+}
+
+bool is_valid_json_number(std::string raw) {
+    std::string s = std::string::trim(raw);
+    if (is_empty(s)) {
+        return false;
+    }
+    int n = s.length;
+    int i = 0;
+    if ((s[0] as int) == 45) {
+        i = 1;
+    }
+    if (i >= n) {
+        return false;
+    }
+    int ch = s[i] as int;
+    if (ch == 48) {
+        i += 1;
+        if (i < n) {
+            int next_ch = s[i] as int;
+            if (next_ch >= 48 && next_ch <= 57) {
+                return false;
+            }
+        }
+    } else if (ch >= 49 && ch <= 57) {
+        i += 1;
+        while (i < n) {
+            int d = s[i] as int;
+            if (d < 48 || d > 57) {
+                break;
+            }
+            i += 1;
+        }
+    } else {
+        return false;
+    }
+    if (i < n && (s[i] as int) == 46) {
+        i += 1;
+        if (i >= n) {
+            return false;
+        }
+        int d0 = s[i] as int;
+        if (d0 < 48 || d0 > 57) {
+            return false;
+        }
+        while (i < n) {
+            int d = s[i] as int;
+            if (d < 48 || d > 57) {
+                break;
+            }
+            i += 1;
+        }
+    }
+    if (i < n) {
+        int e = s[i] as int;
+        if (e == 101 || e == 69) {
+            i += 1;
+            if (i < n && ((s[i] as int) == 43 || (s[i] as int) == 45)) {
+                i += 1;
+            }
+            if (i >= n) {
+                return false;
+            }
+            int d0 = s[i] as int;
+            if (d0 < 48 || d0 > 57) {
+                return false;
+            }
+            while (i < n) {
+                int d = s[i] as int;
+                if (d < 48 || d > 57) {
+                    break;
+                }
+                i += 1;
+            }
+        }
+    }
+    return i == n;
+}
+
+(bool, int) json_validate_value_at(std::string s, int pos, int depth) {
+    if (depth > 64) {
+        return (false, pos);
+    }
+    int p = json_skip_ws(s, pos);
+    if (p >= s.length) {
+        return (false, p);
+    }
+    int ch = s[p] as int;
+    if (ch == 34) {
+        int end = json_scan_string_end(s, p);
+        if (end <= p + 1 || end > s.length || (s[end - 1] as int) != 34) {
+            return (false, end);
+        }
+        return (true, end);
+    }
+    if (ch == 123) {
+        p += 1;
+        p = json_skip_ws(s, p);
+        if (p < s.length && (s[p] as int) == 125) {
+            return (true, p + 1);
+        }
+        while (p < s.length) {
+            p = json_skip_ws(s, p);
+            if (p >= s.length || (s[p] as int) != 34) {
+                return (false, p);
+            }
+            int send = json_scan_string_end(s, p);
+            if (send <= p + 1 || send > s.length || (s[send - 1] as int) != 34) {
+                return (false, send);
+            }
+            p = json_skip_ws(s, send);
+            if (p >= s.length || (s[p] as int) != 58) {
+                return (false, p);
+            }
+            p += 1;
+            auto (ok, np) = json_validate_value_at(s, p, depth + 1);
+            if (!ok) {
+                return (false, np);
+            }
+            p = json_skip_ws(s, np);
+            if (p >= s.length) {
+                return (false, p);
+            }
+            int c = s[p] as int;
+            if (c == 44) {
+                p += 1;
+                continue;
+            }
+            if (c == 125) {
+                return (true, p + 1);
+            }
+            return (false, p);
+        }
+        return (false, p);
+    }
+    if (ch == 91) {
+        p += 1;
+        p = json_skip_ws(s, p);
+        if (p < s.length && (s[p] as int) == 93) {
+            return (true, p + 1);
+        }
+        while (p < s.length) {
+            p = json_skip_ws(s, p);
+            auto (ok, np) = json_validate_value_at(s, p, depth + 1);
+            if (!ok) {
+                return (false, np);
+            }
+            p = json_skip_ws(s, np);
+            if (p >= s.length) {
+                return (false, p);
+            }
+            int c = s[p] as int;
+            if (c == 44) {
+                p += 1;
+                continue;
+            }
+            if (c == 93) {
+                return (true, p + 1);
+            }
+            return (false, p);
+        }
+        return (false, p);
+    }
+    int start = p;
+    while (p < s.length) {
+        int c = s[p] as int;
+        if (c == 44 || c == 125 || c == 93 || is_space_char(c)) {
+            break;
+        }
+        p += 1;
+    }
+    std::string token = s[start..p];
+    if (token == "true" || token == "false" || token == "null") {
+        return (true, p);
+    }
+    if (is_valid_json_number(token)) {
+        return (true, p);
+    }
+    return (false, p);
+}
+
+bool json_is_valid_container(std::string raw) {
+    std::string s = std::string::trim(raw);
+    if (is_empty(s)) {
+        return false;
+    }
+    int first = s[0] as int;
+    if (first != 123 && first != 91) {
+        return false;
+    }
+    auto (ok, end_pos) = json_validate_value_at(s, 0, 0);
+    if (!ok) {
+        return false;
+    }
+    int end = json_skip_ws(s, end_pos);
+    return end == s.length;
+}
+
+std::string json_serialize_typed_value(std::string field_type, std::string value) {
+    std::string t = normalize_field_type(field_type, "");
+    if (t == "number" && is_valid_json_number(value)) {
+        return std::string::trim(value);
+    }
+    if (t == "json" && json_is_valid_container(value)) {
+        return std::string::trim(value);
+    }
+    return json_quote_str(value);
+}
+
+void flatten_json_value_into(std::string raw, std::string prefix, std::List<TemplateProp>* out) {
+    std::string s = std::string::trim(raw);
+    if (is_empty(s)) {
+        return;
+    }
+    int first = s[0] as int;
+    if (first == 123) {
+        int p = 1;
+        while (p < s.length) {
+            p = json_skip_ws(s, p);
+            if (p >= s.length) {
+                break;
+            }
+            int c = s[p] as int;
+            if (c == 125) {
+                break;
+            }
+            if (c == 44) {
+                p += 1;
+                continue;
+            }
+            if (c != 34) {
+                break;
+            }
+            auto (key, np) = json_read_string(s, p);
+            p = json_skip_ws(s, np);
+            if (p >= s.length || (s[p] as int) != 58) {
+                break;
+            }
+            p += 1;
+            auto (vraw, vp) = json_read_value_raw(s, p);
+            p = vp;
+            std::string full_key = key;
+            if (!is_empty(prefix)) {
+                full_key = prefix + "." + key;
+            }
+            std::string vtrim = std::string::trim(vraw);
+            if (!is_empty(vtrim)) {
+                int vc = vtrim[0] as int;
+                if (vc == 123 || vc == 91) {
+                    flatten_json_value_into(vtrim, full_key, out);
+                } else {
+                    push(out, TemplateProp{name: full_key, value: json_decode_raw_value(vtrim)});
+                }
+            }
+        }
+    } else if (first == 91) {
+        int p = 1;
+        int idx = 0;
+        while (p < s.length) {
+            p = json_skip_ws(s, p);
+            if (p >= s.length) {
+                break;
+            }
+            int c = s[p] as int;
+            if (c == 93) {
+                break;
+            }
+            if (c == 44) {
+                p += 1;
+                continue;
+            }
+            auto (vraw, vp) = json_read_value_raw(s, p);
+            p = vp;
+            std::string full_key = int_text(idx);
+            if (!is_empty(prefix)) {
+                full_key = prefix + "." + int_text(idx);
+            }
+            std::string vtrim = std::string::trim(vraw);
+            if (!is_empty(vtrim)) {
+                int vc = vtrim[0] as int;
+                if (vc == 123 || vc == 91) {
+                    flatten_json_value_into(vtrim, full_key, out);
+                } else {
+                    push(out, TemplateProp{name: full_key, value: json_decode_raw_value(vtrim)});
+                }
+            }
+            idx += 1;
+        }
+    } else {
+        push(out, TemplateProp{name: prefix, value: json_decode_raw_value(s)});
+    }
+}
+
+std::List<TemplateProp> flatten_json_pairs(std::string raw, std::string prefix) {
+    std::List<TemplateProp> out = std::List<TemplateProp>::new();
+    flatten_json_value_into(raw, prefix, &out);
+    return out;
+}
+
+std::string serialize_collection_json(DataCollection col) {
+    sync_collection_schema(&col);
+    std::StringBuilder sb = std::StringBuilder::new();
+    append_line(&sb, "{");
+    append_line(&sb, "  \"name\": " + json_quote_str(col.name) + ",");
+    append_line(&sb, "  \"slug\": " + json_quote_str(col.slug) + ",");
+    append_line(&sb, "  \"description\": " + json_quote_str(col.description) + ",");
+    append_line(&sb, "  \"fields\": [");
+    for (int i = 0; i < col.schema.items.length; i += 1) {
+        DataField f = col.schema.items[i];
+        std::string ftype = normalize_field_type(f.field_type, f.name);
+        append(&sb, "    {\"name\": " + json_quote_str(f.name) + ", \"type\": " + json_quote_str(ftype) + "}");
+        if (i + 1 < col.schema.items.length) {
+            append(&sb, ",");
+        }
+        append_line(&sb, "");
+    }
+    append_line(&sb, "  ],");
+    append_line(&sb, "  \"records\": [");
+    for (int r = 0; r < col.records.items.length; r += 1) {
+        DataRecord rec = col.records.items[r];
+        append(&sb, "    {\"id\": " + json_quote_str(rec.id));
+        for (int f = 0; f < col.schema.items.length; f += 1) {
+            DataField field = col.schema.items[f];
+            if (field.name == "id") {
+                continue;
+            }
+            std::string val = record_field_value(rec, field.name);
+            std::string ftype = normalize_field_type(field.field_type, field.name);
+            append(&sb, ", " + json_quote_str(field.name) + ": " + json_serialize_typed_value(ftype, val));
+        }
+        for (int v = 0; v < rec.values.items.length; v += 1) {
+            TemplateProp kv = rec.values.items[v];
+            if (is_empty(kv.name) || kv.name == "id") {
+                continue;
+            }
+            bool in_schema = false;
+            for (int f = 0; f < col.schema.items.length; f += 1) {
+                if (col.schema.items[f].name == kv.name) {
+                    in_schema = true;
+                    break;
+                }
+            }
+            if (in_schema) {
+                continue;
+            }
+            append(&sb, ", " + json_quote_str(kv.name) + ": " + json_quote_str(kv.value));
+        }
+        append(&sb, "}");
+        if (r + 1 < col.records.items.length) {
+            append(&sb, ",");
+        }
+        append_line(&sb, "");
+    }
+    append_line(&sb, "  ]");
+    append_line(&sb, "}");
+    return to_string(&sb);
+}
+
+(std::string, int) json_read_string(std::string s, int pos) {
+    int p = json_skip_ws(s, pos);
+    if (p >= s.length || (s[p] as int) != 34) {
+        std::string empty_s = "";
+        return (empty_s, p);
+    }
+    p += 1;
+    int start = p;
+    while (p < s.length) {
+        int ch = s[p] as int;
+        if (ch == 92 && p + 1 < s.length) {
+            p += 2;
+        } else if (ch == 34) {
+            break;
+        } else {
+            p += 1;
+        }
+    }
+    std::string out = json_unescape(s[start..p]);
+    if (p < s.length && (s[p] as int) == 34) {
+        p += 1;
+    }
+    return (out, p);
+}
+
+DataCollection parse_collection_json(std::string raw, std::string fallback_slug) {
+    DataCollection col = DataCollection{
+        name: humanize_slug(fallback_slug),
+        slug: fallback_slug,
+        description: "",
+        fields_csv: "",
+        schema: std::List<DataField>::new(),
+        records: std::List<DataRecord>::new()
+    };
+    int p = json_skip_ws(raw, 0);
+    if (p >= raw.length || (raw[p] as int) != 123) {
+        sync_collection_schema(&col);
+        return col;
+    }
+    p += 1;
+    while (p < raw.length) {
+        p = json_skip_ws(raw, p);
+        if (p >= raw.length || (raw[p] as int) == 125) { break; }
+        if ((raw[p] as int) == 44) { p += 1; continue; }
+        if ((raw[p] as int) != 34) { p += 1; continue; }
+        auto (key, next_p) = json_read_string(raw, p);
+        p = json_skip_ws(raw, next_p);
+        if (p < raw.length && (raw[p] as int) == 58) { p += 1; }
+        p = json_skip_ws(raw, p);
+        if (key == "fields" && p < raw.length && (raw[p] as int) == 91) {
+            p += 1;
+            while (p < raw.length) {
+                p = json_skip_ws(raw, p);
+                if (p >= raw.length || (raw[p] as int) == 93) { p += 1; break; }
+                if ((raw[p] as int) == 44) { p += 1; continue; }
+                int fc = raw[p] as int;
+                if (fc == 34) {
+                    auto (fv, np) = json_read_string(raw, p);
+                    p = np;
+                    std::string fname = normalize_field_name(fv);
+                    if (!is_empty(fname)) {
+                        push(&col.schema, DataField{name: fname, field_type: normalize_field_type("", fname)});
+                    }
+                } else if (fc == 123) {
+                    p += 1;
+                    std::string fname = "";
+                    std::string ftype = "";
+                    while (p < raw.length) {
+                        p = json_skip_ws(raw, p);
+                        if (p >= raw.length || (raw[p] as int) == 125) { p += 1; break; }
+                        if ((raw[p] as int) == 44) { p += 1; continue; }
+                        if ((raw[p] as int) != 34) { p += 1; continue; }
+                        auto (fk, fnp) = json_read_string(raw, p);
+                        p = json_skip_ws(raw, fnp);
+                        if (p < raw.length && (raw[p] as int) == 58) { p += 1; }
+                        p = json_skip_ws(raw, p);
+                        auto (fvraw, fvp) = json_read_value_raw(raw, p);
+                        p = fvp;
+                        std::string fval = json_decode_raw_value(fvraw);
+                        if (fk == "name") {
+                            fname = fval;
+                        } else if (fk == "type") {
+                            ftype = fval;
+                        }
+                    }
+                    std::string norm = normalize_field_name(fname);
+                    if (!is_empty(norm)) {
+                        push(&col.schema, DataField{name: norm, field_type: normalize_field_type(ftype, norm)});
+                    }
+                } else {
+                    auto (skip_raw, sp) = json_read_value_raw(raw, p);
+                    p = sp;
+                }
+            }
+        } else if (key == "records" && p < raw.length && (raw[p] as int) == 91) {
+            p += 1;
+            while (p < raw.length) {
+                p = json_skip_ws(raw, p);
+                if (p >= raw.length || (raw[p] as int) == 93) { p += 1; break; }
+                if ((raw[p] as int) == 44) { p += 1; continue; }
+                if ((raw[p] as int) != 123) { p += 1; continue; }
+                p += 1;
+                DataRecord rec = DataRecord{
+                    id: "",
+                    values: std::List<TemplateProp>::new()
+                };
+                while (p < raw.length) {
+                    p = json_skip_ws(raw, p);
+                    if (p >= raw.length || (raw[p] as int) == 125) { p += 1; break; }
+                    if ((raw[p] as int) == 44) { p += 1; continue; }
+                    if ((raw[p] as int) != 34) { p += 1; continue; }
+                    auto (rk, rnp) = json_read_string(raw, p);
+                    p = json_skip_ws(raw, rnp);
+                    if (p < raw.length && (raw[p] as int) == 58) { p += 1; }
+                    p = json_skip_ws(raw, p);
+                    auto (rvraw, rvp) = json_read_value_raw(raw, p);
+                    p = rvp;
+                    std::string rv = json_decode_raw_value(rvraw);
+                    if (rk == "id") {
+                        if (!is_empty(rv)) { rec.id = rv; }
+                    } else if (!is_empty(rk)) {
+                        push(&rec.values, TemplateProp{name: rk, value: rv});
+                    }
+                }
+                if (is_empty(rec.id)) {
+                    rec.id = next_record_id(col, "rec");
+                }
+                push(&col.records, rec);
+            }
+        } else {
+            auto (vraw, nvp) = json_read_value_raw(raw, p);
+            p = nvp;
+            std::string val = json_decode_raw_value(vraw);
+            if (key == "name" && !is_empty(val)) { col.name = val; }
+            else if (key == "slug" && !is_empty(val)) { col.slug = slugify(val); }
+            else if (key == "description") { col.description = val; }
+        }
+    }
+    sync_collection_schema(&col);
+    return col;
+}
+
+void write_collection_to_disk(std::string project_dir, DataCollection col) {
+    ensure_project_dirs(project_dir);
+    std::string full = std::fs::path::join(std::fs::path::join(project_dir, "data"), col.slug + ".json");
+    std::fs::write_file(full, serialize_collection_json(col));
+}
+
+void remove_collection_from_disk(std::string project_dir, std::string slug) {
+    std::string full = std::fs::path::join(std::fs::path::join(project_dir, "data"), slug + ".json");
+    if (unwrap_or(std::fs::is_file(full), false)) {
+        std::fs::remove_file(full);
+    }
+}
+
+std::string change_field_escape(std::string s) {
+    std::string out = std::string::replace(s, "\r", " ");
+    out = std::string::replace(out, "\n", " ");
+    out = std::string::replace(out, "\t", " ");
+    return out;
+}
+
+void write_changes_to_disk(std::string project_dir, std::List<ChangeEntry> changes) {
+    ensure_project_dirs(project_dir);
+    std::StringBuilder sb = std::StringBuilder::new();
+    for (int i = 0; i < changes.items.length; i += 1) {
+        ChangeEntry c = changes.items[i];
+        append_line(&sb,
+            change_field_escape(c.timestamp) + "\t" +
+            change_field_escape(c.category) + "\t" +
+            change_field_escape(c.action) + "\t" +
+            change_field_escape(c.target) + "\t" +
+            change_field_escape(c.summary)
+        );
+    }
+    std::fs::write_file(std::fs::path::join(project_dir, ".uicomposer-changes.tsv"), to_string(&sb));
+}
+
+std::List<ChangeEntry> read_changes_from_disk(std::string project_dir) {
+    std::List<ChangeEntry> out = std::List<ChangeEntry>::new();
+    std::string raw = read_optional_text(std::fs::path::join(project_dir, ".uicomposer-changes.tsv"));
+    if (is_empty(raw)) {
+        return out;
+    }
+    std::string[] lines = std::string::lines(raw);
+    for (int i = 0; i < lines.length; i += 1) {
+        std::string line = lines[i];
+        if (is_empty(std::string::trim(line))) { continue; }
+        std::string[] parts = std::string::split(line, "\t");
+        if (parts.length >= 5) {
+            push(&out, ChangeEntry{
+                timestamp: parts[0],
+                category: parts[1],
+                action: parts[2],
+                target: parts[3],
+                summary: parts[4]
+            });
+        }
+    }
+    return out;
+}
+
 void load_project_into_state(BuilderState* st, std::string project_dir, std::string out_dir) {
     ensure_project_dirs(project_dir);
     st.project_dir = project_dir;
@@ -876,11 +1744,33 @@ void load_project_into_state(BuilderState* st, std::string project_dir, std::str
         }
     }
 
+    // 9. Data collections (data/*.json)
+    std::List<DataCollection> collections = std::List<DataCollection>::new();
+    std::string data_dir = std::fs::path::join(project_dir, "data");
+    std::Result<std::string[]> data_entries = std::fs::list_dir(data_dir);
+    if (is_ok(data_entries)) {
+        std::string[] names = unwrap(data_entries);
+        for (int i = 0; i < names.length; i += 1) {
+            if (!std::string::has_suffix(std::string::to_lower(names[i]), ".json")) { continue; }
+            std::string full = std::fs::path::join(data_dir, names[i]);
+            if (!unwrap_or(std::fs::is_file(full), false)) { continue; }
+            std::string slug = slugify(strip_file_extension(names[i]));
+            if (is_empty(slug)) { continue; }
+            DataCollection col = parse_collection_json(read_optional_text(full), slug);
+            push(&collections, col);
+        }
+    }
+
+    // 10. Centralized change log (.uicomposer-changes.tsv)
+    std::List<ChangeEntry> changes = read_changes_from_disk(project_dir);
+
     st.items = items;
     st.media = media;
     st.assets = assets;
     st.blocks = blocks;
     st.partials = partials;
     st.layouts = layouts;
+    st.collections = collections;
+    st.changes = changes;
     st.next_id = id_seq + 10;
 }

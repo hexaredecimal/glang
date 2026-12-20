@@ -35,8 +35,8 @@ std::string admin_css() {
     append_line(&sb, ".wp-howdy{color:#c3c4c7}");
     append_line(&sb, ".wp-avatar{width:24px;height:24px;border-radius:50%;background:#3c434a;color:#fff;display:inline-flex;align-items:center;justify-content:center;font-size:12px;text-transform:uppercase}");
     append_line(&sb, ".wp-body{display:flex;min-height:calc(100vh - 32px);align-items:stretch}");
-    append_line(&sb, ".wp-sidebar{width:196px;flex-shrink:0;background:#1d2327;padding:10px 0 24px;color:#f0f0f1;transition:width .16s ease}");
-    append_line(&sb, ".wp-menu-item{display:flex;align-items:center;padding:9px 14px 9px 16px;color:#c3c4c7;font-size:13px;border-left:4px solid transparent;white-space:nowrap;overflow:hidden}");
+    append_line(&sb, ".wp-sidebar{width:196px;flex-shrink:0;background:#1d2327;padding:8px 0 16px;color:#f0f0f1;transition:width .16s ease;position:sticky;top:32px;height:calc(100vh - 32px);align-self:flex-start;overflow-y:auto;overflow-x:hidden}");
+    append_line(&sb, ".wp-menu-item{display:flex;align-items:center;padding:8px 14px 8px 16px;color:#c3c4c7;font-size:13px;border-left:4px solid transparent;white-space:nowrap;overflow:hidden}");
     append_line(&sb, ".wp-menu-item:hover{background:#2c3338;color:#72aee6}");
     append_line(&sb, ".wp-menu-item.is-active{background:#2271b1;color:#fff;border-left-color:#72aee6;font-weight:600}");
     append_line(&sb, ".wp-menu-icon{display:inline-flex;align-items:center;justify-content:center;width:18px;margin-right:9px;font-size:13px;flex-shrink:0;opacity:.95}");
@@ -96,6 +96,30 @@ std::string admin_css() {
     append_line(&sb, ".postbox-title{margin:0;font-size:14px;font-weight:600;color:#1d2327}");
     append_line(&sb, ".postbox-body{padding:14px}");
     append_line(&sb, ".dashboard-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px;align-items:start}");
+    append_line(&sb, ".wp-dashboard{padding:10px 14px 12px}");
+    append_line(&sb, ".wp-dashboard .wp-header-row{margin:0 0 8px}");
+    append_line(&sb, ".wp-dashboard .wp-heading{font-size:20px}");
+    append_line(&sb, ".wp-dashboard .page-title-action{padding:4px 10px}");
+    append_line(&sb, ".wp-dashboard .notice{padding:6px 10px;margin-bottom:8px}");
+    append_line(&sb, ".wp-dashboard .dashboard-grid{display:block;column-count:3;column-gap:10px}");
+    append_line(&sb, ".wp-dashboard .dashboard-grid>.postbox{display:inline-block;width:100%;break-inside:avoid;margin:0 0 10px}");
+    append_line(&sb, ".wp-dashboard .postbox{margin-bottom:0}");
+    append_line(&sb, ".wp-dashboard .postbox-header{padding:6px 10px}");
+    append_line(&sb, ".wp-dashboard .postbox-title{font-size:13px}");
+    append_line(&sb, ".wp-dashboard .postbox-body{padding:8px 10px}");
+    append_line(&sb, ".wp-dashboard .welcome-panel{padding:10px 12px;margin-bottom:10px;gap:8px 12px}");
+    append_line(&sb, ".wp-dashboard .welcome-panel h2{font-size:17px;margin:0 0 2px}");
+    append_line(&sb, ".wp-dashboard .welcome-panel p{font-size:12px;line-height:1.4}");
+    append_line(&sb, ".wp-dashboard .welcome-panel .search-box{gap:4px}");
+    append_line(&sb, ".wp-dashboard .welcome-panel .button{padding:3px 8px;font-size:12px;line-height:1.5}");
+    append_line(&sb, ".wp-dashboard .stat-grid{grid-template-columns:repeat(4,minmax(0,1fr));gap:6px}");
+    append_line(&sb, ".wp-dashboard .stat-card{padding:6px 8px}");
+    append_line(&sb, ".wp-dashboard .stat-value{font-size:19px}");
+    append_line(&sb, ".wp-dashboard .stat-label{font-size:9.5px;margin-top:1px}");
+    append_line(&sb, ".wp-dashboard .activity-list li{padding:4px 0;align-items:baseline;gap:8px;line-height:1.35}");
+    append_line(&sb, ".wp-dashboard .activity-list .muted{font-size:11px}");
+    append_line(&sb, ".wp-dashboard .wp-footer{margin-top:10px;padding-top:6px}");
+    append_line(&sb, ".wp-dashboard .search-box{margin-top:0}");
     append_line(&sb, ".welcome-panel{background:#fff;border:1px solid #c3c4c7;border-left:4px solid #2271b1;border-radius:2px;box-shadow:0 1px 1px rgba(0,0,0,.04);padding:20px 22px;margin-bottom:18px;display:flex;align-items:center;justify-content:space-between;gap:18px;flex-wrap:wrap}");
     append_line(&sb, ".welcome-panel h2{margin:0 0 6px;font-size:20px;font-weight:400;color:#1d2327}");
     append_line(&sb, ".welcome-panel p{margin:0;color:#646970;max-width:680px}");
@@ -154,7 +178,56 @@ std::string admin_css() {
     append_line(&sb, ".gp-repeater-add{margin-top:4px}");
     append_line(&sb, ".layout-slot-badge{display:inline-block;padding:2px 8px;border-radius:10px;background:#f0f6fc;border:1px solid #c5d9ed;color:#135e96;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.04em}");
     append_line(&sb, ".layout-active-badge{display:inline-block;padding:2px 8px;border-radius:10px;background:#edfaef;color:#007017;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.04em}");
-    append_line(&sb, "@media (max-width:900px){.wp-body{flex-direction:column}.wp-sidebar{width:100%;display:flex;flex-wrap:wrap;padding:0}.wp-menu-item{border-left:none;border-bottom:3px solid transparent;padding:8px 12px}.editor-layout{grid-template-columns:1fr}.is-sidebar-collapsed .wp-sidebar{width:100%;flex-direction:row}.is-sidebar-collapsed .wp-menu-item{padding:8px 12px}.is-sidebar-collapsed .wp-menu-label{display:none}}");
+    append_line(&sb, ".change-badge{display:inline-block;padding:2px 7px;border-radius:3px;font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;background:#f0f0f1;color:#3c434a;border:1px solid #dcdcde}");
+    append_line(&sb, ".change-content{background:#f0f6fc;color:#135e96;border-color:#c5d9ed}");
+    append_line(&sb, ".change-template{background:#f6f0fc;color:#5b21b6;border-color:#d8c4f2}");
+    append_line(&sb, ".change-data{background:#edfaef;color:#007017;border-color:#b7e4c7}");
+    append_line(&sb, ".change-navigation{background:#fcf9e8;color:#996800;border-color:#f0d98c}");
+    append_line(&sb, ".change-asset,.change-media{background:#eef2ff;color:#3730a3;border-color:#c7d2fe}");
+    append_line(&sb, ".change-config,.change-build{background:#f6f7f7;color:#1d2327;border-color:#c3c4c7}");
+    append_line(&sb, ".doc-layout{display:grid;grid-template-columns:220px minmax(0,1fr);gap:18px;align-items:start}");
+    append_line(&sb, ".doc-toc{position:sticky;top:48px;background:#fff;border:1px solid #c3c4c7;border-radius:2px;padding:12px}");
+    append_line(&sb, ".doc-toc-title{font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:#646970;margin:0 0 8px}");
+    append_line(&sb, ".doc-toc a{display:block;padding:4px 6px;font-size:12.5px;color:#2c3338;border-radius:2px}");
+    append_line(&sb, ".doc-toc a:hover{background:#f0f6fc;color:#135e96}");
+    append_line(&sb, ".doc-pre{background:#1d2327;color:#f0f0f1;padding:12px 14px;border-radius:3px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:1.55;overflow-x:auto;margin:8px 0 12px;white-space:pre}");
+    append_line(&sb, ".doc-section p{margin:0 0 10px;color:#3c434a;line-height:1.6}");
+    append_line(&sb, ".doc-section ul{margin:0 0 10px;padding-left:20px;line-height:1.6}");
+    append_line(&sb, ".nav-row-grid{display:grid;grid-template-columns:1fr 1fr 110px auto;gap:8px;align-items:center;margin-bottom:8px}");
+    append_line(&sb, ".nav-row-head{font-size:11px;font-weight:600;color:#646970;text-transform:uppercase;letter-spacing:.04em}");
+    append_line(&sb, ".schema-editor{border:1px solid #dcdcde;border-radius:3px;padding:10px;background:#f6f7f7}");
+    append_line(&sb, ".schema-row{display:grid;grid-template-columns:minmax(140px,1fr) 130px 90px auto;gap:8px;align-items:center;margin-bottom:6px}");
+    append_line(&sb, ".schema-row-head{font-size:11px;font-weight:600;color:#646970;text-transform:uppercase;letter-spacing:.04em}");
+    append_line(&sb, ".schema-rows{margin-bottom:8px}");
+    append_line(&sb, ".schema-delete{display:flex;align-items:center;gap:4px;font-size:12px;color:#646970}");
+    append_line(&sb, ".record-card{border:1px solid #dcdcde;border-radius:3px;padding:12px;margin-bottom:12px;background:#fff}");
+    append_line(&sb, ".record-card-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;padding-bottom:8px;border-bottom:1px solid #f0f0f1}");
+    append_line(&sb, ".record-id{font-weight:600;font-size:12px;color:#1d2327;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}");
+    append_line(&sb, ".record-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:10px;margin-bottom:10px}");
+    append_line(&sb, ".record-field{display:flex;flex-direction:column;gap:4px}");
+    append_line(&sb, ".record-field input,.record-field select,.record-field textarea,.url-field-row input{width:100%}");
+    append_line(&sb, ".url-field-row{display:flex;gap:6px;align-items:center;width:100%}");
+    append_line(&sb, ".url-field-row input{flex:1;min-width:0}");
+    append_line(&sb, ".url-picker-search-form{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}");
+    append_line(&sb, ".url-picker-server-list{display:flex;flex-direction:column;gap:6px}");
+    append_line(&sb, ".url-picker-server-option{display:flex;flex-direction:column;gap:2px;padding:8px 10px;border:1px solid #dcdcde;border-radius:3px;background:#fff}");
+    append_line(&sb, ".url-picker-server-option:hover{border-color:#2271b1;background:#f0f6fc}");
+    append_line(&sb, ".url-picker-option-main{font-weight:600;color:#1d2327}");
+    append_line(&sb, ".url-picker-option-url{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;color:#2271b1}");
+    append_line(&sb, ".url-picker-option-detail{font-size:11px;color:#646970}");
+    append_line(&sb, ".url-picker-modal{position:fixed;inset:0;background:rgba(29,35,39,.55);z-index:1000;display:flex;align-items:center;justify-content:center;padding:20px}");
+    append_line(&sb, ".url-picker-dialog{background:#fff;border-radius:4px;box-shadow:0 16px 40px rgba(0,0,0,.35);width:min(680px,100%);max-height:85vh;display:flex;flex-direction:column;overflow:hidden}");
+    append_line(&sb, ".url-picker-dialog-head{display:flex;align-items:center;justify-content:space-between;padding:12px 14px;border-bottom:1px solid #f0f0f1}");
+    append_line(&sb, ".url-picker-dialog-title{font-size:14px;font-weight:600}");
+    append_line(&sb, ".url-picker-dialog-controls{display:flex;gap:6px;flex-wrap:wrap;padding:10px 14px;border-bottom:1px solid #f0f0f1}");
+    append_line(&sb, ".url-picker-dialog-controls input{flex:1;min-width:160px}");
+    append_line(&sb, ".url-picker-dialog-list{overflow-y:auto;padding:8px 14px;display:flex;flex-direction:column;gap:6px}");
+    append_line(&sb, ".url-picker-modal-option{display:flex;flex-direction:column;gap:2px;text-align:left;padding:8px 10px;border:1px solid #dcdcde;border-radius:3px;background:#fff;cursor:pointer;font-family:inherit}");
+    append_line(&sb, ".url-picker-modal-option:hover{border-color:#2271b1;background:#f0f6fc}");
+    append_line(&sb, ".url-picker-status{font-size:12px;color:#646970;padding:4px 0}");
+    append_line(&sb, "@media (max-width:900px){.wp-body{flex-direction:column}.wp-sidebar{position:static;height:auto;overflow:visible;width:100%;display:flex;flex-wrap:wrap;padding:0}.wp-menu-item{border-left:none;border-bottom:3px solid transparent;padding:8px 12px}.editor-layout,.doc-layout{grid-template-columns:1fr}.doc-toc{position:static}.nav-row-grid{grid-template-columns:1fr 1fr}.is-sidebar-collapsed .wp-sidebar{width:100%;flex-direction:row}.is-sidebar-collapsed .wp-menu-item{padding:8px 12px}.is-sidebar-collapsed .wp-menu-label{display:none}}");
+    append_line(&sb, "@media (max-width:1120px){.wp-dashboard .dashboard-grid{column-count:2}}");
+    append_line(&sb, "@media (max-width:680px){.wp-dashboard .dashboard-grid{column-count:1}.wp-dashboard .stat-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}");
     return to_string(&sb);
 }
 
@@ -181,17 +254,21 @@ std::web::Widget sidebar_menu(std::string active) {
     return std::web::Nav{
         classes: ["wp-sidebar"],
         children: [
-            sidebar_item(active, "composer", "/", "✦", "Canvas Studio"),
-            sidebar_item(active, "dashboard", "/dashboard", "▦", "Dashboard"),
+            sidebar_item(active, "dashboard", "/", "▦", "Dashboard"),
+            sidebar_item(active, "composer", "/composer", "✦", "Canvas Studio"),
             sidebar_item(active, "posts", "/posts", "✎", "Articles"),
             sidebar_item(active, "pages", "/pages", "▤", "Pages"),
-            sidebar_item(active, "assets", "/assets", "◈", "Assets (CSS & JS)"),
-            sidebar_item(active, "media", "/media", "▣", "Uploads"),
+            sidebar_item(active, "collections", "/collections", "⊞", "Data Collections"),
+            sidebar_item(active, "navigation", "/navigation", "☰", "Nav & Footer"),
             sidebar_item(active, "blocks", "/blocks", "◧", "Components"),
             sidebar_item(active, "partials", "/partials", "❐", "Partials"),
             sidebar_item(active, "layouts", "/layouts", "◫", "Layouts"),
+            sidebar_item(active, "assets", "/assets", "◈", "Assets (CSS & JS)"),
+            sidebar_item(active, "media", "/media", "▣", "Uploads"),
+            sidebar_item(active, "changes", "/changes", "↻", "Changes"),
             sidebar_item(active, "settings", "/settings", "⚙", "Config (TOML)"),
-            sidebar_item(active, "tools", "/tools", "⇩", "Build (public/)")
+            sidebar_item(active, "tools", "/tools", "⇩", "Build (public/)"),
+            sidebar_item(active, "docs", "/docs", "?", "Docs")
         ]
     };
 }
@@ -234,12 +311,17 @@ std::web::Widget admin_topbar(SiteSnapshot snap) {
         initial = std::string::to_upper(snap.admin_user[0..1]);
     }
     std::web::Widget brand_dropdown = topbar_dropdown("wp-brand", "/", "UIComposer", "", [
-        topbar_dropdown_item("/", "Canvas Studio", ""),
-        topbar_dropdown_item("/dashboard", "Dashboard", ""),
+        topbar_dropdown_item("/", "Dashboard", ""),
+        topbar_dropdown_item("/composer", "Canvas Studio", ""),
+        topbar_dropdown_sep(),
+        topbar_dropdown_item("/collections", "Data Collections", ""),
+        topbar_dropdown_item("/navigation", "Nav & Footer", ""),
+        topbar_dropdown_item("/changes", "Changes Log", ""),
         topbar_dropdown_sep(),
         topbar_dropdown_item("/assets", "Assets (CSS & JS)", ""),
         topbar_dropdown_item("/settings", "Config (uicomposer.toml)", ""),
         topbar_dropdown_item("/tools", "Build (public/)", ""),
+        topbar_dropdown_item("/docs", "Documentation", ""),
         topbar_dropdown_sep(),
         topbar_dropdown_item("/about", "About UIComposer", ""),
         topbar_dropdown_item("/health", "Health Check", ""),
@@ -355,6 +437,153 @@ std::string admin_scripts(SiteSnapshot snap) {
     append_line(&sb, "      }");
     append_line(&sb, "    });");
     append_line(&sb, "  });");
+    append_line(&sb, "  var schemaEditors=document.querySelectorAll('[data-schema-editor]');");
+    append_line(&sb, "  schemaEditors.forEach(function(editor){");
+    append_line(&sb, "    var rows=editor.querySelector('[data-schema-rows]');");
+    append_line(&sb, "    var tplWrap=editor.querySelector('[data-schema-row-template]');");
+    append_line(&sb, "    var countInput=editor.querySelector('[data-schema-count]');");
+    append_line(&sb, "    var addBtn=editor.querySelector('[data-schema-add]');");
+    append_line(&sb, "    if(!rows||!tplWrap){return;}");
+    append_line(&sb, "    function updateSchemaCount(){");
+    append_line(&sb, "      if(countInput){countInput.value=String(rows.querySelectorAll('[data-schema-row]').length);}");
+    append_line(&sb, "    }");
+    append_line(&sb, "    rows.addEventListener('click',function(ev){");
+    append_line(&sb, "      var t=ev.target;");
+    append_line(&sb, "      if(!t||!t.closest){return;}");
+    append_line(&sb, "      var rm=t.closest('[data-schema-remove]');");
+    append_line(&sb, "      if(rm){");
+    append_line(&sb, "        ev.preventDefault();");
+    append_line(&sb, "        var row=rm.closest('[data-schema-row]');");
+    append_line(&sb, "        if(row&&row.parentNode===rows){");
+    append_line(&sb, "          var del=row.querySelector('input[type=\"checkbox\"][name^=\"field_delete_\"]');");
+    append_line(&sb, "          if(del){del.checked=true;}");
+    append_line(&sb, "          row.style.display='none';");
+    append_line(&sb, "        }");
+    append_line(&sb, "        updateSchemaCount();");
+    append_line(&sb, "      }");
+    append_line(&sb, "    });");
+    append_line(&sb, "    if(addBtn){addBtn.addEventListener('click',function(ev){");
+    append_line(&sb, "      ev.preventDefault();");
+    append_line(&sb, "      var next=parseInt(editor.getAttribute('data-next-index')||'0',10);");
+    append_line(&sb, "      if(isNaN(next)){next=rows.querySelectorAll('[data-schema-row]').length;}");
+    append_line(&sb, "      editor.setAttribute('data-next-index',String(next+1));");
+    append_line(&sb, "      var tmplRow=tplWrap.querySelector('[data-schema-row]');");
+    append_line(&sb, "      if(!tmplRow){return;}");
+    append_line(&sb, "      var clone=tmplRow.cloneNode(true);");
+    append_line(&sb, "      var els=clone.querySelectorAll('*');");
+    append_line(&sb, "      for(var i=0;i<els.length;i+=1){");
+    append_line(&sb, "        var el=els[i];");
+    append_line(&sb, "        for(var a=0;a<el.attributes.length;a+=1){");
+    append_line(&sb, "          var at=el.attributes[a];");
+    append_line(&sb, "          if(at.value.indexOf('__INDEX__')>=0){el.setAttribute(at.name,at.value.split('__INDEX__').join(String(next)));}");
+    append_line(&sb, "        }");
+    append_line(&sb, "      }");
+    append_line(&sb, "      rows.appendChild(clone);");
+    append_line(&sb, "      updateSchemaCount();");
+    append_line(&sb, "    });}");
+    append_line(&sb, "    updateSchemaCount();");
+    append_line(&sb, "  });");
+    append_line(&sb, "  var pickerModal=null;");
+    append_line(&sb, "  var pickerTarget=null;");
+    append_line(&sb, "  function closePicker(){if(pickerModal&&pickerModal.parentNode){pickerModal.parentNode.removeChild(pickerModal);}pickerModal=null;pickerTarget=null;}");
+    append_line(&sb, "  function openPicker(target){");
+    append_line(&sb, "    closePicker();");
+    append_line(&sb, "    pickerTarget=target;");
+    append_line(&sb, "    var modal=document.createElement('div');");
+    append_line(&sb, "    modal.className='url-picker-modal';");
+    append_line(&sb, "    modal.setAttribute('role','dialog');");
+    append_line(&sb, "    modal.setAttribute('aria-modal','true');");
+    append_line(&sb, "    var dialog=document.createElement('div');");
+    append_line(&sb, "    dialog.className='url-picker-dialog';");
+    append_line(&sb, "    var head=document.createElement('div');");
+    append_line(&sb, "    head.className='url-picker-dialog-head';");
+    append_line(&sb, "    var title=document.createElement('div');");
+    append_line(&sb, "    title.className='url-picker-dialog-title';");
+    append_line(&sb, "    title.textContent='Pick a URL';");
+    append_line(&sb, "    var closeBtn=document.createElement('button');");
+    append_line(&sb, "    closeBtn.type='button';");
+    append_line(&sb, "    closeBtn.className='button button-small';");
+    append_line(&sb, "    closeBtn.textContent='Close';");
+    append_line(&sb, "    closeBtn.addEventListener('click',closePicker);");
+    append_line(&sb, "    head.appendChild(title);");
+    append_line(&sb, "    head.appendChild(closeBtn);");
+    append_line(&sb, "    var controls=document.createElement('div');");
+    append_line(&sb, "    controls.className='url-picker-dialog-controls';");
+    append_line(&sb, "    var search=document.createElement('input');");
+    append_line(&sb, "    search.type='search';");
+    append_line(&sb, "    search.placeholder='Search pages, posts, media, collection links...';");
+    append_line(&sb, "    search.setAttribute('aria-label','Search URLs');");
+    append_line(&sb, "    var select=document.createElement('select');");
+    append_line(&sb, "    select.setAttribute('aria-label','URL source');");
+    append_line(&sb, "    var sources=[['all','All sources'],['pages','Pages'],['posts','Posts'],['media','Media'],['collections','Collection links']];");
+    append_line(&sb, "    for(var si=0;si<sources.length;si+=1){var opt=document.createElement('option');opt.value=sources[si][0];opt.textContent=sources[si][1];select.appendChild(opt);}");
+    append_line(&sb, "    controls.appendChild(search);");
+    append_line(&sb, "    controls.appendChild(select);");
+    append_line(&sb, "    var status=document.createElement('div');");
+    append_line(&sb, "    status.className='url-picker-status';");
+    append_line(&sb, "    status.textContent='Loading...';");
+    append_line(&sb, "    var list=document.createElement('div');");
+    append_line(&sb, "    list.className='url-picker-dialog-list';");
+    append_line(&sb, "    dialog.appendChild(head);");
+    append_line(&sb, "    dialog.appendChild(controls);");
+    append_line(&sb, "    dialog.appendChild(status);");
+    append_line(&sb, "    dialog.appendChild(list);");
+    append_line(&sb, "    modal.appendChild(dialog);");
+    append_line(&sb, "    modal.addEventListener('click',function(ev){if(ev.target===modal){closePicker();}});");
+    append_line(&sb, "    modal.addEventListener('keydown',function(ev){if(ev.key==='Escape'){closePicker();}});");
+    append_line(&sb, "    document.body.appendChild(modal);");
+    append_line(&sb, "    pickerModal=modal;");
+    append_line(&sb, "    var timer=null;");
+    append_line(&sb, "    var seq=0;");
+    append_line(&sb, "    function refreshPicker(){");
+    append_line(&sb, "      seq+=1;");
+    append_line(&sb, "      var mySeq=seq;");
+    append_line(&sb, "      status.textContent='Loading...';");
+    append_line(&sb, "      list.innerHTML='';");
+    append_line(&sb, "      fetch('/api/url-picker?q='+encodeURIComponent(search.value||'')+'&source='+encodeURIComponent(select.value||'all')).then(function(r){return r.json();}).then(function(data){");
+    append_line(&sb, "        if(mySeq!==seq||!pickerModal){return;}");
+    append_line(&sb, "        var opts=data.options||[];");
+    append_line(&sb, "        status.textContent=String(opts.length)+' URL'+(opts.length===1?'':'s')+' found';");
+    append_line(&sb, "        for(var oi=0;oi<opts.length;oi+=1){");
+    append_line(&sb, "          (function(o){");
+    append_line(&sb, "            var b=document.createElement('button');");
+    append_line(&sb, "            b.type='button';");
+    append_line(&sb, "            b.className='url-picker-modal-option';");
+    append_line(&sb, "            var main=document.createElement('span');");
+    append_line(&sb, "            main.className='url-picker-option-main';");
+    append_line(&sb, "            main.textContent=o.label||o.url||'';");
+    append_line(&sb, "            var urlEl=document.createElement('span');");
+    append_line(&sb, "            urlEl.className='url-picker-option-url';");
+    append_line(&sb, "            urlEl.textContent=o.url||'';");
+    append_line(&sb, "            var detail=document.createElement('span');");
+    append_line(&sb, "            detail.className='url-picker-option-detail';");
+    append_line(&sb, "            detail.textContent=(o.source||'')+(o.detail?' - '+o.detail:'');");
+    append_line(&sb, "            b.appendChild(main);");
+    append_line(&sb, "            b.appendChild(urlEl);");
+    append_line(&sb, "            b.appendChild(detail);");
+    append_line(&sb, "            b.addEventListener('click',function(){var target=pickerTarget;closePicker();if(target){target.value=o.url||'';target.dispatchEvent(new Event('input',{bubbles:true}));target.focus();}});");
+    append_line(&sb, "            list.appendChild(b);");
+    append_line(&sb, "          })(opts[oi]);");
+    append_line(&sb, "        }");
+    append_line(&sb, "        if(opts.length===0){var empty=document.createElement('div');empty.className='url-picker-status';empty.textContent='No matching URLs found.';list.appendChild(empty);}");
+    append_line(&sb, "      }).catch(function(){if(mySeq!==seq){return;}status.textContent='Could not load URLs.';});");
+    append_line(&sb, "    }");
+    append_line(&sb, "    search.addEventListener('input',function(){if(timer){clearTimeout(timer);}timer=setTimeout(refreshPicker,180);});");
+    append_line(&sb, "    select.addEventListener('change',refreshPicker);");
+    append_line(&sb, "    refreshPicker();");
+    append_line(&sb, "    setTimeout(function(){search.focus();},0);");
+    append_line(&sb, "  }");
+    append_line(&sb, "  document.addEventListener('click',function(ev){");
+    append_line(&sb, "    var t=ev.target;");
+    append_line(&sb, "    if(!t||!t.closest){return;}");
+    append_line(&sb, "    var link=t.closest('[data-url-picker-link]');");
+    append_line(&sb, "    if(!link){return;}");
+    append_line(&sb, "    ev.preventDefault();");
+    append_line(&sb, "    var inputId=link.getAttribute('data-picker-input')||'';");
+    append_line(&sb, "    var target=document.getElementById(inputId);");
+    append_line(&sb, "    if(!target){window.location.href=link.href;return;}");
+    append_line(&sb, "    openPicker(target);");
+    append_line(&sb, "  });");
     append_line(&sb, "})();");
     append_line(&sb, "</script>");
     return to_string(&sb);
@@ -366,6 +595,10 @@ std::web::Widget admin_document(
     std::string active,
     std::web::Widget content
 ) {
+    std::string content_cls = "wp-content";
+    if (active == "dashboard") {
+        content_cls = "wp-content wp-dashboard";
+    }
     std::web::Widget page = std::web::Div{
         children: [
             admin_topbar(snap),
@@ -374,7 +607,7 @@ std::web::Widget admin_document(
                 children: [
                     sidebar_menu(active),
                     std::web::Main{
-                        classes: ["wp-content"],
+                        classes: [content_cls],
                         children: [
                             content,
                             std::web::Div{
@@ -424,6 +657,13 @@ Notice notice_from_req(std::network::Request req) {
     if (msg == "layout-saved") { return Notice{kind: "success", text: "Layout saved under layouts/."}; }
     if (msg == "layout-deleted") { return Notice{kind: "success", text: "Layout deleted from disk."}; }
     if (msg == "layout-activated") { return Notice{kind: "success", text: "Default layout updated in uicomposer.toml."}; }
+    if (msg == "collection-saved") { return Notice{kind: "success", text: "Data collection saved to data/*.json."}; }
+    if (msg == "collection-deleted") { return Notice{kind: "success", text: "Data collection removed from data/."}; }
+    if (msg == "record-saved") { return Notice{kind: "success", text: "Collection record saved to data/*.json and site rebuilt."}; }
+    if (msg == "record-deleted") { return Notice{kind: "success", text: "Collection record deleted and site rebuilt."}; }
+    if (msg == "nav-saved") { return Notice{kind: "success", text: "Navigation and footer updated in data/ and layouts/partials/."}; }
+    if (msg == "changes-cleared") { return Notice{kind: "success", text: "Centralized changes log cleared."}; }
+    if (msg == "starters-installed") { return Notice{kind: "success", text: "Starter header/footer partials, pager/next-prev/breadcrumb components, and navigation/footer collections installed."}; }
     if (msg == "missing-name") { return Notice{kind: "error", text: "A template name or filename is required before saving."}; }
     if (msg == "missing-template") { return Notice{kind: "error", text: "The template body cannot be empty."}; }
     if (msg == "exported") { return Notice{kind: "success", text: "Static site built to public/ successfully."}; }
