@@ -36,8 +36,8 @@ std::network::Method std::network::parse_method(std::string m) {
         case "DELETE" -> std::network::Method::Delete;
         case "PATCH" -> std::network::Method::Patch;
         case "HEAD" -> std::network::Method::Head;
-        case "OPTIONS" -> :network::Method::Options;
-        default std::network::Method::Any;
+        case "OPTIONS" -> std::network::Method::Options;
+        default -> std::network::Method::Any;
     }
 }
 
