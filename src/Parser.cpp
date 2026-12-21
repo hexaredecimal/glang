@@ -1660,6 +1660,49 @@ ExprPtr Parser::parsePostfix() {
         error(loc, "Expected field, method name, or tuple index after '.'");
       }
       expr = std::make_shared<MemberAccessExprAST>(loc, expr, mName, false);
+      // Support generic standalone/static UFCS calls: obj.fn<T>(...) and obj.fn::<T>(...)
+      if (check(TokenKind::Less) ||
+          (check(TokenKind::DoubleColon) && peekNext().kind == TokenKind::Less)) {
+        size_t savedPos = m_current;
+        size_t savedErrCount = m_errors.size();
+        match(TokenKind::DoubleColon);
+        if (match(TokenKind::Less)) {
+          std::vector<TypeASTPtr> tArgs;
+          bool validGen = true;
+          while (!isAtEnd() && !check(TokenKind::Greater)) {
+            size_t beforeArg = m_errors.size();
+            auto t = parseTemplateArgument();
+            if (t && m_errors.size() == beforeArg) {
+              tArgs.push_back(t);
+            } else {
+              validGen = false;
+              break;
+            }
+            if (!match(TokenKind::Comma)) break;
+          }
+          if (validGen && !tArgs.empty() && match(TokenKind::Greater) &&
+              check(TokenKind::LParen)) {
+            advance();  // consume '('
+            std::vector<ExprPtr> args;
+            while (!isAtEnd() && !check(TokenKind::RParen)) {
+              args.push_back(parseExpression());
+              if (match(TokenKind::DotDotDot)) {
+                error(previous().loc,
+                      "Argument spreading is not supported; variadic arguments are packed into a slice");
+              }
+              if (!match(TokenKind::Comma)) break;
+            }
+            consume(TokenKind::RParen, "Expected ')' after call arguments");
+            expr = std::make_shared<CallExprAST>(loc, expr, tArgs, args);
+          } else {
+            m_current = savedPos;
+            if (m_errors.size() > savedErrCount) m_errors.resize(savedErrCount);
+          }
+        } else {
+          m_current = savedPos;
+          if (m_errors.size() > savedErrCount) m_errors.resize(savedErrCount);
+        }
+      }
     } else if (!m_inSwitchPattern && check(TokenKind::Arrow) &&
                peekNext().kind == TokenKind::Identifier) {
       advance();  // consume ->
@@ -1667,6 +1710,48 @@ ExprPtr Parser::parsePostfix() {
                                 "Expected field or method name after '->'");
       expr = std::make_shared<MemberAccessExprAST>(loc, expr, memberTok.lexeme,
                                                    true);
+      if (check(TokenKind::Less) ||
+          (check(TokenKind::DoubleColon) && peekNext().kind == TokenKind::Less)) {
+        size_t savedPos = m_current;
+        size_t savedErrCount = m_errors.size();
+        match(TokenKind::DoubleColon);
+        if (match(TokenKind::Less)) {
+          std::vector<TypeASTPtr> tArgs;
+          bool validGen = true;
+          while (!isAtEnd() && !check(TokenKind::Greater)) {
+            size_t beforeArg = m_errors.size();
+            auto t = parseTemplateArgument();
+            if (t && m_errors.size() == beforeArg) {
+              tArgs.push_back(t);
+            } else {
+              validGen = false;
+              break;
+            }
+            if (!match(TokenKind::Comma)) break;
+          }
+          if (validGen && !tArgs.empty() && match(TokenKind::Greater) &&
+              check(TokenKind::LParen)) {
+            advance();  // consume '('
+            std::vector<ExprPtr> args;
+            while (!isAtEnd() && !check(TokenKind::RParen)) {
+              args.push_back(parseExpression());
+              if (match(TokenKind::DotDotDot)) {
+                error(previous().loc,
+                      "Argument spreading is not supported; variadic arguments are packed into a slice");
+              }
+              if (!match(TokenKind::Comma)) break;
+            }
+            consume(TokenKind::RParen, "Expected ')' after call arguments");
+            expr = std::make_shared<CallExprAST>(loc, expr, tArgs, args);
+          } else {
+            m_current = savedPos;
+            if (m_errors.size() > savedErrCount) m_errors.resize(savedErrCount);
+          }
+        } else {
+          m_current = savedPos;
+          if (m_errors.size() > savedErrCount) m_errors.resize(savedErrCount);
+        }
+      }
     } else if (match(TokenKind::PlusPlus)) {
       expr = std::make_shared<PostfixUnaryExprAST>(loc, "++", expr);
     } else if (match(TokenKind::MinusMinus)) {
@@ -2377,11 +2462,42 @@ ExprPtr Parser::parseSwitchExpression() {
   consume(TokenKind::LBrace, "Expected '{' to start switch body");
   std::vector<SwitchCase> cases;
 
+  auto parseBranchBody = [&]() -> ExprPtr {
+    if (check(TokenKind::KwReturn)) {
+      Location rLoc = advance().loc;
+      ExprPtr val = nullptr;
+      if (!check(TokenKind::Semicolon) && !check(TokenKind::KwCase) &&
+          !check(TokenKind::KwDefault) && !check(TokenKind::RBrace)) {
+        val = parseExpression();
+      }
+      match(TokenKind::Semicolon);
+      StmtPtr retStmt = std::make_shared<ReturnStmtAST>(rLoc, val);
+      return std::make_shared<BlockExprAST>(
+          rLoc, std::vector<StmtPtr>{retStmt}, nullptr);
+    }
+    if (check(TokenKind::KwBreak)) {
+      Location bLoc = advance().loc;
+      match(TokenKind::Semicolon);
+      StmtPtr brkStmt = std::make_shared<BreakStmtAST>(bLoc);
+      return std::make_shared<BlockExprAST>(
+          bLoc, std::vector<StmtPtr>{brkStmt}, nullptr);
+    }
+    if (check(TokenKind::KwContinue)) {
+      Location cLoc = advance().loc;
+      match(TokenKind::Semicolon);
+      StmtPtr contStmt = std::make_shared<ContinueStmtAST>(cLoc);
+      return std::make_shared<BlockExprAST>(
+          cLoc, std::vector<StmtPtr>{contStmt}, nullptr);
+    }
+    ExprPtr caseBody = parseExpression();
+    match(TokenKind::Semicolon);
+    return caseBody;
+  };
+
   while (!isAtEnd() && !check(TokenKind::RBrace)) {
     if (match(TokenKind::KwDefault)) {
       consume(TokenKind::Arrow, "Expected '->' after 'default'");
-      ExprPtr caseBody = parseExpression();
-      match(TokenKind::Semicolon);
+      ExprPtr caseBody = parseBranchBody();
       SwitchCase sc;
       sc.body = caseBody;
       cases.push_back(std::move(sc));
@@ -2393,8 +2509,7 @@ ExprPtr Parser::parseSwitchExpression() {
       m_inSwitchPattern = savedInSwitch;
 
       consume(TokenKind::Arrow, "Expected '->' after case pattern");
-      ExprPtr caseBody = parseExpression();
-      match(TokenKind::Semicolon);
+      ExprPtr caseBody = parseBranchBody();
 
       SwitchCase sc;
       sc.patternAst = pat;

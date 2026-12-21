@@ -114,6 +114,11 @@ public:
                       const SymbolTable& symTable,
                       const std::vector<DeclPtr>& originalDecls = {});
 
+    SymbolQueryEngine(std::shared_ptr<ProgramAST> program,
+                      std::vector<Token>&& tokens,
+                      SymbolTable&& symTable,
+                      std::vector<DeclPtr>&& originalDecls = {});
+
     // Exact, deterministic symbol lookup at cursor (for Hover & Go-To-Definition)
     SymbolQueryResult resolveAt(const std::string& file, int line, int column) const;
 
@@ -241,7 +246,9 @@ private:
     const SymbolEntry* lookupSymbolByNameLoc(const Location& loc, const std::string& name) const;
     std::vector<const SymbolEntry*> lookupFunctionEntries(const std::string& name, const std::string& ownerType = "") const;
 
-    TypePtr evaluateTokenRangeType(int startTok, int endTok, int line, int column) const;
+    TypePtr evaluateTokenRangeType(int startTok, int endTok, int line, int column,
+                                   const std::vector<Token>* tokensOverride = nullptr,
+                                   const std::vector<int>* closeOverride = nullptr) const;
     TypePtr resolveReceiverTypeAt(int startTok, int endTok, int line, int column) const;
     TypePtr resolveFieldOrMethodResultType(TypePtr recvType, const std::string& memberName, bool isCall, int argCount, const std::vector<TypePtr>& argTypes) const;
     TypePtr resolveTypeAstFallback(const TypeASTPtr& ast) const;

@@ -5,6 +5,7 @@
 #include "Type.hpp"
 #include "SymbolTable.hpp"
 #include "CompilerError.hpp"
+#include "ModuleResolver.hpp"
 #include <vector>
 #include <string>
 #include <set>
@@ -29,6 +30,7 @@ public:
     TypeChecker();
 
     void registerModuleSource(const std::string& moduleName, const std::string& sourceCode);
+    void setModuleResolver(const ModuleResolver* resolver) { m_moduleResolver = resolver; }
 
     TypeCheckResult check(std::shared_ptr<ProgramAST> program);
 
@@ -38,6 +40,7 @@ public:
     bool hasErrors() const { return !m_result.errors.empty(); }
     bool hasWarnings() const { return !m_result.warnings.empty(); }
     const SymbolTable& symbolTable() const { return m_symbolTable; }
+    SymbolTable takeSymbolTable() { return std::move(m_symbolTable); }
 
 private:
     void error(const Location& loc, const std::string& msg, const std::string& token = "");
@@ -272,6 +275,8 @@ private:
     int m_instantiationDepth{0};
 
     // Note:  Virtual modules & import tracking
+    const ModuleResolver* m_moduleResolver{nullptr};
+    std::map<std::string, std::string> m_modulePaths;
     std::map<std::string, std::string> m_virtualModuleSources;
     std::set<std::string> m_activeImports;
     std::vector<std::string> m_importStack;

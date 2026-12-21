@@ -980,8 +980,235 @@ std::string GoCodeGen::emitPatternCheck(const PatternPtr& pat,
   return emitInner(valExpr, valType, false, false);
 }
 
+static bool switchBranchHasDivergence(ExprPtr expr) {
+  if (!expr) return false;
+  if (auto body = std::dynamic_pointer_cast<BlockExprAST>(expr)) {
+    if (!body->yieldExpr && !body->statements.empty()) {
+      const auto& last = body->statements.back();
+      if (std::dynamic_pointer_cast<ReturnStmtAST>(last) ||
+          std::dynamic_pointer_cast<BreakStmtAST>(last) ||
+          std::dynamic_pointer_cast<ContinueStmtAST>(last)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (auto nested = std::dynamic_pointer_cast<SwitchExprAST>(expr)) {
+    for (const auto& c : nested->cases) {
+      if (switchBranchHasDivergence(c.body)) return true;
+    }
+  }
+  return false;
+}
+
+static bool isSimpleSwitchCase(const SwitchCase& item) {
+  if (!item.patternAst) {
+    return item.pattern != nullptr && item.bindingName.empty() && !item.patternType;
+  }
+  const auto& p = item.patternAst;
+  if (p->derefPointer || p->unwrapUnion || p->unwrapAny) return false;
+  return p->kind == PatternKind::Value || p->kind == PatternKind::Range;
+}
+
+std::string GoCodeGen::emitSwitchStatement(
+    std::shared_ptr<SwitchExprAST> value,
+    const std::string& targetVar,
+    TypePtr targetType,
+    bool isReturn,
+    int level) {
+  const std::string pad = indent(level);
+  const std::string innerPad = indent(level + 1);
+  const std::string switchTarget = "_glang_target_" + std::to_string(m_tempId++);
+  const TypePtr exprTargetType =
+      value->targetExpr ? value->targetExpr->inferredType : nullptr;
+  const TypePtr effectiveType =
+      isReturn ? (m_currentReturnType ? m_currentReturnType : value->inferredType)
+               : (targetType ? targetType : value->inferredType);
+  const bool discardValue = !isReturn && targetVar.empty();
+
+  auto emitBranch = [&](ExprPtr bodyExpr, int branchLevel) -> std::string {
+    const std::string bPad = indent(branchLevel);
+    if (!bodyExpr) return "";
+    if (auto nestedSw = std::dynamic_pointer_cast<SwitchExprAST>(bodyExpr)) {
+      return emitSwitchStatement(nestedSw, targetVar, effectiveType, isReturn,
+                                 branchLevel);
+    }
+    if (auto body = std::dynamic_pointer_cast<BlockExprAST>(bodyExpr)) {
+      std::ostringstream bOut;
+      for (const auto& stmtNode : body->statements) {
+        bOut << statement(stmtNode, branchLevel);
+      }
+      if (body->yieldExpr) {
+        if (auto yieldSw =
+                std::dynamic_pointer_cast<SwitchExprAST>(body->yieldExpr)) {
+          bOut << emitSwitchStatement(yieldSw, targetVar, effectiveType,
+                                      isReturn, branchLevel);
+        } else if (isReturn) {
+          if (effectiveType && !isVoid(effectiveType)) {
+            bOut << bPad << "return " << convert(body->yieldExpr, effectiveType)
+                 << "\n";
+          } else {
+            bOut << bPad << expression(body->yieldExpr) << "\n"
+                 << bPad << "return\n";
+          }
+        } else if (discardValue) {
+          if (isVoid(body->yieldExpr->inferredType)) {
+            bOut << bPad << expression(body->yieldExpr) << "\n";
+          } else {
+            bOut << bPad << "_ = " << expression(body->yieldExpr) << "\n";
+          }
+        } else {
+          bOut << bPad << targetVar << " = "
+               << convert(body->yieldExpr, effectiveType) << "\n";
+        }
+      }
+      return bOut.str();
+    }
+    if (isReturn) {
+      if (effectiveType && !isVoid(effectiveType)) {
+        return bPad + "return " + convert(bodyExpr, effectiveType) + "\n";
+      }
+      return bPad + expression(bodyExpr) + "\n" + bPad + "return\n";
+    }
+    if (discardValue) {
+      if (isVoid(bodyExpr->inferredType)) {
+        return bPad + expression(bodyExpr) + "\n";
+      }
+      return bPad + "_ = " + expression(bodyExpr) + "\n";
+    }
+    return bPad + targetVar + " = " + convert(bodyExpr, effectiveType) + "\n";
+  };
+
+  const SwitchCase* defaultCase = nullptr;
+  std::vector<const SwitchCase*> nonDefaultCases;
+  bool allSimple = true;
+  for (const auto& item : value->cases) {
+    if (!item.patternAst && !item.pattern && !item.patternType) {
+      defaultCase = &item;
+    } else {
+      nonDefaultCases.push_back(&item);
+      if (!isSimpleSwitchCase(item)) allSimple = false;
+    }
+  }
+
+  std::ostringstream out;
+  out << pad << switchTarget << " := " << expression(value->targetExpr) << "\n"
+      << pad << "_ = " << switchTarget << "\n";
+
+  auto emitValueCond = [&](ExprPtr patExpr, TypePtr patType) -> std::string {
+    if (std::dynamic_pointer_cast<NullLiteralExprAST>(patExpr)) {
+      return "(" + switchTarget + ") == nil";
+    }
+    std::string patCode =
+        exprTargetType ? convert(patExpr, exprTargetType) : expression(patExpr);
+    if (needsDeepEquality(exprTargetType) || needsDeepEquality(patType)) {
+      return "reflect.DeepEqual(" + switchTarget + ", " + patCode + ")";
+    }
+    return "(" + switchTarget + ") == (" + patCode + ")";
+  };
+
+  if (allSimple && !nonDefaultCases.empty()) {
+    for (size_t i = 0; i < nonDefaultCases.size(); ++i) {
+      const auto& item = *nonDefaultCases[i];
+      std::string cond;
+      if (item.patternAst && item.patternAst->kind == PatternKind::Range) {
+        std::string startCode =
+            exprTargetType ? convert(item.patternAst->expr, exprTargetType)
+                           : expression(item.patternAst->expr);
+        std::string endCode =
+            exprTargetType ? convert(item.patternAst->rangeEnd, exprTargetType)
+                           : expression(item.patternAst->rangeEnd);
+        cond = "(" + switchTarget + ") >= (" + startCode + ") && (" +
+               switchTarget + ") <= (" + endCode + ")";
+      } else if (item.patternAst && item.patternAst->kind == PatternKind::Value) {
+        cond = emitValueCond(item.patternAst->expr, item.patternAst->resolvedType);
+      } else if (item.rangeEnd) {
+        std::string startCode =
+            exprTargetType ? convert(item.pattern, exprTargetType)
+                           : expression(item.pattern);
+        std::string endCode =
+            exprTargetType ? convert(item.rangeEnd, exprTargetType)
+                           : expression(item.rangeEnd);
+        cond = "(" + switchTarget + ") >= (" + startCode + ") && (" +
+               switchTarget + ") <= (" + endCode + ")";
+      } else {
+        cond = emitValueCond(item.pattern, nullptr);
+      }
+      out << (i == 0 ? pad + "if " : " else if ") << cond << " {\n"
+          << emitBranch(item.body, level + 1) << pad << "}";
+    }
+    if (defaultCase) {
+      out << " else {\n" << emitBranch(defaultCase->body, level + 1) << pad
+          << "}\n";
+    } else {
+      out << "\n";
+      if (isReturn && effectiveType && !isVoid(effectiveType)) {
+        const std::string zeroVar = "_glang_zero_" + std::to_string(m_tempId++);
+        out << pad << "var " << zeroVar << " " << type(effectiveType) << "\n"
+            << pad << "return " << zeroVar << "\n";
+      }
+    }
+    return out.str();
+  }
+
+  if (nonDefaultCases.empty()) {
+    if (defaultCase) {
+      out << emitBranch(defaultCase->body, level);
+    }
+    return out.str();
+  }
+
+  const std::string matchedName = "_glang_matched_" + std::to_string(m_tempId++);
+  out << pad << matchedName << " := false\n";
+  for (const auto* itemPtr : nonDefaultCases) {
+    const auto& item = *itemPtr;
+    std::string onMatch = matchedName + " = true;\n" + emitBranch(item.body, level + 2);
+    out << pad << "if !" << matchedName << " {\n" << innerPad;
+    if (item.patternAst) {
+      out << emitPatternCheck(item.patternAst, switchTarget, exprTargetType,
+                              onMatch);
+    } else if (item.pattern) {
+      if (item.rangeEnd) {
+        std::string startCode =
+            exprTargetType ? convert(item.pattern, exprTargetType)
+                           : expression(item.pattern);
+        std::string endCode =
+            exprTargetType ? convert(item.rangeEnd, exprTargetType)
+                           : expression(item.rangeEnd);
+        out << "if (" << switchTarget << ") >= (" << startCode << ") && ("
+            << switchTarget << ") <= (" << endCode << ") {\n"
+            << innerPad << "  " << onMatch << innerPad << "}";
+      } else {
+        out << "if " << emitValueCond(item.pattern, nullptr) << " {\n"
+            << innerPad << "  " << onMatch << innerPad << "}";
+      }
+    } else {
+      out << onMatch;
+    }
+    out << "\n" << pad << "}\n";
+  }
+  if (defaultCase) {
+    out << pad << "if !" << matchedName << " {\n"
+        << emitBranch(defaultCase->body, level + 1) << pad << "}\n";
+  }
+  if (isReturn && effectiveType && !isVoid(effectiveType)) {
+    const std::string zeroVar = "_glang_zero_" + std::to_string(m_tempId++);
+    out << pad << "var " << zeroVar << " " << type(effectiveType) << "\n"
+        << pad << "return " << zeroVar << "\n";
+  }
+  return out.str();
+}
+
 std::string GoCodeGen::switchExpression(
     std::shared_ptr<SwitchExprAST> value) {
+  for (const auto& item : value->cases) {
+    if (switchBranchHasDivergence(item.body)) {
+      error(value->loc,
+            "switch branch with return/break/continue must be used in a "
+            "variable declaration, assignment, return, or statement");
+      return "/* invalid diverging switch expression */";
+    }
+  }
   const std::string resultName = "_glang_switch_" + std::to_string(m_tempId++);
   const std::string targetName = "_glang_target_" + std::to_string(m_tempId++);
   const std::string matchedName = "_glang_matched_" + std::to_string(m_tempId++);
@@ -1637,12 +1864,19 @@ std::string GoCodeGen::statement(StmtPtr value, int level) {
   if (!value) return "";
   const std::string pad = indent(level);
   if (auto node = std::dynamic_pointer_cast<VarDeclStmtAST>(value)) {
-    std::string result = pad + "var " + identifier(node->name) + " " +
-                         type(node->inferredType);
+    const std::string varId = identifier(node->name);
+    if (auto sw = std::dynamic_pointer_cast<SwitchExprAST>(node->initializer)) {
+      std::string result =
+          pad + "var " + varId + " " + type(node->inferredType) + "\n";
+      result += emitSwitchStatement(sw, varId, node->inferredType, false, level);
+      return result + pad + "_ = " + varId + "\n";
+    }
+    std::string result =
+        pad + "var " + varId + " " + type(node->inferredType);
     if (node->initializer) {
       result += " = " + convert(node->initializer, node->inferredType);
     }
-    return result + "\n" + pad + "_ = " + identifier(node->name) + "\n";
+    return result + "\n" + pad + "_ = " + varId + "\n";
   }
   if (auto node = std::dynamic_pointer_cast<StructuralBindingStmtAST>(value)) {
     TypePtr initType = node->initializer && node->initializer->inferredType
@@ -1708,6 +1942,11 @@ std::string GoCodeGen::statement(StmtPtr value, int level) {
     return result;
   }
   if (auto node = std::dynamic_pointer_cast<ReturnStmtAST>(value)) {
+    if (auto sw = std::dynamic_pointer_cast<SwitchExprAST>(node->value)) {
+      return emitSwitchStatement(
+          sw, "", m_currentReturnType ? m_currentReturnType : sw->inferredType,
+          true, level);
+    }
     if (node->value) {
       return pad + "return " +
              (m_currentReturnType ? convert(node->value, m_currentReturnType)
@@ -1823,6 +2062,21 @@ std::string GoCodeGen::statement(StmtPtr value, int level) {
         result += pad + "}\n";
       }
       return result;
+    }
+    if (auto swExpr = std::dynamic_pointer_cast<SwitchExprAST>(node->expr)) {
+      return emitSwitchStatement(swExpr, "", nullptr, false, level);
+    }
+    if (auto assign = std::dynamic_pointer_cast<AssignExprAST>(node->expr)) {
+      if (assign->op == "=") {
+        if (auto sw = std::dynamic_pointer_cast<SwitchExprAST>(assign->value)) {
+          TypePtr assignType =
+              (assign->target && assign->target->inferredType)
+                  ? assign->target->inferredType
+                  : sw->inferredType;
+          return emitSwitchStatement(sw, expression(assign->target), assignType,
+                                     false, level);
+        }
+      }
     }
     return pad + expression(node->expr) + "\n";
   }

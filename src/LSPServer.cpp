@@ -24,10 +24,12 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <queue>
 #include <sstream>
 #include <string>
 #include <unordered_set>
@@ -54,10 +56,22 @@ static std::string toLowerAscii(std::string s) {
     return s;
 }
 
+static bool containsIgnoreCase(const std::string& haystack, const std::string& needle) {
+    if (needle.empty()) return true;
+    if (needle.size() > haystack.size()) return false;
+    auto it = std::search(
+        haystack.begin(), haystack.end(),
+        needle.begin(), needle.end(),
+        [](char a, char b) {
+            return std::tolower(static_cast<unsigned char>(a)) ==
+                   std::tolower(static_cast<unsigned char>(b));
+        });
+    return it != haystack.end();
+}
+
 static bool hasUriScheme(const std::string& s) {
     size_t colon = s.find(':');
     if (colon == std::string::npos || colon == 0) return false;
-    // Windows drive letter like C:\ or C:/ is NOT a URI scheme
     if (colon == 1 && std::isalpha(static_cast<unsigned char>(s[0]))) return false;
     for (size_t i = 0; i < colon; ++i) {
         unsigned char c = static_cast<unsigned char>(s[i]);
@@ -163,18 +177,23 @@ static bool findAndReadFile(const std::string& requestedPath,
     return false;
 }
 
-// ---------- UTF-8 / UTF-16 Position Helpers ----------
-
-static std::vector<size_t> computeLineStarts(const std::string& text) {
-    std::vector<size_t> starts;
-    starts.push_back(0);
-    for (size_t i = 0; i < text.size(); ++i) {
-        if (text[i] == '\n') {
-            starts.push_back(i + 1);
-        }
-    }
-    return starts;
+static bool isControlKeyword(TokenKind kind) {
+    return kind == TokenKind::KwIf || kind == TokenKind::KwElse ||
+           kind == TokenKind::KwWhile || kind == TokenKind::KwFor ||
+           kind == TokenKind::KwDo || kind == TokenKind::KwSwitch ||
+           kind == TokenKind::KwReturn || kind == TokenKind::KwYield ||
+           kind == TokenKind::KwDefer || kind == TokenKind::KwImport ||
+           kind == TokenKind::KwBreak || kind == TokenKind::KwContinue ||
+           kind == TokenKind::KwCase || kind == TokenKind::KwDefault;
 }
+
+static bool isIdentOrKwName(TokenKind kind) {
+    return kind == TokenKind::Identifier ||
+           (kind >= TokenKind::KwVoid && kind <= TokenKind::KwDouble) ||
+           kind == TokenKind::KwAuto;
+}
+
+// ---------- UTF-8 / UTF-16 Position Helpers (cached lineStarts) ----------
 
 static size_t utf8CodePointByteLen(unsigned char lead) {
     if ((lead & 0x80) == 0) return 1;
@@ -216,10 +235,10 @@ static size_t utf16ColToByteInLine(const std::string& text,
 }
 
 static lsp::Uint byteCol1BasedToUtf16Col0Based(const std::string& text,
+                                               const std::vector<size_t>& starts,
                                                int line1Based,
                                                int byteCol1Based) {
     if (line1Based <= 0 || byteCol1Based <= 1) return 0;
-    auto starts = computeLineStarts(text);
     size_t line0 = static_cast<size_t>(line1Based - 1);
     if (line0 >= starts.size()) {
         return static_cast<lsp::Uint>((std::max)(0, byteCol1Based - 1));
@@ -241,6 +260,7 @@ static lsp::Uint byteCol1BasedToUtf16Col0Based(const std::string& text,
 }
 
 static void lspPosToOneBasedByte(const std::string& text,
+                                 const std::vector<size_t>& starts,
                                  const lsp::Position& pos,
                                  int& outLine1,
                                  int& outCol1) {
@@ -249,7 +269,6 @@ static void lspPosToOneBasedByte(const std::string& text,
         outCol1 = static_cast<int>(pos.character) + 1;
         return;
     }
-    auto starts = computeLineStarts(text);
     size_t line0 = static_cast<size_t>(pos.line);
     if (line0 >= starts.size()) {
         outCol1 = static_cast<int>(pos.character) + 1;
@@ -261,8 +280,9 @@ static void lspPosToOneBasedByte(const std::string& text,
     outCol1 = static_cast<int>(byteOffset) + 1;
 }
 
-static size_t lspPosToByteOffset(const std::string& text, const lsp::Position& pos) {
-    auto starts = computeLineStarts(text);
+static size_t lspPosToByteOffset(const std::string& text,
+                                 const std::vector<size_t>& starts,
+                                 const lsp::Position& pos) {
     if (starts.empty()) return 0;
     size_t line0 = static_cast<size_t>(pos.line);
     if (line0 >= starts.size()) {
@@ -307,7 +327,6 @@ static bool errorBelongsToDocument(const CompilerError& err, const DocumentState
     }
     std::string normErr = DocumentStore::normalizePath(err.filename);
     if (normErr == state.filePath) return true;
-    // Handle relative path vs absolute path if filenames share suffix
     std::error_code ec;
     fs::path ep = fs::path(normErr);
     fs::path sp = fs::path(state.filePath);
@@ -331,7 +350,8 @@ static lsp::Uri makeUriFromStringOrPath(const std::string& uriOrPath) {
 }
 
 static lsp::DocumentSymbol convertDocumentSymbol(const DocumentSymbolInfo& info,
-                                                 const std::string& docText) {
+                                                 const std::string& docText,
+                                                 const std::vector<size_t>& lineStarts) {
     lsp::DocumentSymbol sym;
     sym.name = info.name;
     sym.kind = mapDocumentSymbolKind(info.kind);
@@ -342,11 +362,11 @@ static lsp::DocumentSymbol convertDocumentSymbol(const DocumentSymbolInfo& info,
     lsp::Uint selStartL = static_cast<lsp::Uint>((std::max)(0, info.selLine - 1));
     lsp::Uint selStartC = docText.empty()
                               ? static_cast<lsp::Uint>((std::max)(0, info.selColumn - 1))
-                              : byteCol1BasedToUtf16Col0Based(docText, info.selLine, info.selColumn);
+                              : byteCol1BasedToUtf16Col0Based(docText, lineStarts, info.selLine, info.selColumn);
     lsp::Uint selEndL = static_cast<lsp::Uint>((std::max)(static_cast<int>(selStartL), info.selEndLine - 1));
     lsp::Uint selEndC = docText.empty()
                             ? static_cast<lsp::Uint>((std::max)(static_cast<int>(selStartC) + 1, info.selEndColumn - 1))
-                            : byteCol1BasedToUtf16Col0Based(docText, info.selEndLine, info.selEndColumn);
+                            : byteCol1BasedToUtf16Col0Based(docText, lineStarts, info.selEndLine, info.selEndColumn);
     if (selEndL == selStartL && selEndC <= selStartC) {
         selEndC = selStartC + 1;
     }
@@ -354,13 +374,12 @@ static lsp::DocumentSymbol convertDocumentSymbol(const DocumentSymbolInfo& info,
     lsp::Uint startL = static_cast<lsp::Uint>((std::max)(0, info.line - 1));
     lsp::Uint startC = docText.empty()
                            ? static_cast<lsp::Uint>((std::max)(0, info.column - 1))
-                           : byteCol1BasedToUtf16Col0Based(docText, info.line, info.column);
+                           : byteCol1BasedToUtf16Col0Based(docText, lineStarts, info.line, info.column);
     lsp::Uint endL = static_cast<lsp::Uint>((std::max)(static_cast<int>(startL), info.endLine - 1));
     lsp::Uint endC = docText.empty()
                          ? static_cast<lsp::Uint>((std::max)(static_cast<int>(startC) + 1, info.endColumn - 1))
-                         : byteCol1BasedToUtf16Col0Based(docText, info.endLine, info.endColumn);
+                         : byteCol1BasedToUtf16Col0Based(docText, lineStarts, info.endLine, info.endColumn);
 
-    // Ensure range encloses selectionRange as required by LSP specification
     if (startL > selStartL || (startL == selStartL && startC > selStartC)) {
         startL = selStartL;
         startC = selStartC;
@@ -384,7 +403,7 @@ static lsp::DocumentSymbol convertDocumentSymbol(const DocumentSymbolInfo& info,
         std::vector<lsp::DocumentSymbol> kids;
         kids.reserve(info.children.size());
         for (const auto& child : info.children) {
-            kids.push_back(convertDocumentSymbol(child, docText));
+            kids.push_back(convertDocumentSymbol(child, docText, lineStarts));
         }
         sym.children = std::move(kids);
     }
@@ -392,9 +411,374 @@ static lsp::DocumentSymbol convertDocumentSymbol(const DocumentSymbolInfo& info,
     return sym;
 }
 
+static void collectWorkspaceSymbolsFromDocSymbols(const std::string& canonicalUri,
+                                                  const std::vector<DocumentSymbolInfo>& docSyms,
+                                                  const std::string& containerName,
+                                                  std::vector<WorkspaceSymbolEntry>& out) {
+    for (const auto& info : docSyms) {
+        WorkspaceSymbolEntry entry;
+        entry.name = info.name;
+        entry.kind = info.kind;
+        entry.containerName = containerName;
+        entry.uri = canonicalUri;
+        entry.line = info.selLine > 0 ? info.selLine : info.line;
+        entry.column = info.selColumn > 0 ? info.selColumn : info.column;
+        entry.endLine = info.selEndLine > 0 ? info.selEndLine : entry.line;
+        entry.endColumn = info.selEndColumn > 0 ? info.selEndColumn : (entry.column + 1);
+        out.push_back(std::move(entry));
+
+        if (!info.children.empty()) {
+            std::string nextContainer = containerName.empty()
+                                            ? info.name
+                                            : (containerName + "::" + info.name);
+            collectWorkspaceSymbolsFromDocSymbols(canonicalUri, info.children, nextContainer, out);
+        }
+    }
+}
+
+static void applyContentChanges(std::string& text,
+                                const std::vector<lsp::TextDocumentContentChangeEvent>& changes) {
+    auto startsPtr = DocumentStore::computeLineStarts(text);
+    for (const auto& change : changes) {
+        std::visit(
+            [&](const auto& c) {
+                using T = std::decay_t<decltype(c)>;
+                if constexpr (std::is_same_v<T, lsp::TextDocumentContentChangeWholeDocument>) {
+                    text = c.text;
+                    startsPtr = DocumentStore::computeLineStarts(text);
+                } else if constexpr (std::is_same_v<T, lsp::TextDocumentContentChangePartial>) {
+                    size_t startOff = lspPosToByteOffset(text, *startsPtr, c.range.start);
+                    size_t endOff = lspPosToByteOffset(text, *startsPtr, c.range.end);
+                    if (endOff < startOff) endOff = startOff;
+                    if (startOff > text.size()) startOff = text.size();
+                    if (endOff > text.size()) endOff = text.size();
+                    text.replace(startOff, endOff - startOff, c.text);
+                    startsPtr = DocumentStore::computeLineStarts(text);
+                }
+            },
+            change);
+    }
+}
+
 }  // namespace
 
+// ---------- WorkspaceIndex Implementation ----------
+
+void WorkspaceIndex::replaceDocumentSymbols(const std::string& canonicalUri,
+                                            std::vector<WorkspaceSymbolEntry>&& entries) {
+    entries.shrink_to_fit();
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto it = m_byDoc.find(canonicalUri);
+    if (it != m_byDoc.end()) {
+        if (m_totalSymbols >= it->second.size()) {
+            m_totalSymbols -= it->second.size();
+        } else {
+            m_totalSymbols = 0;
+        }
+        m_totalSymbols += entries.size();
+        it->second = std::move(entries);
+    } else {
+        m_totalSymbols += entries.size();
+        m_byDoc.emplace(canonicalUri, std::move(entries));
+    }
+}
+
+void WorkspaceIndex::removeDocument(const std::string& canonicalUri) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto it = m_byDoc.find(canonicalUri);
+    if (it == m_byDoc.end()) return;
+    if (m_totalSymbols >= it->second.size()) {
+        m_totalSymbols -= it->second.size();
+    } else {
+        m_totalSymbols = 0;
+    }
+    m_byDoc.erase(it);
+}
+
+std::vector<WorkspaceSymbolEntry> WorkspaceIndex::search(const std::string& query,
+                                                         size_t maxResults) const {
+    std::vector<WorkspaceSymbolEntry> results;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (const auto& kv : m_byDoc) {
+        for (const auto& entry : kv.second) {
+            if (query.empty() ||
+                containsIgnoreCase(entry.name, query) ||
+                (!entry.containerName.empty() &&
+                 containsIgnoreCase(entry.containerName + "::" + entry.name, query))) {
+                results.push_back(entry);
+                if (results.size() >= maxResults) {
+                    return results;
+                }
+            }
+        }
+    }
+    return results;
+}
+
+size_t WorkspaceIndex::documentCount() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_byDoc.size();
+}
+
+size_t WorkspaceIndex::symbolCount() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_totalSymbols;
+}
+
 // ---------- DocumentStore Implementation ----------
+
+void DocumentStore::setModuleResolver(std::shared_ptr<const ModuleResolver> resolver) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_moduleResolver = std::move(resolver);
+}
+
+std::shared_ptr<const std::vector<size_t>> DocumentStore::computeLineStarts(const std::string& text) {
+    auto starts = std::make_shared<std::vector<size_t>>();
+    starts->push_back(0);
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '\n') {
+            starts->push_back(i + 1);
+        }
+    }
+    starts->shrink_to_fit();
+    return starts;
+}
+
+DocumentSignature DocumentStore::extractSignature(const std::string& text) {
+    DocumentSignature sig;
+    if (text.empty()) return sig;
+
+    Lexer lexer("", text);
+    std::vector<Token> tokens = lexer.tokenize();
+    const size_t n = tokens.size();
+
+    auto readQualifiedName = [&](size_t& idx, char sep) -> std::string {
+        std::string name;
+        while (idx < n) {
+            const Token& t = tokens[idx];
+            if (sep == '.' && t.kind == TokenKind::Identifier) {
+                if (!name.empty()) name.push_back('.');
+                name += t.lexeme;
+                idx++;
+                if (idx < n && tokens[idx].kind == TokenKind::Dot) {
+                    idx++;
+                    continue;
+                }
+                break;
+            }
+            if (sep == ':' && isIdentOrKwName(t.kind)) {
+                if (!name.empty()) name += "::";
+                name += t.lexeme;
+                idx++;
+                if (idx < n && tokens[idx].kind == TokenKind::DoubleColon) {
+                    idx++;
+                    continue;
+                }
+                break;
+            }
+            break;
+        }
+        return name;
+    };
+
+    int braceDepth = 0;
+    int bracketDepth = 0;
+    bool sawAssign = false;
+    bool sawAttribute = false;
+
+    for (size_t i = 0; i < n; ++i) {
+        const Token& tok = tokens[i];
+        if (tok.kind == TokenKind::EndOfFile) break;
+
+        if (tok.kind == TokenKind::LBrace) {
+            braceDepth++;
+            sawAssign = false;
+            continue;
+        }
+        if (tok.kind == TokenKind::RBrace) {
+            if (braceDepth > 0) braceDepth--;
+            if (braceDepth == 0) {
+                sawAssign = false;
+                sawAttribute = false;
+            }
+            continue;
+        }
+        if (tok.kind == TokenKind::LBracket) {
+            if (braceDepth == 0 && i + 1 < n && tokens[i + 1].kind == TokenKind::LBracket) {
+                sawAttribute = true;
+            }
+            bracketDepth++;
+            continue;
+        }
+        if (tok.kind == TokenKind::RBracket) {
+            if (bracketDepth > 0) bracketDepth--;
+            continue;
+        }
+
+        // Skip function/struct/enum bodies completely for speed.
+        if (braceDepth > 0 || bracketDepth > 0) {
+            continue;
+        }
+
+        if (tok.kind == TokenKind::Semicolon) {
+            sawAssign = false;
+            sawAttribute = false;
+            continue;
+        }
+        if (tok.kind == TokenKind::Assign) {
+            sawAssign = true;
+            continue;
+        }
+
+        // import foo.bar.baz;  or  import foo.bar, baz.qux;
+        if (tok.kind == TokenKind::KwImport) {
+            size_t j = i + 1;
+            std::string modPath = readQualifiedName(j, '.');
+            if (!modPath.empty()) {
+                sig.imports.insert(std::move(modPath));
+            }
+            while (j < n && tokens[j].kind != TokenKind::Semicolon &&
+                   tokens[j].kind != TokenKind::EndOfFile) {
+                if (tokens[j].kind == TokenKind::Comma) {
+                    j++;
+                    if (j < n && tokens[j].kind == TokenKind::Identifier) {
+                        std::string extra = readQualifiedName(j, '.');
+                        if (!extra.empty()) {
+                            sig.imports.insert(std::move(extra));
+                        }
+                        continue;
+                    }
+                }
+                j++;
+            }
+            i = j;
+            sawAssign = false;
+            sawAttribute = false;
+            continue;
+        }
+
+        // struct / union / enum declarations
+        if (tok.kind == TokenKind::KwStruct ||
+            tok.kind == TokenKind::KwUnion ||
+            tok.kind == TokenKind::KwEnum) {
+            size_t j = i + 1;
+            std::string typeName = readQualifiedName(j, ':');
+            if (!typeName.empty()) {
+                sig.structs.insert(std::move(typeName));
+            }
+            sawAssign = false;
+            sawAttribute = false;
+            continue;
+        }
+
+        // Top-level function/method declarations:
+        // <retType> [Scope::]name[<T>](params) { ... }  or  => expr  or  [[extern]] ... ;
+        if (!sawAssign && tok.kind == TokenKind::LParen && i > 0) {
+            // Walk backward to skip optional <T, U> generic param list.
+            size_t nameEnd = i;
+            if (nameEnd > 0 && tokens[nameEnd - 1].kind == TokenKind::Greater) {
+                int gDepth = 1;
+                size_t g = nameEnd - 1;
+                while (g > 0 && gDepth > 0) {
+                    g--;
+                    if (tokens[g].kind == TokenKind::Greater) gDepth++;
+                    else if (tokens[g].kind == TokenKind::Less) gDepth--;
+                }
+                if (gDepth == 0) {
+                    nameEnd = g;
+                }
+            }
+
+            if (nameEnd == 0) continue;
+            // Collect optional Scope::name backward.
+            size_t nameStart = nameEnd;
+            if (tokens[nameEnd - 1].kind == TokenKind::Identifier ||
+                tokens[nameEnd - 1].kind == TokenKind::QuotedOperator) {
+                nameStart = nameEnd - 1;
+                while (nameStart >= 2 &&
+                       tokens[nameStart - 1].kind == TokenKind::DoubleColon &&
+                       isIdentOrKwName(tokens[nameStart - 2].kind)) {
+                    nameStart -= 2;
+                }
+            } else {
+                continue;
+            }
+
+            const Token& firstNameTok = tokens[nameStart];
+            if (isControlKeyword(firstNameTok.kind)) continue;
+
+            // Find matching ')' and count top-level parameters.
+            int pDepth = 1;
+            size_t closeP = i + 1;
+            int arity = 0;
+            bool sawTokenInParam = false;
+            while (closeP < n && pDepth > 0) {
+                TokenKind tk = tokens[closeP].kind;
+                if (tk == TokenKind::LParen || tk == TokenKind::LBracket || tk == TokenKind::LBrace) {
+                    pDepth++;
+                    sawTokenInParam = true;
+                } else if (tk == TokenKind::RParen || tk == TokenKind::RBracket || tk == TokenKind::RBrace) {
+                    pDepth--;
+                    if (pDepth == 0) {
+                        if (sawTokenInParam) arity++;
+                        break;
+                    }
+                } else if (tk == TokenKind::Comma && pDepth == 1) {
+                    if (sawTokenInParam) arity++;
+                    sawTokenInParam = false;
+                } else if (tk != TokenKind::EndOfFile) {
+                    sawTokenInParam = true;
+                }
+                closeP++;
+            }
+            if (pDepth != 0) continue;
+
+            // Confirm this looks like a declaration: followed by '{', '=>', or ';' (when extern/prototype).
+            size_t afterIdx = closeP + 1;
+            if (afterIdx >= n) continue;
+            TokenKind afterKind = tokens[afterIdx].kind;
+            const bool isFuncDecl =
+                afterKind == TokenKind::LBrace ||
+                afterKind == TokenKind::FatArrow ||
+                (afterKind == TokenKind::Semicolon && (sawAttribute || nameStart > 0));
+            if (!isFuncDecl) continue;
+
+            // Reject bare top-level function calls like `print("hi");` which have no preceding return type.
+            if (afterKind == TokenKind::Semicolon && !sawAttribute) {
+                bool hasReturnTypeBefore = false;
+                if (nameStart > 0) {
+                    TokenKind prevK = tokens[nameStart - 1].kind;
+                    hasReturnTypeBefore =
+                        prevK == TokenKind::Star ||
+                        prevK == TokenKind::Question ||
+                        prevK == TokenKind::RBracket ||
+                        prevK == TokenKind::Greater ||
+                        prevK == TokenKind::Identifier ||
+                        isIdentOrKwName(prevK);
+                }
+                if (!hasReturnTypeBefore) continue;
+            }
+
+            std::string fnName;
+            for (size_t k = nameStart; k < nameEnd; ++k) {
+                if (tokens[k].kind == TokenKind::DoubleColon) {
+                    fnName += "::";
+                } else {
+                    fnName += tokens[k].lexeme;
+                }
+            }
+            if (!fnName.empty()) {
+                sig.functions.insert(fnName + "/" + std::to_string(arity));
+            }
+
+            i = closeP;
+            sawAttribute = false;
+            continue;
+        }
+    }
+
+    return sig;
+}
 
 std::string DocumentStore::normalizePath(const std::string& path) {
     if (path.empty()) return "";
@@ -402,14 +786,12 @@ std::string DocumentStore::normalizePath(const std::string& path) {
     std::string clean = path;
     std::replace(clean.begin(), clean.end(), '\\', '/');
 
-    // Convert "/C:/..." to "C:/..."
     if (clean.size() >= 3 && clean[0] == '/' &&
         std::isalpha(static_cast<unsigned char>(clean[1])) &&
         clean[2] == ':') {
         clean.erase(clean.begin());
     }
 
-    std::error_code ec;
     fs::path p(clean);
     std::string norm = p.lexically_normal().generic_string();
 
@@ -419,12 +801,10 @@ std::string DocumentStore::normalizePath(const std::string& path) {
         norm.erase(norm.begin());
     }
 
-    // Canonicalize Windows drive letter casing (c:/...)
     if (isWindowsDrivePath(norm)) {
         norm[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(norm[0])));
     }
 
-    // Remove trailing slash unless root ("/" or "c:/")
     while (norm.size() > 1 && norm.back() == '/') {
         if (norm.size() == 3 && isWindowsDrivePath(norm)) break;
         norm.pop_back();
@@ -443,8 +823,7 @@ std::string DocumentStore::uriToPath(const std::string& uri) {
         return normalizePath(uri);
     }
 
-    std::string rest = uri.substr(7);  // after "file://"
-    // Strip query and fragment
+    std::string rest = uri.substr(7);
     size_t qPos = rest.find_first_of("?#");
     if (qPos != std::string::npos) {
         rest = rest.substr(0, qPos);
@@ -452,10 +831,8 @@ std::string DocumentStore::uriToPath(const std::string& uri) {
 
     std::string pathPart;
     if (!rest.empty() && rest[0] == '/') {
-        // file:///abs/path or file:///C:/path
         pathPart = rest;
     } else {
-        // file://localhost/abs/path or file://server/share/path
         size_t slash = rest.find('/');
         if (slash == std::string::npos) {
             return normalizePath(percentDecode(rest));
@@ -464,7 +841,6 @@ std::string DocumentStore::uriToPath(const std::string& uri) {
         if (host.empty() || host == "localhost") {
             pathPart = rest.substr(slash);
         } else {
-            // UNC authority
             pathPart = "//" + rest;
         }
     }
@@ -495,7 +871,6 @@ std::string DocumentStore::pathToUri(const std::string& path) {
         norm.insert(norm.begin(), '/');
     }
 
-    // Preserve UNC double-slash only if already starts with //
     if (norm.size() >= 2 && norm[0] == '/' && norm[1] == '/') {
         std::string hostAndRest = norm.substr(2);
         return "file://" + percentEncodeUriPath(hostAndRest);
@@ -529,50 +904,25 @@ std::string DocumentStore::canonicalizeUri(const std::string& uri) {
     return pathToUri(uri);
 }
 
-std::shared_ptr<const DocumentState> DocumentStore::buildDocumentState(
+std::unordered_map<std::string, std::string> DocumentStore::collectRelevantModuleSources(
     const std::string& canonicalUri,
-    const std::string& rawUri,
-    const std::string& text,
-    int version,
-    const std::vector<std::shared_ptr<const DocumentState>>& openDocs) const {
-    auto state = std::make_shared<DocumentState>();
-    state->uri = canonicalUri;
-    state->rawUri = rawUri;
-    state->filePath = uriToPath(rawUri.empty() ? canonicalUri : rawUri);
-    state->text = text;
-    state->version = version;
+    const std::string& filePath,
+    const DocumentSignature& rootSig) const {
+    std::unordered_map<std::string, std::string> result;
+    if (rootSig.imports.empty()) return result;
 
-    std::string lexFilename = state->filePath.empty() ? canonicalUri : state->filePath;
-
-    try {
-        Lexer lexer(lexFilename, text);
-        state->tokens = lexer.tokenize();
-        for (const auto& e : lexer.errors()) {
-            if (errorBelongsToDocument(e, *state)) {
-                state->diagnostics.push_back(e);
-            }
-        }
-
-        Parser parser(state->tokens);
-        state->ast = parser.parseProgram();
-        for (const auto& e : parser.errors()) {
-            if (errorBelongsToDocument(e, *state)) {
-                state->diagnostics.push_back(e);
-            }
-        }
-
-        if (state->ast) {
-            state->parsedDeclarations = state->ast->declarations;
-        }
-
-        TypeChecker tc;
-        fs::path curDir = fs::path(lexFilename).parent_path();
-        for (const auto& other : openDocs) {
+    // Build lookup map from module name -> open document under lock (cheap references).
+    std::unordered_map<std::string, std::shared_ptr<const DocumentState>> byModule;
+    fs::path curDir = fs::path(filePath).parent_path();
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        for (const auto& kv : m_documents) {
+            const auto& other = kv.second;
             if (!other || other->uri == canonicalUri) continue;
             fs::path otherPath(other->filePath);
             std::string stem = otherPath.stem().string();
             if (!stem.empty()) {
-                tc.registerModuleSource(stem, other->text);
+                byModule.try_emplace(stem, other);
             }
             if (!curDir.empty()) {
                 std::error_code ec;
@@ -581,14 +931,109 @@ std::shared_ptr<const DocumentState> DocumentStore::buildDocumentState(
                     std::string relStr = rel.replace_extension("").generic_string();
                     std::replace(relStr.begin(), relStr.end(), '/', '.');
                     if (!relStr.empty()) {
-                        tc.registerModuleSource(relStr, other->text);
+                        byModule.try_emplace(relStr, other);
                     }
                 }
             }
         }
+    }
 
-        auto tcRes = tc.check(state->ast);
-        state->symbolTable = tc.symbolTable();
+    if (byModule.empty()) return result;
+
+    // BFS over transitively imported open documents only.
+    std::queue<std::string> pending;
+    std::unordered_set<std::string> visited;
+    for (const auto& imp : rootSig.imports) {
+        if (visited.insert(imp).second) {
+            pending.push(imp);
+        }
+    }
+
+    while (!pending.empty()) {
+        std::string modName = std::move(pending.front());
+        pending.pop();
+        auto it = byModule.find(modName);
+        if (it == byModule.end() || !it->second) continue;
+
+        result.emplace(modName, it->second->text);
+        DocumentSignature depSig = it->second->isIndexed
+                                       ? it->second->indexSignature
+                                       : extractSignature(it->second->text);
+        for (const auto& subImp : depSig.imports) {
+            if (visited.insert(subImp).second) {
+                pending.push(subImp);
+            }
+        }
+    }
+
+    return result;
+}
+
+std::shared_ptr<const DocumentState> DocumentStore::buildIndexedState(
+    const std::string& canonicalUri,
+    const std::string& rawUri,
+    const std::string& text,
+    std::shared_ptr<const std::vector<size_t>> lineStarts,
+    int version,
+    uint64_t nextGeneration,
+    const DocumentSignature& sig,
+    const std::unordered_map<std::string, std::string>& moduleSources,
+    std::vector<WorkspaceSymbolEntry>& outWorkspaceSymbols) const {
+    auto state = std::make_shared<DocumentState>();
+    state->uri = canonicalUri;
+    state->rawUri = rawUri;
+    state->filePath = uriToPath(rawUri.empty() ? canonicalUri : rawUri);
+    state->text = text;
+    state->lineStarts = lineStarts ? std::move(lineStarts) : computeLineStarts(text);
+    state->version = version;
+    state->isIndexed = true;
+    state->dirty = false;
+    state->indexGeneration = nextGeneration;
+    state->indexSignature = sig;
+
+    std::string lexFilename = state->filePath.empty() ? canonicalUri : state->filePath;
+
+    std::vector<Token> tokens;
+    std::shared_ptr<ProgramAST> ast;
+    std::vector<DeclPtr> parsedDecls;
+    SymbolTable symTable;
+
+    try {
+        Lexer lexer(lexFilename, text);
+        tokens = lexer.tokenize();
+        for (const auto& e : lexer.errors()) {
+            if (errorBelongsToDocument(e, *state)) {
+                state->diagnostics.push_back(e);
+            }
+        }
+
+        Parser parser(tokens);
+        ast = parser.parseProgram();
+        for (const auto& e : parser.errors()) {
+            if (errorBelongsToDocument(e, *state)) {
+                state->diagnostics.push_back(e);
+            }
+        }
+
+        if (ast) {
+            parsedDecls = ast->declarations;
+        }
+
+        TypeChecker tc;
+        std::shared_ptr<const ModuleResolver> resolver;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            resolver = m_moduleResolver;
+        }
+        if (resolver) {
+            tc.setModuleResolver(resolver.get());
+        }
+        for (const auto& mod : moduleSources) {
+            tc.registerModuleSource(mod.first, mod.second);
+        }
+
+        auto tcRes = tc.check(ast);
+        symTable = tc.takeSymbolTable();
         for (const auto& e : tcRes.errors) {
             if (errorBelongsToDocument(e, *state)) {
                 state->diagnostics.push_back(e);
@@ -615,27 +1060,68 @@ std::shared_ptr<const DocumentState> DocumentStore::buildDocumentState(
         state->diagnostics.push_back(err);
     }
 
-    state->queryEngine = std::make_shared<SymbolQueryEngine>(
-        state->ast, state->tokens, state->symbolTable, state->parsedDeclarations);
+    // Move tokens, symTable, and decls into SymbolQueryEngine so there are zero duplicate copies.
+    // SymbolQueryEngine::buildIndex() releases m_program, m_originalDecls, and funcAST->body.
+    auto engine = std::make_shared<SymbolQueryEngine>(
+        std::move(ast), std::move(tokens), std::move(symTable), std::move(parsedDecls));
 
+    auto docSyms = engine->documentSymbols();
+    outWorkspaceSymbols.clear();
+    collectWorkspaceSymbolsFromDocSymbols(canonicalUri, docSyms, "", outWorkspaceSymbols);
+
+    state->queryEngine = std::move(engine);
+    state->diagnostics.shrink_to_fit();
     return state;
 }
 
 std::shared_ptr<const DocumentState> DocumentStore::openDocument(
-    const std::string& uri, const std::string& text, int version) {
+    const std::string& uri,
+    const std::string& text,
+    int version,
+    bool indexImmediately) {
     std::string canonical = canonicalizeUri(uri);
     if (canonical.empty()) canonical = uri;
+    auto lineStarts = computeLineStarts(text);
 
-    std::vector<std::shared_ptr<const DocumentState>> openDocs;
+    if (!indexImmediately) {
+        auto state = std::make_shared<DocumentState>();
+        state->uri = canonical;
+        state->rawUri = uri;
+        state->filePath = uriToPath(uri.empty() ? canonical : uri);
+        state->text = text;
+        state->lineStarts = std::move(lineStarts);
+        state->version = version;
+        state->isIndexed = false;
+        state->dirty = true;
+
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto prevIt = m_documents.find(canonical);
+        if (prevIt != m_documents.end() && prevIt->second && !prevIt->second->filePath.empty()) {
+            m_pathToUri.erase(prevIt->second->filePath);
+        }
+        m_documents[canonical] = state;
+        if (!state->filePath.empty()) {
+            m_pathToUri[state->filePath] = canonical;
+        }
+        return state;
+    }
+
+    std::string filePath = uriToPath(uri.empty() ? canonical : uri);
+    DocumentSignature sig = extractSignature(text);
+    auto modSources = collectRelevantModuleSources(canonical, filePath, sig);
+    std::vector<WorkspaceSymbolEntry> wsEntries;
+
+    uint64_t nextGen = 1;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        openDocs.reserve(m_documents.size());
-        for (const auto& kv : m_documents) {
-            openDocs.push_back(kv.second);
+        auto it = m_documents.find(canonical);
+        if (it != m_documents.end() && it->second) {
+            nextGen = it->second->indexGeneration + 1;
         }
     }
 
-    auto state = buildDocumentState(canonical, uri, text, version, openDocs);
+    auto state = buildIndexedState(
+        canonical, uri, text, std::move(lineStarts), version, nextGen, sig, modSources, wsEntries);
 
     {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -647,6 +1133,8 @@ std::shared_ptr<const DocumentState> DocumentStore::openDocument(
         if (!state->filePath.empty()) {
             m_pathToUri[state->filePath] = canonical;
         }
+        m_totalIndexRuns++;
+        m_workspaceIndex.replaceDocumentSymbols(canonical, std::move(wsEntries));
     }
 
     return state;
@@ -654,7 +1142,109 @@ std::shared_ptr<const DocumentState> DocumentStore::openDocument(
 
 std::shared_ptr<const DocumentState> DocumentStore::updateDocument(
     const std::string& uri, const std::string& text, int version) {
-    return openDocument(uri, text, version);
+    std::string canonical = canonicalizeUri(uri);
+    if (canonical.empty()) canonical = uri;
+    auto lineStarts = computeLineStarts(text);
+
+    // Lightweight buffer update only — preserves existing queryEngine, diagnostics,
+    // and indexSignature. No lexing, parsing, typechecking, or indexing happens here.
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto prevIt = m_documents.find(canonical);
+    auto state = std::make_shared<DocumentState>();
+    state->uri = canonical;
+    state->rawUri = uri;
+    state->filePath = uriToPath(uri.empty() ? canonical : uri);
+    state->text = text;
+    state->lineStarts = std::move(lineStarts);
+    state->version = version;
+    state->dirty = true;
+
+    if (prevIt != m_documents.end() && prevIt->second) {
+        const auto& prev = prevIt->second;
+        state->isIndexed = prev->isIndexed;
+        state->indexGeneration = prev->indexGeneration;
+        state->indexSignature = prev->indexSignature;
+        state->diagnostics = prev->diagnostics;
+        state->queryEngine = prev->queryEngine;
+        if (!prev->filePath.empty() && prev->filePath != state->filePath) {
+            m_pathToUri.erase(prev->filePath);
+        }
+    }
+
+    m_documents[canonical] = state;
+    if (!state->filePath.empty()) {
+        m_pathToUri[state->filePath] = canonical;
+    }
+    return state;
+}
+
+bool DocumentStore::needsReindex(const std::string& uriOrPath, DocumentSignature* outNewSig) const {
+    auto doc = getDocument(uriOrPath);
+    if (!doc) return false;
+    DocumentSignature newSig = extractSignature(doc->text);
+    const bool needed = !doc->isIndexed || newSig.hasNewSymbolSince(doc->indexSignature);
+    if (outNewSig) {
+        *outNewSig = std::move(newSig);
+    }
+    return needed;
+}
+
+std::shared_ptr<const DocumentState> DocumentStore::indexDocumentIfNeeded(
+    const std::string& uriOrPath,
+    bool force,
+    bool* outDidIndex) {
+    if (outDidIndex) *outDidIndex = false;
+    auto doc = getDocument(uriOrPath);
+    if (!doc) return nullptr;
+
+    DocumentSignature newSig = extractSignature(doc->text);
+    if (!force && doc->isIndexed && !newSig.hasNewSymbolSince(doc->indexSignature)) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_skippedIndexRuns++;
+        return nullptr;
+    }
+
+    auto modSources = collectRelevantModuleSources(doc->uri, doc->filePath, newSig);
+    std::vector<WorkspaceSymbolEntry> wsEntries;
+    auto indexedState = buildIndexedState(
+        doc->uri,
+        doc->rawUri,
+        doc->text,
+        doc->lineStarts,
+        doc->version,
+        doc->indexGeneration + 1,
+        newSig,
+        modSources,
+        wsEntries);
+
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto it = m_documents.find(doc->uri);
+        if (it == m_documents.end() || !it->second) {
+            // Document was closed while indexing in the background; discard result.
+            return nullptr;
+        }
+        m_totalIndexRuns++;
+        if (it->second->version == doc->version) {
+            it->second = indexedState;
+        } else {
+            // Client typed again while indexing in background: keep newer text buffer
+            // and attach fresh queryEngine/signature/diagnostics without losing edits.
+            auto merged = std::make_shared<DocumentState>(*it->second);
+            merged->isIndexed = true;
+            merged->dirty = true;
+            merged->indexGeneration = indexedState->indexGeneration;
+            merged->indexSignature = indexedState->indexSignature;
+            merged->diagnostics = indexedState->diagnostics;
+            merged->queryEngine = indexedState->queryEngine;
+            it->second = merged;
+            indexedState = merged;
+        }
+        m_workspaceIndex.replaceDocumentSymbols(doc->uri, std::move(wsEntries));
+    }
+
+    if (outDidIndex) *outDidIndex = true;
+    return indexedState;
 }
 
 bool DocumentStore::closeDocument(const std::string& uri) {
@@ -677,10 +1267,12 @@ bool DocumentStore::closeDocument(const std::string& uri) {
         return false;
     }
 
+    std::string removedUri = it->first;
     if (it->second && !it->second->filePath.empty()) {
         m_pathToUri.erase(it->second->filePath);
     }
     m_documents.erase(it);
+    m_workspaceIndex.removeDocument(removedUri);
     return true;
 }
 
@@ -732,6 +1324,24 @@ size_t DocumentStore::size() const {
     return m_documents.size();
 }
 
+IndexStats DocumentStore::stats() const {
+    IndexStats s;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        s.openDocuments = m_documents.size();
+        for (const auto& kv : m_documents) {
+            if (kv.second && kv.second->isIndexed) {
+                s.indexedDocuments++;
+            }
+        }
+        s.totalIndexRuns = m_totalIndexRuns;
+        s.skippedIndexRuns = m_skippedIndexRuns;
+    }
+    s.workspaceDocuments = m_workspaceIndex.documentCount();
+    s.workspaceSymbols = m_workspaceIndex.symbolCount();
+    return s;
+}
+
 // ---------- LSP Protocol Endpoint ----------
 
 class LanguageServer {
@@ -739,6 +1349,22 @@ public:
     LanguageServer(lsp::io::Stream& io, LSPServer* parent)
         : m_endpoint{io}, m_parent{parent} {
         registerHandlers();
+        if (m_parent) {
+            m_parent->setIndexedCallback([this](const std::shared_ptr<const DocumentState>& doc) {
+                if (!doc) return;
+                try {
+                    lsp::Uri uri = makeUriFromStringOrPath(doc->rawUri.empty() ? doc->uri : doc->rawUri);
+                    publishDiagnostics(uri, doc);
+                } catch (...) {
+                }
+            });
+        }
+    }
+
+    ~LanguageServer() {
+        if (m_parent) {
+            m_parent->setIndexedCallback(nullptr);
+        }
     }
 
     bool isRunning() {
@@ -774,13 +1400,17 @@ public:
         };
         result.capabilities.definitionProvider = true;
         result.capabilities.documentSymbolProvider = true;
+        result.capabilities.workspaceSymbolProvider = true;
+        result.capabilities.executeCommandProvider = lsp::ExecuteCommandOptions{
+            .commands = lsp::Array<lsp::String>{"glang.reindex", "glang.indexStats"}
+        };
         result.capabilities.signatureHelpProvider = lsp::SignatureHelpOptions{
             .triggerCharacters = std::vector<std::string>{"(", ","}
         };
 
         result.serverInfo = lsp::ServerInfo{
             .name = "glang-lsp-server",
-            .version = "2.0.0"
+            .version = "2.1.0"
         };
         return result;
     }
@@ -790,9 +1420,14 @@ public:
     void textDocumentDidOpen(lsp::DidOpenTextDocumentParams&& params) {
         if (!m_parent) return;
         std::string uriStr = params.textDocument.uri.toString();
-        auto doc = m_parent->documentStore().openDocument(
-            uriStr, params.textDocument.text, params.textDocument.version);
-        publishDiagnostics(params.textDocument.uri, doc);
+        m_parent->openDocument(uriStr, params.textDocument.text, params.textDocument.version);
+        if (auto doc = m_parent->getDocument(uriStr)) {
+            if (doc->isIndexed) {
+                publishDiagnostics(params.textDocument.uri, doc);
+            } else {
+                m_parent->scheduleIndexIfNeeded(uriStr, true);
+            }
+        }
     }
 
     void textDocumentDidChange(lsp::DidChangeTextDocumentParams&& params) {
@@ -801,39 +1436,22 @@ public:
 
         auto existing = m_parent->getDocument(uriStr);
         std::string currentText = existing ? existing->text : "";
+        applyContentChanges(currentText, params.contentChanges);
 
-        for (const auto& change : params.contentChanges) {
-            std::visit(
-                [&](const auto& c) {
-                    using T = std::decay_t<decltype(c)>;
-                    if constexpr (std::is_same_v<T, lsp::TextDocumentContentChangeWholeDocument>) {
-                        currentText = c.text;
-                    } else if constexpr (std::is_same_v<T, lsp::TextDocumentContentChangePartial>) {
-                        size_t startOff = lspPosToByteOffset(currentText, c.range.start);
-                        size_t endOff = lspPosToByteOffset(currentText, c.range.end);
-                        if (endOff < startOff) endOff = startOff;
-                        if (startOff > currentText.size()) startOff = currentText.size();
-                        if (endOff > currentText.size()) endOff = currentText.size();
-                        currentText.replace(startOff, endOff - startOff, c.text);
-                    }
-                },
-                change);
-        }
-
-        auto doc = m_parent->documentStore().updateDocument(
-            uriStr, currentText, params.textDocument.version);
-        publishDiagnostics(params.textDocument.uri, doc);
+        // Non-real-time: update buffer + line index only. Do NOT lex/parse/index on keystrokes.
+        m_parent->updateDocument(uriStr, currentText, params.textDocument.version);
     }
 
     void textDocumentDidSave(lsp::DidSaveTextDocumentParams&& params) {
         if (!m_parent) return;
         std::string uriStr = params.textDocument.uri.toString();
-        std::shared_ptr<const DocumentState> doc = m_parent->getDocument(uriStr);
+        auto doc = m_parent->getDocument(uriStr);
         if (params.text.has_value()) {
             int ver = doc ? doc->version : 1;
-            doc = m_parent->documentStore().updateDocument(uriStr, *params.text, ver);
+            m_parent->updateDocument(uriStr, *params.text, ver);
         }
-        publishDiagnostics(params.textDocument.uri, doc);
+        // Only schedule indexing if a new struct, new function, or new import was added.
+        m_parent->scheduleIndexIfNeeded(uriStr, false);
     }
 
     void textDocumentDidClose(lsp::DidCloseTextDocumentParams&& params) {
@@ -841,7 +1459,6 @@ public:
         std::string uriStr = params.textDocument.uri.toString();
         m_parent->closeDocument(uriStr);
 
-        // Clear any diagnostics previously published for this document
         lsp::PublishDiagnosticsParams clearParams;
         clearParams.uri = params.textDocument.uri;
         m_endpoint.textDocumentPublishDiagnostics(clearParams);
@@ -854,7 +1471,8 @@ public:
 
         try {
             int line = 1, col = 1;
-            lspPosToOneBasedByte(doc->text, params.position, line, col);
+            auto starts = doc->lineStarts ? doc->lineStarts : DocumentStore::computeLineStarts(doc->text);
+            lspPosToOneBasedByte(doc->text, *starts, params.position, line, col);
             auto qRes = doc->queryEngine->resolveAt(doc->filePath, line, col);
             if (!qRes.found) return nullptr;
 
@@ -899,7 +1517,8 @@ public:
 
         try {
             int line = 1, col = 1;
-            lspPosToOneBasedByte(doc->text, params.position, line, col);
+            auto starts = doc->lineStarts ? doc->lineStarts : DocumentStore::computeLineStarts(doc->text);
+            lspPosToOneBasedByte(doc->text, *starts, params.position, line, col);
 
             CompletionQueryResult cRes = doc->queryEngine->completeAt(doc->filePath, line, col);
             for (const auto& ci : cRes.items) {
@@ -939,7 +1558,8 @@ public:
 
         try {
             int line = 1, col = 1;
-            lspPosToOneBasedByte(doc->text, params.position, line, col);
+            auto starts = doc->lineStarts ? doc->lineStarts : DocumentStore::computeLineStarts(doc->text);
+            lspPosToOneBasedByte(doc->text, *starts, params.position, line, col);
 
             auto qRes = doc->queryEngine->resolveAt(doc->filePath, line, col);
             if (!qRes.found || qRes.declLine <= 0) return nullptr;
@@ -968,12 +1588,15 @@ public:
             int declLen = (std::max)(1, static_cast<int>(shortName.length()));
 
             lsp::Uint targetLine = static_cast<lsp::Uint>((std::max)(0, declLine - 1));
-            lsp::Uint startChar = targetDoc
-                                      ? byteCol1BasedToUtf16Col0Based(targetDoc->text, declLine, declCol)
-                                      : static_cast<lsp::Uint>(declCol - 1);
-            lsp::Uint endChar = targetDoc
-                                    ? byteCol1BasedToUtf16Col0Based(targetDoc->text, declLine, declCol + declLen)
-                                    : (startChar + static_cast<lsp::Uint>(declLen));
+            lsp::Uint startChar = static_cast<lsp::Uint>(declCol - 1);
+            lsp::Uint endChar = startChar + static_cast<lsp::Uint>(declLen);
+            if (targetDoc) {
+                auto targetStarts = targetDoc->lineStarts
+                                        ? targetDoc->lineStarts
+                                        : DocumentStore::computeLineStarts(targetDoc->text);
+                startChar = byteCol1BasedToUtf16Col0Based(targetDoc->text, *targetStarts, declLine, declCol);
+                endChar = byteCol1BasedToUtf16Col0Based(targetDoc->text, *targetStarts, declLine, declCol + declLen);
+            }
 
             lsp::Location loc;
             loc.uri = targetUri;
@@ -995,14 +1618,76 @@ public:
 
         try {
             auto infos = doc->queryEngine->documentSymbols();
+            auto starts = doc->lineStarts ? doc->lineStarts : DocumentStore::computeLineStarts(doc->text);
             symbols.reserve(infos.size());
             for (const auto& info : infos) {
-                symbols.push_back(convertDocumentSymbol(info, doc->text));
+                symbols.push_back(convertDocumentSymbol(info, doc->text, *starts));
             }
         } catch (...) {
         }
 
         return symbols;
+    }
+
+    auto workspaceSymbol(lsp::WorkspaceSymbolParams&& params) -> lsp::WorkspaceSymbolResult {
+        lsp::Array<lsp::SymbolInformation> out;
+        if (!m_parent) return out;
+
+        auto matches = m_parent->documentStore().workspaceIndex().search(params.query);
+        out.reserve(matches.size());
+        for (const auto& entry : matches) {
+            lsp::SymbolInformation info;
+            info.name = entry.name;
+            info.kind = mapDocumentSymbolKind(entry.kind);
+            if (!entry.containerName.empty()) {
+                info.containerName = entry.containerName;
+            }
+            info.location.uri = makeUriFromStringOrPath(entry.uri);
+            lsp::Uint l0 = static_cast<lsp::Uint>((std::max)(0, entry.line - 1));
+            lsp::Uint c0 = static_cast<lsp::Uint>((std::max)(0, entry.column - 1));
+            lsp::Uint el0 = static_cast<lsp::Uint>((std::max)(static_cast<int>(l0), entry.endLine - 1));
+            lsp::Uint ec0 = static_cast<lsp::Uint>((std::max)(static_cast<int>(c0) + 1, entry.endColumn - 1));
+            info.location.range.start.line = l0;
+            info.location.range.start.character = c0;
+            info.location.range.end.line = el0;
+            info.location.range.end.character = ec0;
+            out.push_back(std::move(info));
+        }
+        return out;
+    }
+
+    auto executeCommand(lsp::ExecuteCommandParams&& params) -> lsp::WorkspaceExecuteCommandResult {
+        if (!m_parent) return nullptr;
+
+        if (params.command == "glang.reindex") {
+            if (params.arguments.has_value() && !params.arguments->empty() &&
+                params.arguments->at(0).isString()) {
+                std::string targetUri = params.arguments->at(0).string();
+                m_parent->scheduleIndexIfNeeded(targetUri, true, 0);
+            } else {
+                for (const auto& doc : m_parent->documentStore().allDocuments()) {
+                    if (doc) {
+                        m_parent->scheduleIndexIfNeeded(doc->uri, true, 0);
+                    }
+                }
+            }
+            return nullptr;
+        }
+
+        if (params.command == "glang.indexStats") {
+            IndexStats s = m_parent->indexStats();
+            lsp::json::Object obj;
+            obj.insert("openDocuments", static_cast<lsp::json::Integer>(s.openDocuments));
+            obj.insert("indexedDocuments", static_cast<lsp::json::Integer>(s.indexedDocuments));
+            obj.insert("workspaceDocuments", static_cast<lsp::json::Integer>(s.workspaceDocuments));
+            obj.insert("workspaceSymbols", static_cast<lsp::json::Integer>(s.workspaceSymbols));
+            obj.insert("pendingJobs", static_cast<lsp::json::Integer>(s.pendingJobs));
+            obj.insert("totalIndexRuns", static_cast<lsp::json::Integer>(s.totalIndexRuns));
+            obj.insert("skippedIndexRuns", static_cast<lsp::json::Integer>(s.skippedIndexRuns));
+            return lsp::LSPAny(std::move(obj));
+        }
+
+        return nullptr;
     }
 
     auto signatureHelp(lsp::SignatureHelpParams&& params) -> lsp::TextDocumentSignatureHelpResult {
@@ -1012,7 +1697,8 @@ public:
 
         try {
             int line = 1, col = 1;
-            lspPosToOneBasedByte(doc->text, params.position, line, col);
+            auto starts = doc->lineStarts ? doc->lineStarts : DocumentStore::computeLineStarts(doc->text);
+            lspPosToOneBasedByte(doc->text, *starts, params.position, line, col);
 
             SignatureHelpQueryResult sRes = doc->queryEngine->signatureHelpAt(doc->filePath, line, col);
             if (!sRes.found || sRes.signatures.empty()) return nullptr;
@@ -1040,12 +1726,7 @@ public:
                     paramList.push_back(std::move(pInfo));
                 }
                 sigInfo.parameters = std::move(paramList);
-
-                lsp::Uint sigActiveParam = static_cast<lsp::Uint>((std::max)(0, sRes.activeParameter));
-                if (entry.isUfcsMethod &&
-                    sIdx != static_cast<size_t>((std::max)(0, sRes.activeSignature))) {
-                    // Best-effort consistency when switching between signatures
-                }
+                const lsp::Uint sigActiveParam = static_cast<lsp::Uint>((std::max)(0, sRes.activeParameter));
                 sigInfo.activeParameter = sigActiveParam;
 
                 std::ostringstream docMd;
@@ -1084,6 +1765,7 @@ public:
                             const std::shared_ptr<const DocumentState>& doc) {
         if (!doc) return;
 
+        auto starts = doc->lineStarts ? doc->lineStarts : DocumentStore::computeLineStarts(doc->text);
         lsp::PublishDiagnosticsParams params;
         params.uri = uri;
         params.version = doc->version;
@@ -1095,8 +1777,8 @@ public:
             int tokLen = d.token.empty() ? 1 : static_cast<int>(d.token.length());
 
             lsp::Uint line0 = static_cast<lsp::Uint>(errLine - 1);
-            lsp::Uint startC = byteCol1BasedToUtf16Col0Based(doc->text, errLine, errCol);
-            lsp::Uint endC = byteCol1BasedToUtf16Col0Based(doc->text, errLine, errCol + tokLen);
+            lsp::Uint startC = byteCol1BasedToUtf16Col0Based(doc->text, *starts, errLine, errCol);
+            lsp::Uint endC = byteCol1BasedToUtf16Col0Based(doc->text, *starts, errLine, errCol + tokLen);
             if (endC <= startC) endC = startC + 1;
 
             diag.range.start.line = line0;
@@ -1153,6 +1835,12 @@ private:
             .onTextDocumentDocumentSymbol([this](lsp::DocumentSymbolParams&& params) -> lsp::TextDocumentDocumentSymbolResult {
                 return documentSymbol(std::move(params));
             })
+            .onWorkspaceSymbol([this](lsp::WorkspaceSymbolParams&& params) -> lsp::WorkspaceSymbolResult {
+                return workspaceSymbol(std::move(params));
+            })
+            .onWorkspaceExecuteCommand([this](lsp::ExecuteCommandParams&& params) -> lsp::WorkspaceExecuteCommandResult {
+                return executeCommand(std::move(params));
+            })
             .onTextDocumentSignatureHelp([this](lsp::SignatureHelpParams&& params) -> lsp::TextDocumentSignatureHelpResult {
                 return signatureHelp(std::move(params));
             })
@@ -1168,21 +1856,180 @@ private:
 // ---------- LSPServer Public API ----------
 
 LSPServer::LSPServer(const LSPServerConfig& config)
-    : m_config(config) {}
+    : m_config(config) {
+    if (m_config.moduleResolver) {
+        m_store.setModuleResolver(m_config.moduleResolver);
+    } else {
+        auto resolver = std::make_shared<ModuleResolver>(
+            ModuleResolver::forExecutable(m_config.executablePath));
+        m_store.setModuleResolver(std::move(resolver));
+    }
+}
 
-LSPServer::~LSPServer() = default;
+LSPServer::~LSPServer() {
+    stopWorker();
+}
+
+void LSPServer::ensureWorkerStarted() {
+    std::lock_guard<std::mutex> lock(m_queueMutex);
+    if (m_workerStarted) return;
+    m_stopWorker = false;
+    m_workerStarted = true;
+    m_worker = std::thread([this]() { workerLoop(); });
+}
+
+void LSPServer::stopWorker() {
+    {
+        std::lock_guard<std::mutex> lock(m_queueMutex);
+        if (!m_workerStarted) return;
+        m_stopWorker = true;
+        m_pendingJobs.clear();
+    }
+    m_queueCv.notify_all();
+    if (m_worker.joinable()) {
+        m_worker.join();
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_queueMutex);
+        m_workerStarted = false;
+    }
+}
+
+void LSPServer::workerLoop() {
+    while (true) {
+        std::string nextUri;
+        bool force = false;
+        IndexedCallback cb;
+
+        {
+            std::unique_lock<std::mutex> lock(m_queueMutex);
+            while (true) {
+                if (m_stopWorker) return;
+                if (m_pendingJobs.empty()) {
+                    m_queueCv.wait(lock, [this]() { return m_stopWorker || !m_pendingJobs.empty(); });
+                    continue;
+                }
+
+                auto earliestIt = m_pendingJobs.begin();
+                for (auto it = m_pendingJobs.begin(); it != m_pendingJobs.end(); ++it) {
+                    if (it->second.dueTime < earliestIt->second.dueTime) {
+                        earliestIt = it;
+                    }
+                }
+
+                auto now = std::chrono::steady_clock::now();
+                if (earliestIt->second.dueTime > now) {
+                    m_queueCv.wait_until(lock, earliestIt->second.dueTime);
+                    continue;
+                }
+
+                nextUri = earliestIt->first;
+                force = earliestIt->second.force;
+                m_pendingJobs.erase(earliestIt);
+                m_jobRunning = true;
+                cb = m_onIndexed;
+                break;
+            }
+        }
+
+        bool didIndex = false;
+        auto updated = m_store.indexDocumentIfNeeded(nextUri, force, &didIndex);
+
+        {
+            std::lock_guard<std::mutex> lock(m_queueMutex);
+            m_jobRunning = false;
+            m_queueCv.notify_all();
+        }
+
+        if (didIndex && updated && cb) {
+            cb(updated);
+        }
+    }
+}
+
+void LSPServer::scheduleIndexIfNeeded(const std::string& uriOrPath, bool force, int delayMs) {
+    if (uriOrPath.empty()) return;
+    std::string canonical = DocumentStore::canonicalizeUri(uriOrPath);
+    if (canonical.empty()) canonical = uriOrPath;
+
+    const int effectiveDelay = (delayMs >= 0) ? delayMs : (std::max)(0, m_config.indexDebounceMs);
+    auto due = std::chrono::steady_clock::now() + std::chrono::milliseconds(effectiveDelay);
+
+    ensureWorkerStarted();
+    {
+        std::lock_guard<std::mutex> lock(m_queueMutex);
+        auto it = m_pendingJobs.find(canonical);
+        if (it != m_pendingJobs.end()) {
+            it->second.dueTime = due;
+            it->second.force = it->second.force || force;
+        } else {
+            m_pendingJobs.emplace(canonical, PendingJob{due, force});
+        }
+    }
+    m_queueCv.notify_all();
+}
+
+void LSPServer::flushPendingIndex() {
+    while (true) {
+        std::string uri;
+        bool force = false;
+        IndexedCallback cb;
+
+        {
+            std::unique_lock<std::mutex> lock(m_queueMutex);
+            if (m_pendingJobs.empty()) {
+                m_queueCv.wait(lock, [this]() { return !m_jobRunning; });
+                return;
+            }
+            auto it = m_pendingJobs.begin();
+            uri = it->first;
+            force = it->second.force;
+            m_pendingJobs.erase(it);
+            m_jobRunning = true;
+            cb = m_onIndexed;
+        }
+
+        bool didIndex = false;
+        auto updated = m_store.indexDocumentIfNeeded(uri, force, &didIndex);
+
+        {
+            std::lock_guard<std::mutex> lock(m_queueMutex);
+            m_jobRunning = false;
+            m_queueCv.notify_all();
+        }
+
+        if (didIndex && updated && cb) {
+            cb(updated);
+        }
+    }
+}
+
+void LSPServer::setIndexedCallback(IndexedCallback cb) {
+    std::lock_guard<std::mutex> lock(m_queueMutex);
+    m_onIndexed = std::move(cb);
+}
+
+IndexStats LSPServer::indexStats() const {
+    IndexStats s = m_store.stats();
+    std::lock_guard<std::mutex> lock(m_queueMutex);
+    s.pendingJobs = m_pendingJobs.size();
+    return s;
+}
 
 bool LSPServer::run() {
     try {
         LanguageServer server(lsp::io::standardIO(), this);
-        return server.run() == EXIT_SUCCESS;
+        int code = server.run();
+        stopWorker();
+        return code == EXIT_SUCCESS;
     } catch (...) {
+        stopWorker();
         return false;
     }
 }
 
 void LSPServer::openDocument(const std::string& uri, const std::string& text, int version) {
-    m_store.openDocument(uri, text, version);
+    m_store.openDocument(uri, text, version, m_config.indexOnOpen);
 }
 
 void LSPServer::updateDocument(const std::string& uri, const std::string& text, int version) {
@@ -1190,6 +2037,12 @@ void LSPServer::updateDocument(const std::string& uri, const std::string& text, 
 }
 
 void LSPServer::closeDocument(const std::string& uri) {
+    std::string canonical = DocumentStore::canonicalizeUri(uri);
+    {
+        std::lock_guard<std::mutex> lock(m_queueMutex);
+        m_pendingJobs.erase(canonical);
+        m_pendingJobs.erase(uri);
+    }
     m_store.closeDocument(uri);
 }
 
@@ -1238,7 +2091,8 @@ std::string LSPServer::processQuery(const std::string& code,
     TypeChecker typeChecker;
     typeChecker.check(ast);
 
-    SymbolQueryEngine queryEngine(ast, tokens, typeChecker.symbolTable(), parsedDecls);
+    SymbolQueryEngine queryEngine(
+        std::move(ast), std::move(tokens), typeChecker.takeSymbolTable(), std::move(parsedDecls));
     SymbolQueryResult result = queryEngine.query(resolvedFilename, line, column, symbol);
     if (result.file.empty()) {
         result.file = resolvedFilename;

@@ -169,6 +169,30 @@ std::string SymbolQueryResult::toJSON() const {
     return json.str();
 }
 
+static std::vector<int> computeMatchingBraces(const std::vector<Token>& tokens) {
+    std::vector<int> matchingClose(tokens.size(), -1);
+    std::vector<int> stack;
+    for (int i = 0; i < static_cast<int>(tokens.size()); ++i) {
+        TokenKind k = tokens[i].kind;
+        if (k == TokenKind::LBrace || k == TokenKind::LParen || k == TokenKind::LBracket) {
+            stack.push_back(i);
+        } else if (k == TokenKind::RBrace || k == TokenKind::RParen || k == TokenKind::RBracket) {
+            for (int s = static_cast<int>(stack.size()) - 1; s >= 0; --s) {
+                TokenKind openK = tokens[stack[s]].kind;
+                bool match = (openK == TokenKind::LBrace && k == TokenKind::RBrace) ||
+                             (openK == TokenKind::LParen && k == TokenKind::RParen) ||
+                             (openK == TokenKind::LBracket && k == TokenKind::RBracket);
+                if (match) {
+                    matchingClose[stack[s]] = i;
+                    stack.erase(stack.begin() + s, stack.end());
+                    break;
+                }
+            }
+        }
+    }
+    return matchingClose;
+}
+
 SymbolQueryEngine::SymbolQueryEngine(std::shared_ptr<ProgramAST> program,
                                      const std::vector<Token>& tokens,
                                      const SymbolTable& symTable,
@@ -180,27 +204,19 @@ SymbolQueryEngine::SymbolQueryEngine(std::shared_ptr<ProgramAST> program,
     buildIndex();
 }
 
+SymbolQueryEngine::SymbolQueryEngine(std::shared_ptr<ProgramAST> program,
+                                     std::vector<Token>&& tokens,
+                                     SymbolTable&& symTable,
+                                     std::vector<DeclPtr>&& originalDecls)
+    : m_program(std::move(program)),
+      m_originalDecls(std::move(originalDecls)),
+      m_tokens(std::move(tokens)),
+      m_symbolTable(std::move(symTable)) {
+    buildIndex();
+}
+
 void SymbolQueryEngine::precomputeMatchingBraces() {
-    m_matchingClose.assign(m_tokens.size(), -1);
-    std::vector<int> stack;
-    for (int i = 0; i < static_cast<int>(m_tokens.size()); ++i) {
-        TokenKind k = m_tokens[i].kind;
-        if (k == TokenKind::LBrace || k == TokenKind::LParen || k == TokenKind::LBracket) {
-            stack.push_back(i);
-        } else if (k == TokenKind::RBrace || k == TokenKind::RParen || k == TokenKind::RBracket) {
-            for (int s = static_cast<int>(stack.size()) - 1; s >= 0; --s) {
-                TokenKind openK = m_tokens[stack[s]].kind;
-                bool match = (openK == TokenKind::LBrace && k == TokenKind::RBrace) ||
-                             (openK == TokenKind::LParen && k == TokenKind::RParen) ||
-                             (openK == TokenKind::LBracket && k == TokenKind::RBracket);
-                if (match) {
-                    m_matchingClose[stack[s]] = i;
-                    stack.erase(stack.begin() + s, stack.end());
-                    break;
-                }
-            }
-        }
-    }
+    m_matchingClose = computeMatchingBraces(m_tokens);
 }
 
 int SymbolQueryEngine::findTokenIndexAtOrAfter(const Location& loc) const {
@@ -806,6 +822,26 @@ void SymbolQueryEngine::buildIndex() {
             visitStmt(stmt, rootScope);
         }
     }
+
+    // Release function bodies, ProgramAST, and raw top-level decl list once indexed.
+    for (const auto& fnSym : m_symbolTable.allFunctions()) {
+        if (fnSym && fnSym->funcAST) {
+            fnSym->funcAST->body.reset();
+        }
+    }
+    for (auto& sym : m_symbols) {
+        if (sym.funcAST) {
+            sym.funcAST->body.reset();
+        }
+    }
+    m_program.reset();
+    m_originalDecls.clear();
+    m_originalDecls.shrink_to_fit();
+    m_matchingClose.shrink_to_fit();
+    m_scopes.shrink_to_fit();
+    m_symbols.shrink_to_fit();
+    m_exprSpans.shrink_to_fit();
+    m_candidates.shrink_to_fit();
 }
 
 void SymbolQueryEngine::visitDecl(const DeclPtr& decl, int scopeId) {
@@ -1915,8 +1951,18 @@ TypePtr SymbolQueryEngine::resolveFieldOrMethodResultType(
     return nullptr;
 }
 
-TypePtr SymbolQueryEngine::evaluateTokenRangeType(int startTok, int endTok, int line, int column) const {
-    if (startTok < 0 || endTok < startTok || endTok >= static_cast<int>(m_tokens.size())) {
+TypePtr SymbolQueryEngine::evaluateTokenRangeType(int startTok, int endTok, int line, int column,
+                                                  const std::vector<Token>* tokensOverride,
+                                                  const std::vector<int>* closeOverride) const {
+    const std::vector<Token>& toks = tokensOverride ? *tokensOverride : m_tokens;
+    const std::vector<int>& closeTbl = closeOverride ? *closeOverride : m_matchingClose;
+    auto isArrowAt = [&](int idx) -> bool {
+        if (idx < 0 || idx >= static_cast<int>(toks.size())) return false;
+        if (toks[idx].kind == TokenKind::Arrow) return true;
+        return tokensOverride == nullptr && isMemberArrowToken(idx);
+    };
+
+    if (startTok < 0 || endTok < startTok || endTok >= static_cast<int>(toks.size())) {
         return nullptr;
     }
 
@@ -1924,7 +1970,7 @@ TypePtr SymbolQueryEngine::evaluateTokenRangeType(int startTok, int endTok, int 
     TypePtr curType = nullptr;
 
     // 1. Parse base expression
-    const Token& first = m_tokens[cur];
+    const Token& first = toks[cur];
     if (first.kind == TokenKind::IntegerLiteral) {
         curType = Type::makePrimitive("int");
         cur++;
@@ -1945,14 +1991,14 @@ TypePtr SymbolQueryEngine::evaluateTokenRangeType(int startTok, int endTok, int 
         curType = Type::makePointer(Type::makePrimitive("void"));
         cur++;
     } else if (first.kind == TokenKind::LParen) {
-        int closeIdx = m_matchingClose[cur];
+        int closeIdx = closeTbl[cur];
         if (closeIdx > cur && closeIdx <= endTok) {
             // Check for tuple literal vs parenthesized expression
             std::vector<std::pair<int, int>> parts;
             int pStart = cur + 1;
             int depth = 0;
             for (int k = cur + 1; k < closeIdx; ++k) {
-                TokenKind tk = m_tokens[k].kind;
+                TokenKind tk = toks[k].kind;
                 if (tk == TokenKind::LParen || tk == TokenKind::LBracket || tk == TokenKind::LBrace) depth++;
                 else if (tk == TokenKind::RParen || tk == TokenKind::RBracket || tk == TokenKind::RBrace) depth--;
                 else if (depth == 0 && tk == TokenKind::Comma) {
@@ -1964,12 +2010,12 @@ TypePtr SymbolQueryEngine::evaluateTokenRangeType(int startTok, int endTok, int 
             if (parts.size() > 1) {
                 std::vector<TypePtr> elems;
                 for (const auto& pr : parts) {
-                    TypePtr et = evaluateTokenRangeType(pr.first, pr.second, line, column);
+                    TypePtr et = evaluateTokenRangeType(pr.first, pr.second, line, column, tokensOverride, closeOverride);
                     elems.push_back(et ? et : Type::makeUnknown());
                 }
                 curType = Type::makeTuple(elems);
             } else {
-                curType = evaluateTokenRangeType(cur + 1, closeIdx - 1, line, column);
+                curType = evaluateTokenRangeType(cur + 1, closeIdx - 1, line, column, tokensOverride, closeOverride);
             }
             cur = closeIdx + 1;
         } else {
@@ -1980,12 +2026,12 @@ TypePtr SymbolQueryEngine::evaluateTokenRangeType(int startTok, int endTok, int 
         cur++;
 
         // Skip optional generic args <...>
-        if (cur <= endTok && m_tokens[cur].kind == TokenKind::Less) {
+        if (cur <= endTok && toks[cur].kind == TokenKind::Less) {
             int depth = 1;
             int look = cur + 1;
             while (look <= endTok && depth > 0) {
-                if (m_tokens[look].kind == TokenKind::Less) depth++;
-                else if (m_tokens[look].kind == TokenKind::Greater) depth--;
+                if (toks[look].kind == TokenKind::Less) depth++;
+                else if (toks[look].kind == TokenKind::Greater) depth--;
                 look++;
             }
             if (depth == 0) {
@@ -1994,31 +2040,31 @@ TypePtr SymbolQueryEngine::evaluateTokenRangeType(int startTok, int endTok, int 
         }
 
         // Handle Scope::Member chain
-        if (cur + 1 <= endTok && m_tokens[cur].kind == TokenKind::DoubleColon) {
+        if (cur + 1 <= endTok && toks[cur].kind == TokenKind::DoubleColon) {
             std::string scopeName = baseName;
-            while (cur + 1 <= endTok && m_tokens[cur].kind == TokenKind::DoubleColon) {
+            while (cur + 1 <= endTok && toks[cur].kind == TokenKind::DoubleColon) {
                 cur++;  // skip '::'
-                std::string mem = m_tokens[cur].lexeme;
+                std::string mem = toks[cur].lexeme;
                 cur++;
                 // Check if static method call `Scope::method(...)`
-                if (cur <= endTok && m_tokens[cur].kind == TokenKind::Less) {
+                if (cur <= endTok && toks[cur].kind == TokenKind::Less) {
                     int depth = 1;
                     int look = cur + 1;
                     while (look <= endTok && depth > 0) {
-                        if (m_tokens[look].kind == TokenKind::Less) depth++;
-                        else if (m_tokens[look].kind == TokenKind::Greater) depth--;
+                        if (toks[look].kind == TokenKind::Less) depth++;
+                        else if (toks[look].kind == TokenKind::Greater) depth--;
                         look++;
                     }
                     if (depth == 0) cur = look;
                 }
-                if (cur <= endTok && m_tokens[cur].kind == TokenKind::LParen) {
-                    int closeP = m_matchingClose[cur];
+                if (cur <= endTok && toks[cur].kind == TokenKind::LParen) {
+                    int closeP = closeTbl[cur];
                     if (closeP > cur && closeP <= endTok) {
                         cur = closeP + 1;
                         // Trailing lambda?
-                        if (cur <= endTok && m_tokens[cur].kind == TokenKind::LBrace &&
-                            m_matchingClose[cur] > cur && m_matchingClose[cur] <= endTok) {
-                            cur = m_matchingClose[cur] + 1;
+                        if (cur <= endTok && toks[cur].kind == TokenKind::LBrace &&
+                            closeTbl[cur] > cur && closeTbl[cur] <= endTok) {
+                            cur = closeTbl[cur] + 1;
                         }
                         auto smSyms = m_symbolTable.lookupStaticMethods(scopeName, mem);
                         if (!smSyms.empty() && smSyms[0] && smSyms[0]->type && smSyms[0]->type->isFunction()) {
@@ -2041,23 +2087,23 @@ TypePtr SymbolQueryEngine::evaluateTokenRangeType(int startTok, int endTok, int 
                 }
                 scopeName += "::" + mem;
             }
-        } else if (cur <= endTok && m_tokens[cur].kind == TokenKind::LBrace &&
-                   m_matchingClose[cur] > cur && m_matchingClose[cur] <= endTok) {
+        } else if (cur <= endTok && toks[cur].kind == TokenKind::LBrace &&
+                   closeTbl[cur] > cur && closeTbl[cur] <= endTok) {
             // Struct initialization `Vec2{...}`
-            cur = m_matchingClose[cur] + 1;
+            cur = closeTbl[cur] + 1;
             if (Symbol* sSym = m_symbolTable.lookupType(baseName)) {
                 curType = sSym->type;
             } else if (const SymbolEntry* te = lookupTypeSymbol(baseName)) {
                 curType = te->type;
             }
-        } else if (cur <= endTok && m_tokens[cur].kind == TokenKind::LParen &&
-                   m_matchingClose[cur] > cur && m_matchingClose[cur] <= endTok) {
+        } else if (cur <= endTok && toks[cur].kind == TokenKind::LParen &&
+                   closeTbl[cur] > cur && closeTbl[cur] <= endTok) {
             // Direct function call `foo(...)`
-            int closeP = m_matchingClose[cur];
+            int closeP = closeTbl[cur];
             cur = closeP + 1;
-            if (cur <= endTok && m_tokens[cur].kind == TokenKind::LBrace &&
-                m_matchingClose[cur] > cur && m_matchingClose[cur] <= endTok) {
-                cur = m_matchingClose[cur] + 1;
+            if (cur <= endTok && toks[cur].kind == TokenKind::LBrace &&
+                closeTbl[cur] > cur && closeTbl[cur] <= endTok) {
+                cur = closeTbl[cur] + 1;
             }
             if (const SymbolEntry* varEntry = lookupLexicalSymbol(baseName, line, column, false)) {
                 if (varEntry->type && (varEntry->type->isFunction() || varEntry->type->isClosure())) {
@@ -2094,49 +2140,49 @@ TypePtr SymbolQueryEngine::evaluateTokenRangeType(int startTok, int endTok, int 
 
     // 2. Apply postfix operators (.member, ->member, [index], (args))
     while (cur <= endTok && curType) {
-        TokenKind k = m_tokens[cur].kind;
-        if (k == TokenKind::Dot || isMemberArrowToken(cur)) {
+        TokenKind k = toks[cur].kind;
+        if (k == TokenKind::Dot || isArrowAt(cur)) {
             cur++;
             if (cur > endTok) break;
-            std::string memName = m_tokens[cur].lexeme;
+            std::string memName = toks[cur].lexeme;
             cur++;
 
             bool isCall = false;
             int argCount = 0;
-            if (cur <= endTok && m_tokens[cur].kind == TokenKind::LParen &&
-                m_matchingClose[cur] > cur && m_matchingClose[cur] <= endTok) {
+            if (cur <= endTok && toks[cur].kind == TokenKind::LParen &&
+                closeTbl[cur] > cur && closeTbl[cur] <= endTok) {
                 isCall = true;
-                int closeP = m_matchingClose[cur];
+                int closeP = closeTbl[cur];
                 if (closeP > cur + 1) {
                     argCount = 1;
                     int depth = 0;
                     for (int t = cur + 1; t < closeP; ++t) {
-                        TokenKind tk = m_tokens[t].kind;
+                        TokenKind tk = toks[t].kind;
                         if (tk == TokenKind::LParen || tk == TokenKind::LBracket || tk == TokenKind::LBrace) depth++;
                         else if (tk == TokenKind::RParen || tk == TokenKind::RBracket || tk == TokenKind::RBrace) depth--;
                         else if (depth == 0 && tk == TokenKind::Comma) argCount++;
                     }
                 }
                 cur = closeP + 1;
-                if (cur <= endTok && m_tokens[cur].kind == TokenKind::LBrace &&
-                    m_matchingClose[cur] > cur && m_matchingClose[cur] <= endTok) {
+                if (cur <= endTok && toks[cur].kind == TokenKind::LBrace &&
+                    closeTbl[cur] > cur && closeTbl[cur] <= endTok) {
                     argCount++;
-                    cur = m_matchingClose[cur] + 1;
+                    cur = closeTbl[cur] + 1;
                 }
-            } else if (cur <= endTok && m_tokens[cur].kind == TokenKind::LBrace &&
-                       m_matchingClose[cur] > cur && m_matchingClose[cur] <= endTok) {
+            } else if (cur <= endTok && toks[cur].kind == TokenKind::LBrace &&
+                       closeTbl[cur] > cur && closeTbl[cur] <= endTok) {
                 isCall = true;
                 argCount = 1;
-                cur = m_matchingClose[cur] + 1;
+                cur = closeTbl[cur] + 1;
             }
 
             curType = resolveFieldOrMethodResultType(curType, memName, isCall, argCount, {});
-        } else if (k == TokenKind::LBracket && m_matchingClose[cur] > cur && m_matchingClose[cur] <= endTok) {
-            int closeB = m_matchingClose[cur];
+        } else if (k == TokenKind::LBracket && closeTbl[cur] > cur && closeTbl[cur] <= endTok) {
+            int closeB = closeTbl[cur];
             bool isSlice = false;
             int depth = 0;
             for (int t = cur + 1; t < closeB; ++t) {
-                TokenKind tk = m_tokens[t].kind;
+                TokenKind tk = toks[t].kind;
                 if (tk == TokenKind::LParen || tk == TokenKind::LBracket || tk == TokenKind::LBrace) depth++;
                 else if (tk == TokenKind::RParen || tk == TokenKind::RBracket || tk == TokenKind::RBrace) depth--;
                 else if (depth == 0 && (tk == TokenKind::Colon || tk == TokenKind::DotDot)) {
@@ -2160,9 +2206,9 @@ TypePtr SymbolQueryEngine::evaluateTokenRangeType(int startTok, int endTok, int 
                 } else if (raw && raw->isPointer()) {
                     curType = raw->pointerBase;
                 } else if (raw && raw->isTuple() && cur + 1 < closeB &&
-                           m_tokens[cur + 1].kind == TokenKind::IntegerLiteral) {
+                           toks[cur + 1].kind == TokenKind::IntegerLiteral) {
                     try {
-                        size_t idx = std::stoul(m_tokens[cur + 1].lexeme);
+                        size_t idx = std::stoul(toks[cur + 1].lexeme);
                         curType = idx < raw->tupleElementTypes.size() ? raw->tupleElementTypes[idx] : nullptr;
                     } catch (...) {
                         curType = nullptr;
@@ -2172,14 +2218,14 @@ TypePtr SymbolQueryEngine::evaluateTokenRangeType(int startTok, int endTok, int 
                 }
             }
             cur = closeB + 1;
-        } else if (k == TokenKind::LParen && m_matchingClose[cur] > cur && m_matchingClose[cur] <= endTok) {
+        } else if (k == TokenKind::LParen && closeTbl[cur] > cur && closeTbl[cur] <= endTok) {
             TypePtr raw = unwrapAlias(curType);
             if (raw && (raw->isFunction() || raw->isClosure())) {
                 curType = raw->returnType;
             } else {
                 curType = nullptr;
             }
-            cur = m_matchingClose[cur] + 1;
+            cur = closeTbl[cur] + 1;
         } else {
             break;
         }
@@ -2238,24 +2284,14 @@ TypePtr SymbolQueryEngine::deduceExpressionType(const std::string& exprStr, int 
     if (exprStr.empty()) return nullptr;
     Lexer lex("", exprStr);
     std::vector<Token> exprTokens = lex.tokenize();
-    // Remove EOF
     while (!exprTokens.empty() && exprTokens.back().kind == TokenKind::EndOfFile) {
         exprTokens.pop_back();
     }
     if (exprTokens.empty()) return nullptr;
 
-    // Build temporary SymbolQueryEngine-like token evaluation by matching against local tokens or evaluating directly
-    // For simple dot/arrow/scope expressions, evaluate on a transient copy of tokens? Even cleaner:
-    // Temporarily run evaluateTokenRangeType on a sub-engine or inline mini evaluator.
-    SymbolQueryEngine temp(m_program, exprTokens, m_symbolTable, m_originalDecls);
-    // Copy scopes/symbols? Actually temp only needs lexical lookup at (line, column) from *this!
-    // Wait: we can evaluate parts directly using *this if exprStr is a dot/arrow/scope chain or simple call!
+    std::vector<int> exprClose = computeMatchingBraces(exprTokens);
     int endIdx = static_cast<int>(exprTokens.size()) - 1;
-    // Note: temp has m_tokens = exprTokens, m_matchingClose computed, and same scopes/symbols!
-    // To preserve lexical scope lookup at (line, column), reuse *this's symbols via a helper?
-    // Actually temp already built the exact same m_scopes and m_symbols from m_program and m_originalDecls!
-    // The only difference is temp's nameLoc uses temp's tokens, so use line/col lookup carefully:
-    return temp.evaluateTokenRangeType(0, endIdx, line, column);
+    return evaluateTokenRangeType(0, endIdx, line, column, &exprTokens, &exprClose);
 }
 
 void SymbolQueryEngine::populateTypeMembers(

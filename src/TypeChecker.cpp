@@ -711,8 +711,19 @@ TypePtr TypeChecker::resolveTypeAST(TypeASTPtr ast) {
           Symbol* argSym = m_symbolTable.lookupType(argsStr);
           if (argSym && argSym->type) {
             tArgs.push_back(argSym->type);
+          } else if (argsStr == "true" || argsStr == "false") {
+            tArgs.push_back(Type::makeConstValue(
+                argsStr, argsStr == "true" ? 1 : 0,
+                Type::makePrimitive("bool")));
+          } else if (!argsStr.empty() &&
+                     std::all_of(argsStr.begin(), argsStr.end(), [](unsigned char ch) {
+                       return std::isdigit(ch) != 0;
+                     })) {
+            tArgs.push_back(Type::makeConstValue(
+                argsStr, std::stoll(argsStr), Type::makePrimitive("int")));
           } else {
-            tArgs.push_back(Type::makePrimitive(argsStr));
+            diagError(ast->loc, "E0412", "Unknown type '" + argsStr + "'");
+            return Type::makeError();
           }
           pType = Type::makeStruct(baseName, tArgs);
           instantiateType(pType, ast->loc);
@@ -777,13 +788,16 @@ TypePtr TypeChecker::resolveTypeAST(TypeASTPtr ast) {
   }
 
   if (!sym) {
-    std::vector<TypePtr> resolvedArgs;
-    for (const auto& argAst : ast->templateArgs) {
-      resolvedArgs.push_back(resolveTypeAST(argAst));
+    // Compiler-internal slice representation synthesized by makeTypeASTFromType.
+    if (ast->name == "Slice" && ast->templateArgs.size() == 1) {
+      std::vector<TypePtr> resolvedArgs;
+      resolvedArgs.push_back(resolveTypeAST(ast->templateArgs[0]));
+      auto st = Type::makeStruct(ast->name, resolvedArgs);
+      st->isConst = ast->isConst;
+      return st;
     }
-    auto st = Type::makeStruct(ast->name, resolvedArgs);
-    st->isConst = ast->isConst;
-    return st;
+    diagError(ast->loc, "E0412", "Unknown type '" + ast->name + "'");
+    return Type::makeError();
   }
 
   if (sym->isTypeAlias && sym->aliasAST) {
@@ -6131,7 +6145,10 @@ TypePtr TypeChecker::checkMemberAccessCall(
     std::shared_ptr<CallExprAST> expr,
     std::shared_ptr<MemberAccessExprAST> memAccess, TypePtr expectedType) {
   TypePtr objType = checkExpression(memAccess->object);
-  TypePtr rawObjType = objType ? objType->underlyingType() : nullptr;
+  if (!objType || objType->kind == TypeKind::Error) {
+    return Type::makeError();
+  }
+  TypePtr rawObjType = objType->underlyingType();
   if (rawObjType && rawObjType->isPointer() && rawObjType->pointerBase) {
     rawObjType = rawObjType->pointerBase->underlyingType();
   }
@@ -6213,11 +6230,12 @@ TypePtr TypeChecker::checkMemberAccessCall(
       return fType->returnType ? fType->returnType
                                : Type::makePrimitive("void");
     }
-    return Type::makePrimitive("void");
   }
 
   diagError(expr->loc, "E0599",
-            "Unknown function or method '" + memAccess->memberName + "'");
+            "Unknown function or method '" + memAccess->memberName + "'" +
+                (rawObjType ? (" on type '" + rawObjType->toString() + "'")
+                            : ""));
   return Type::makeError();
 }
 
@@ -6947,10 +6965,11 @@ TypePtr TypeChecker::checkStaticMethodCallExpr(
 
 TypePtr TypeChecker::checkMemberAccessExpr(std::shared_ptr<MemberAccessExprAST> expr) {
   TypePtr objType = checkExpression(expr->object);
-
-  if (objType) {
-    objType = objType->underlyingType();
+  if (!objType || objType->kind == TypeKind::Error) {
+    return Type::makeError();
   }
+
+  objType = objType->underlyingType();
 
   bool objIsConst = false;
   if (objType && objType->isPointer()) {
@@ -8015,8 +8034,40 @@ TypePtr TypeChecker::checkSwitchExpr(std::shared_ptr<SwitchExprAST> expr,
       }
     }
 
+    auto isDivergingBranch = [](const auto& self, ExprPtr branch) -> bool {
+      if (!branch) return false;
+      if (auto blk = std::dynamic_pointer_cast<BlockExprAST>(branch)) {
+        if (!blk->yieldExpr && !blk->statements.empty()) {
+          const auto& last = blk->statements.back();
+          if (std::dynamic_pointer_cast<ReturnStmtAST>(last) ||
+              std::dynamic_pointer_cast<BreakStmtAST>(last) ||
+              std::dynamic_pointer_cast<ContinueStmtAST>(last)) {
+            return true;
+          }
+        }
+        return false;
+      }
+      if (auto nestedSw = std::dynamic_pointer_cast<SwitchExprAST>(branch)) {
+        if (nestedSw->cases.empty()) return false;
+        bool hasDefault = false;
+        for (const auto& nc : nestedSw->cases) {
+          if (!nc.patternAst && !nc.pattern && !nc.patternType) {
+            hasDefault = true;
+          }
+          if (!self(self, nc.body)) return false;
+        }
+        return hasDefault;
+      }
+      return false;
+    };
+
     if (c.body) {
-      TypePtr bodyType = checkExpression(c.body, expectedType);
+      const bool diverges = isDivergingBranch(isDivergingBranch, c.body);
+      TypePtr bodyType = checkExpression(c.body, diverges ? nullptr : expectedType);
+      if (diverges) {
+        m_symbolTable.exitScope();
+        continue;
+      }
       if (expectedType) {
         if (!isAssignable(bodyType, expectedType)) {
           error(c.body->loc,

@@ -437,17 +437,91 @@ void init_project(args::Subparser& parser) {
   std::cout << "  src/main.g" << std::endl;
 }
 
+void repl(const ModuleResolver* resolver = nullptr) {
+  bool run = true;
+  std::string code = "";
+  std::string filePath = "g.repl";
+  while (run) {
+    std::string line;
+    std::cin >> line;
+    if (line.empty()) {
+      Lexer lexer(filePath, code);
+      std::vector<Token> tokens = lexer.tokenize();
+      Parser parser(tokens);
+      auto ast = parser.parseProgram();
+
+      TypeChecker typeChecker;
+      if (resolver) {
+        typeChecker.setModuleResolver(resolver);
+      }
+      TypeCheckResult checkResult = typeChecker.check(ast);
+
+      GoCodeGen codeGen;
+      std::string goCode;
+
+      bool hasErrors =
+      lexer.hasErrors() || parser.hasErrors() || checkResult.hasErrors();
+
+      if (ast) {
+        goCode = codeGen.generate(checkResult.astNodesToCodeGen, ast->topStatements,
+                                  checkResult.usedAttributes);
+        if (codeGen.hasErrors()) {
+          hasErrors = true;
+        }
+      }
+
+      std::unordered_map<std::string, std::vector<std::string>> lineCache;
+      lineCache[filePath] = [&]() {
+        std::vector<std::string> lines;
+        std::istringstream iss(code);
+        std::string l;
+        while (std::getline(iss, l)) lines.push_back(l);
+        return lines;
+      }();
+
+      for (const auto& warn : checkResult.warnings) {
+        report_diagnostic(warn, "W0001", lineCache);
+      }
+
+      if (hasErrors) {
+        for (const auto& err : lexer.errors()) {
+          report_diagnostic(err, "E0001", lineCache);
+        }
+        for (const auto& err : parser.errors()) {
+          report_diagnostic(err, "E0002", lineCache);
+        }
+        for (const auto& err : checkResult.errors) {
+          report_diagnostic(err, "E0300", lineCache);
+        }
+        for (const auto& err : codeGen.errors()) {
+          report_diagnostic(err, "E0900", lineCache);
+        }
+      }
+
+    }
+    code += line;
+  }
+
+}
+
 void run(args::Subparser& parser) {
   args::Positional<std::string> file(parser, "FILE", "Source file to run.",
                                      args::Options::None);
   args::Group commands(parser, "extras");
   args::Flag _stdout(parser, "stdout", "lsp use stdio", {"stdio"});
-  args::Flag lsp(parser, "lsp", "Start the lsp server", {"lsp"});
+  args::Flag lsp(parser, "lsp", "start the lsp server", {"lsp"});
+  args::Flag _repl(parser, "repl", "start the repl mode", {"repl"});
 
   parser.Parse();
 
+  if (_repl) {
+    repl();
+    return;
+  }
+
   if (lsp || _stdout) {
     LSPServerConfig config;
+    config.executablePath = g_executablePath;
     LSPServer server(config);
     server.run();
     return;
