@@ -21,6 +21,8 @@ static const char *compiler_sources[] = {
     "src/Parser.cpp",
     "src/Type.cpp",
     "src/SymbolTable.cpp",
+    "src/ModuleResolver.cpp",
+    "src/Project.cpp",
     "src/TypeChecker.cpp",
     "src/GoCodeGen.cpp",
     "src/SymbolQuery.cpp",
