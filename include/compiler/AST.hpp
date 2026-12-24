@@ -246,6 +246,26 @@ public:
     std::string toTreeString(int indent = 0) const override;
 };
 
+enum class FFIRuntimeKind {
+    None,
+    Golang,
+    CGO
+};
+
+struct FunctionFFIInfo {
+    FFIRuntimeKind runtime{FFIRuntimeKind::None};
+    std::string linkName;              // e.g. "DoStuff", "fmt.Println", "malloc"
+    std::string packagePath;           // e.g. "fmt", "math", "github.com/user/pkg"
+    std::string packageAlias;          // optional alias, defaults to last segment of packagePath
+    std::vector<std::string> cHeaders;   // e.g. "stdlib.h", "math.h"
+    std::vector<std::string> cCFlags;    // e.g. "-Wall", "-I./include"
+    std::vector<std::string> cCppFlags;  // e.g. "-DFOO=1"
+    std::vector<std::string> cLdFlags;   // e.g. "-lm"
+    std::vector<std::string> cPkgConfig; // e.g. "gtk+-3.0"
+    bool isExtern{false};
+    bool isCAbi{false};
+};
+
 class CallExprAST : public ExprAST {
 public:
     ExprPtr callee;
@@ -260,6 +280,7 @@ public:
     std::vector<TypePtr> targetParamTypes;
     TypePtr targetReturnType{nullptr};
     bool targetVariadic{false};
+    FunctionFFIInfo targetFFI;
     CallExprAST(Location l, ExprPtr cal, std::vector<TypeASTPtr> tArgs, std::vector<ExprPtr> args)
         : ExprAST(std::move(l)), callee(std::move(cal)), templateArgs(std::move(tArgs)), arguments(std::move(args)) {}
     CallExprAST(Location l, ExprPtr cal, std::vector<ExprPtr> args)
@@ -276,6 +297,8 @@ public:
     std::string targetMangledName;
     std::vector<TypePtr> targetParamTypes;
     TypePtr targetReturnType{nullptr};
+    bool targetVariadic{false};
+    FunctionFFIInfo targetFFI;
     StaticMethodCallExprAST(Location l, std::string target, std::string method, std::vector<TypeASTPtr> tArgs, std::vector<ExprPtr> args)
         : ExprAST(std::move(l)), targetType(std::move(target)), methodName(std::move(method)), templateArgs(std::move(tArgs)), arguments(std::move(args)) {}
     std::string toTreeString(int indent = 0) const override;
@@ -672,6 +695,7 @@ public:
     ExprPtr body;  // Note:  Either BlockExpr or shorthand expression
     bool isShorthand{false};
     Location endLoc;
+    FunctionFFIInfo ffi;
 
     FunctionDeclAST(Location l, std::string n, std::string ownerType, std::vector<std::string> tParams,
                     std::vector<ParamDecl> params, TypeASTPtr retType, ExprPtr b, bool shorthand = false)

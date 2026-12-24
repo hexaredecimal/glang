@@ -28,7 +28,7 @@ namespace Glang {
 
 struct LSPServerConfig {
     bool verbose{false};
-    int indexDebounceMs{500};
+    int indexDebounceMs{120};
     bool indexOnOpen{true};
     std::string executablePath;
     std::shared_ptr<const ModuleResolver> moduleResolver;
@@ -110,7 +110,10 @@ struct DocumentState {
     std::string filePath;     // Normalized filesystem path (or virtual identifier)
     std::string text;
     std::shared_ptr<const std::vector<size_t>> lineStarts;
+    uint64_t textHash{0};
+    uint64_t indexedTextHash{0};
     int version{0};
+    int indexedVersion{0};
     bool isIndexed{false};
     bool dirty{false};
     uint64_t indexGeneration{0};
@@ -144,12 +147,22 @@ public:
     std::shared_ptr<const DocumentState> getDocument(const std::string& uriOrPath) const;
     bool hasDocument(const std::string& uriOrPath) const;
     std::vector<std::shared_ptr<const DocumentState>> allDocuments() const;
+    std::vector<std::string> findDependentDocuments(const std::string& changedUriOrPath) const;
+    std::shared_ptr<const ModuleResolver> moduleResolver() const;
     size_t size() const;
+
+    // Live completion helpers (sanitized copy for incomplete dot/scope expressions;
+    // direct import path & selective import completion).
+    std::shared_ptr<const SymbolQueryEngine> buildCompletionEngineAt(
+        const std::string& uriOrPath, int line, int column) const;
+    CompletionQueryResult completeImportAt(
+        const std::string& uriOrPath, int line, int column) const;
 
     WorkspaceIndex& workspaceIndex() { return m_workspaceIndex; }
     const WorkspaceIndex& workspaceIndex() const { return m_workspaceIndex; }
     IndexStats stats() const;
 
+    static uint64_t computeTextHash(const std::string& text);
     static DocumentSignature extractSignature(const std::string& text);
     static std::shared_ptr<const std::vector<size_t>> computeLineStarts(const std::string& text);
 
@@ -204,8 +217,12 @@ public:
     void closeDocument(const std::string& uri);
     std::shared_ptr<const DocumentState> getDocument(const std::string& uriOrPath) const;
 
-    // Non-real-time background indexing API.
+    // Re-index immediately if stale and return the fresh document snapshot.
+    std::shared_ptr<const DocumentState> ensureFreshDocument(const std::string& uriOrPath);
+
+    // Debounced background indexing API.
     void scheduleIndexIfNeeded(const std::string& uriOrPath, bool force = false, int delayMs = -1);
+    void scheduleDependentsIfNeeded(const std::string& changedUriOrPath, int delayMs = -1);
     void flushPendingIndex();
     void setIndexedCallback(IndexedCallback cb);
     IndexStats indexStats() const;

@@ -5,6 +5,8 @@
 #include "CompilerError.hpp"
 
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace Glang {
@@ -46,12 +48,49 @@ class GoCodeGen {
   std::string indent(int level) const;
   void error(const Location& location, const std::string& message);
 
+  const FunctionFFIInfo* lookupFFI(const std::string& mangledName,
+                                   const FunctionFFIInfo& inlineFFI) const;
+  std::string registerGolangFFICall(const FunctionFFIInfo& ffi,
+                                    const std::string& fallbackName);
+  std::string emitCGOFFICall(const FunctionFFIInfo& ffi,
+                             const std::string& fallbackName,
+                             const std::vector<ExprPtr>& args,
+                             const std::vector<TypePtr>& paramTypes,
+                             TypePtr returnType,
+                             const std::string& receiverCode = "",
+                             TypePtr receiverType = nullptr);
+  std::string marshalArgToCGO(ExprPtr argExpr,
+                              const std::string& argCode,
+                              TypePtr targetType,
+                              const std::string& cSymbol,
+                              size_t paramIndex);
+  std::string marshalReturnFromCGO(const std::string& callExpr,
+                                   TypePtr returnType);
+
+  std::string emitGolangMultiReturnCall(const std::string& callExpr,
+                                        TypePtr returnType);
+
   std::vector<Error> m_errors;
   std::vector<std::shared_ptr<UnionDeclAST>> m_unions;
   TypePtr m_currentReturnType;
   size_t m_tempId{0};
   bool m_hasIntMain{false};
   bool m_hasNumericConstraints{false};
+
+  std::unordered_map<std::string, FunctionFFIInfo> m_ffiByMangledName;
+  std::vector<std::pair<std::string, std::string>> m_usedGoImports; // (path, alias)
+  std::unordered_set<std::string> m_usedGoImportPaths;
+  std::vector<std::string> m_usedCgoHeaders;
+  std::unordered_set<std::string> m_seenCgoHeaders;
+  std::vector<std::string> m_usedCgoCFlags;
+  std::unordered_set<std::string> m_seenCgoCFlags;
+  std::vector<std::string> m_usedCgoCppFlags;
+  std::unordered_set<std::string> m_seenCgoCppFlags;
+  std::vector<std::string> m_usedCgoLdFlags;
+  std::unordered_set<std::string> m_seenCgoLdFlags;
+  std::vector<std::string> m_usedCgoPkgConfigs;
+  std::unordered_set<std::string> m_seenCgoPkgConfigs;
+  bool m_usesCgo{false};
 };
 
 }  // namespace Glang

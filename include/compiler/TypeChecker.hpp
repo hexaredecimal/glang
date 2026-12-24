@@ -264,6 +264,41 @@ private:
     std::map<std::string, std::shared_ptr<StructDeclAST>> m_attributeStructDecls;
     std::set<std::pair<const ASTNode*, size_t>> m_recordedAttributeSites;
     std::set<std::string> m_validatedAttributeStructs;
+    struct PendingDeferredCall {
+        std::shared_ptr<CallExprAST> call;
+        Symbol* fnSym{nullptr};
+        std::map<std::string, TypePtr> bindings;
+        TypePtr rawReturnType;
+        Location loc;
+    };
+    struct DeferredStaticInit {
+        std::shared_ptr<StaticMethodCallExprAST> call;
+        std::shared_ptr<CallExprAST> freeCall;
+        std::shared_ptr<StructInitExprAST> structInit;
+        std::shared_ptr<VarDeclStmtAST> varDecl;
+        Symbol* smSym{nullptr};
+        TypePtr rawReturnType;
+        std::map<std::string, TypePtr> initialBindings;
+        std::vector<PendingDeferredCall> pendingCalls;
+        Location loc;
+    };
+    void finalizeDeferredStaticInit(const std::string& varName,
+                                    TypePtr concreteType,
+                                    const Location& loc);
+    bool canSpecializeDeferredGenericStruct(
+        TypePtr argType, TypePtr expectedType,
+        const std::map<std::string, TypePtr>& bindings) const;
+    TypePtr tryDeferredPartialUfcsMatch(
+        std::shared_ptr<CallExprAST> expr,
+        std::shared_ptr<MemberAccessExprAST> memAccess,
+        TypePtr objType,
+        const std::vector<Symbol*>& candidates,
+        TypePtr expectedReturnType);
+
+    bool m_inAutoVarInit{false};
+    DeferredStaticInit m_pendingDeferredStaticInit;
+    std::map<std::string, DeferredStaticInit> m_deferredStaticInits;
+    std::map<const ASTNode*, std::string> m_deferredReturnVars;
     std::map<std::string, std::shared_ptr<ClosureExprAST>> m_autoClosureVars;
 
     // Note:  Deduplication trackers for instantiated functions/types

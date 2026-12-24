@@ -22,6 +22,7 @@ struct SymbolMember {
     std::string file;
     int declLine{0};
     int declColumn{0};
+    int sortPriority{0};
 };
 
 struct SymbolQueryResult {
@@ -48,7 +49,15 @@ enum class CompletionContextKind {
     None,
     Lexical,
     Member,
-    Scope
+    Scope,
+    Import
+};
+
+struct ImportContextInfo {
+    bool isImport{false};
+    bool isSelective{false};
+    std::string modulePath;  // Parent prefix for module completion, or target module for selective import
+    std::string prefix;      // Partial identifier currently being typed
 };
 
 struct CompletionItemInfo {
@@ -56,7 +65,7 @@ struct CompletionItemInfo {
     std::string detail;
     std::string kind;  // "variable", "parameter", "constant", "function", "method",
                        // "static_method", "struct", "union", "enum", "enum_member",
-                       // "field", "property", "type_alias", "keyword"
+                       // "field", "property", "type_alias", "keyword", "module", "package"
     std::string doc;
     std::string insertText;
     int sortPriority{0};
@@ -107,6 +116,38 @@ struct DocumentSymbolInfo {
     std::vector<DocumentSymbolInfo> children;
 };
 
+struct ReferenceLocationInfo {
+    std::string file;
+    int line{1};
+    int column{1};
+    int endLine{1};
+    int endColumn{1};
+    bool isDeclaration{false};
+};
+
+struct FoldingRangeInfo {
+    int startLine{1};
+    int startColumn{1};
+    int endLine{1};
+    int endColumn{1};
+    std::string kind;  // "region"
+};
+
+struct SemanticTokenInfo {
+    int line{1};       // 1-based
+    int column{1};     // 1-based
+    int length{0};
+    int tokenType{0};  // Index into semanticTokenLegend()
+    int modifiers{0};  // Bitmask into semanticTokenModifiers()
+};
+
+struct InlayHintInfo {
+    int line{1};
+    int column{1};
+    std::string label;
+    std::string kind;  // "type"
+};
+
 class SymbolQueryEngine {
 public:
     SymbolQueryEngine(std::shared_ptr<ProgramAST> program,
@@ -131,6 +172,24 @@ public:
     // Hierarchical document symbols
     std::vector<DocumentSymbolInfo> documentSymbols() const;
 
+    // References, highlights, rename, and type definition
+    std::vector<ReferenceLocationInfo> findReferences(const std::string& file,
+                                                      int line,
+                                                      int column,
+                                                      bool includeDeclaration = true) const;
+    SymbolQueryResult typeDefinitionAt(const std::string& file, int line, int column) const;
+
+    // Structural folding ranges, semantic tokens, and inlay hints
+    std::vector<FoldingRangeInfo> foldingRanges() const;
+    std::vector<SemanticTokenInfo> semanticTokens() const;
+    std::vector<InlayHintInfo> inlayHints(int startLine, int endLine) const;
+
+    static const std::vector<std::string>& semanticTokenLegend();
+    static const std::vector<std::string>& semanticTokenModifiers();
+    static std::string formatDocument(const std::string& text,
+                                      int tabSize = 4,
+                                      bool insertSpaces = true);
+
     // General query (exact/scoped/member/symbolName)
     SymbolQueryResult query(const std::string& file, int line, int column, const std::string& symbolName = "") const;
 
@@ -146,6 +205,9 @@ public:
 
     // Deduce type of an expression string in lexical context
     TypePtr deduceExpressionType(const std::string& exprStr, int line = 0, int column = 0) const;
+
+    // Fast import statement completion analysis directly on raw text
+    static ImportContextInfo analyzeImportContext(const std::string& text, int line, int column);
 
     struct Candidate {
         std::string name;
@@ -204,7 +266,7 @@ private:
     };
 
     struct CursorContext {
-        enum class Kind { None, Identifier, Member, Scope };
+        enum class Kind { None, Identifier, Member, Scope, Import };
         Kind kind{Kind::None};
         int tokenIdx{-1};
         std::string tokenLexeme;
@@ -213,6 +275,7 @@ private:
         int receiverStartTok{-1};
         int receiverEndTok{-1};
         bool isArrow{false};
+        bool isSelectiveImport{false};
     };
 
     void buildIndex();
@@ -252,8 +315,10 @@ private:
     TypePtr resolveReceiverTypeAt(int startTok, int endTok, int line, int column) const;
     TypePtr resolveFieldOrMethodResultType(TypePtr recvType, const std::string& memberName, bool isCall, int argCount, const std::vector<TypePtr>& argTypes) const;
     TypePtr resolveTypeAstFallback(const TypeASTPtr& ast) const;
+    std::vector<Type::Field> resolvedFieldsForType(TypePtr rawType) const;
     std::string formatTypeAst(const TypeASTPtr& ast) const;
     std::string formatFunctionSignature(const std::shared_ptr<FunctionDeclAST>& fDecl, const TypePtr& fnType, const std::string& displayName) const;
+    std::string formatFunctionSignature(const std::shared_ptr<FunctionDeclAST>& fDecl, const TypePtr& fnType, const std::string& displayName, const std::map<std::string, TypePtr>& bindings) const;
 
     SymbolQueryResult buildResultFromEntry(const SymbolEntry* entry, const std::string& queryFile, int line, int column) const;
     SymbolQueryResult resolveMemberOnType(TypePtr type, const std::string& memberName, const std::string& queryFile, int line, int column, const std::string& targetMangled = "", int argCount = -1) const;

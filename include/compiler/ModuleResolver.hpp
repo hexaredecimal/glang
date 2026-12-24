@@ -13,6 +13,13 @@ struct ResolvedModule {
   std::string source;
 };
 
+struct ModuleCompletionCandidate {
+  std::string name;
+  std::string fullPath;
+  bool isPackage{false};
+  std::filesystem::path filePath;
+};
+
 class ModuleResolver {
  public:
   ModuleResolver();
@@ -24,6 +31,10 @@ class ModuleResolver {
 
   std::optional<ResolvedModule> load(
       const std::string& moduleName,
+      const std::string& importerPath = {}) const;
+
+  std::vector<ModuleCompletionCandidate> listModules(
+      const std::string& parentPrefix = "",
       const std::string& importerPath = {}) const;
 
  private:
