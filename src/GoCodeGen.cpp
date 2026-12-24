@@ -428,6 +428,11 @@ std::string GoCodeGen::type(TypePtr value) const {
       if (normalized->name == "nullptr_t") return "any";
       return normalized->name;
     case TypeKind::Pointer:
+      if (normalized->pointerBase &&
+          normalized->pointerBase->underlyingType() &&
+          normalized->pointerBase->underlyingType()->isVoid()) {
+        return "unsafe.Pointer";
+      }
       return "*" + type(normalized->pointerBase);
     case TypeKind::Array:
       return "[" + std::to_string(normalized->arraySize) + "]" +
@@ -492,7 +497,17 @@ std::string GoCodeGen::type(TypeASTPtr value) const {
       !containsGenericTypeParam(value->inferredType)) {
     return type(value->inferredType);
   }
-  if (value->isPointer) return "*" + type(value->pointerBase);
+  if (value->isPointer) {
+    if (value->pointerBase) {
+      const std::string baseName = value->pointerBase->resolvedName.empty()
+                                       ? value->pointerBase->name
+                                       : value->pointerBase->resolvedName;
+      if (baseName == "void" && !value->pointerBase->isPointer) {
+        return "unsafe.Pointer";
+      }
+    }
+    return "*" + type(value->pointerBase);
+  }
   if (value->isArray && !value->isRuntimeSizedArray) {
     std::string size = std::to_string(value->arraySize);
     if (value->arraySizeExpr) {
@@ -711,7 +726,7 @@ std::string GoCodeGen::unionDecl(std::shared_ptr<UnionDeclAST> value) {
 
 std::string GoCodeGen::function(std::shared_ptr<FunctionDeclAST> value) {
   if (!value) return "";
-  if (!value->body) return "";
+  if (!value->body || value->ffi.runtime != FFIRuntimeKind::None) return "";
   std::ostringstream out;
   const std::string constraint =
       needsNumericConstraint(value) ? "__GlangNumber" : "any";
@@ -1340,10 +1355,16 @@ std::string GoCodeGen::expression(ExprPtr value) {
   if (auto node = std::dynamic_pointer_cast<BoolLiteralExprAST>(value))
     return node->value ? "true" : "false";
   if (std::dynamic_pointer_cast<NullLiteralExprAST>(value)) return "nil";
-  if (auto node = std::dynamic_pointer_cast<IdentifierExprAST>(value))
-    return identifier(node->targetMangledName.empty()
-                          ? node->name
-                          : node->targetMangledName);
+  if (auto node = std::dynamic_pointer_cast<IdentifierExprAST>(value)) {
+    const std::string lookupKey =
+        node->targetMangledName.empty() ? node->name : node->targetMangledName;
+    if (const FunctionFFIInfo* ffi = lookupFFI(lookupKey, FunctionFFIInfo{})) {
+      if (ffi->runtime == FFIRuntimeKind::Golang) {
+        return registerGolangFFICall(*ffi, node->name);
+      }
+    }
+    return identifier(lookupKey);
+  }
   if (auto node = std::dynamic_pointer_cast<ScopedIdentifierExprAST>(value))
     return identifier(node->scopeName + "_" + node->memberName);
   if (auto node = std::dynamic_pointer_cast<BinaryExprAST>(value)) {
@@ -1493,21 +1514,22 @@ std::string GoCodeGen::expression(ExprPtr value) {
     }
     auto memberCallee =
         std::dynamic_pointer_cast<MemberAccessExprAST>(node->callee);
-    std::string result;
-    if (!node->targetMangledName.empty()) {
-      result = identifier(node->targetMangledName);
-    } else if (callee) {
-      result = identifier(callee->name);
-    } else {
-      result = expression(node->callee);
-    }
-    result += "(";
+    const std::string fallbackName =
+        callee ? callee->name
+               : (memberCallee ? memberCallee->memberName : std::string());
+    const FunctionFFIInfo* ffi =
+        lookupFFI(node->targetMangledName.empty() ? fallbackName
+                                                  : node->targetMangledName,
+                  node->targetFFI);
+
     bool hasReceiver = false;
+    std::string receiverCode;
+    TypePtr receiverType = nullptr;
     if (memberCallee && !node->targetMangledName.empty()) {
-      std::string receiver = expression(memberCallee->object);
-      TypePtr receiverType = memberCallee->object
-                                 ? memberCallee->object->inferredType
-                                 : nullptr;
+      receiverCode = expression(memberCallee->object);
+      receiverType = memberCallee->object
+                         ? memberCallee->object->inferredType
+                         : nullptr;
       TypePtr parameterType =
           node->targetParamTypes.empty() ? nullptr
                                          : node->targetParamTypes.front();
@@ -1517,10 +1539,34 @@ std::string GoCodeGen::expression(ExprPtr value) {
           receiverType ? receiverType->underlyingType() : nullptr;
       if (normalizedParameter && normalizedParameter->isPointer() &&
           (!normalizedReceiver || !normalizedReceiver->isPointer())) {
-        receiver = "&(" + receiver + ")";
+        receiverCode = "&(" + receiverCode + ")";
+        receiverType = Type::makePointer(normalizedReceiver);
       }
-      result += receiver;
       hasReceiver = true;
+    }
+
+    if (ffi && ffi->runtime == FFIRuntimeKind::CGO) {
+      return emitCGOFFICall(*ffi, fallbackName, node->arguments,
+                            node->targetParamTypes,
+                            node->targetReturnType ? node->targetReturnType
+                                                   : node->inferredType,
+                            hasReceiver ? receiverCode : "",
+                            hasReceiver ? receiverType : nullptr);
+    }
+
+    std::string result;
+    if (ffi && ffi->runtime == FFIRuntimeKind::Golang) {
+      result = registerGolangFFICall(*ffi, fallbackName);
+    } else if (!node->targetMangledName.empty()) {
+      result = identifier(node->targetMangledName);
+    } else if (callee) {
+      result = identifier(callee->name);
+    } else {
+      result = expression(node->callee);
+    }
+    result += "(";
+    if (hasReceiver) {
+      result += receiverCode;
     }
     const size_t paramOffset = hasReceiver ? 1 : 0;
     for (size_t i = 0; i < node->arguments.size(); ++i) {
@@ -1533,7 +1579,13 @@ std::string GoCodeGen::expression(ExprPtr value) {
       result += parameterType ? convert(node->arguments[i], parameterType)
                               : expression(node->arguments[i]);
     }
-    return result + ")";
+    result += ")";
+    if (ffi && ffi->runtime == FFIRuntimeKind::Golang) {
+      TypePtr retType = node->targetReturnType ? node->targetReturnType
+                                               : node->inferredType;
+      return emitGolangMultiReturnCall(result, retType);
+    }
+    return result;
   }
   if (auto node = std::dynamic_pointer_cast<StaticMethodCallExprAST>(value)) {
     if (node->targetType == "std" && node->methodName == "dynamic_cast" &&
@@ -1593,10 +1645,25 @@ std::string GoCodeGen::expression(ExprPtr value) {
       }
       return source->value;
     }
-    std::string result = identifier(node->targetMangledName.empty()
-                                        ? node->targetType + "_" +
-                                              node->methodName
-                                        : node->targetMangledName);
+    const FunctionFFIInfo* ffi =
+        lookupFFI(node->targetMangledName.empty()
+                      ? node->targetType + "::" + node->methodName
+                      : node->targetMangledName,
+                  node->targetFFI);
+    if (ffi && ffi->runtime == FFIRuntimeKind::CGO) {
+      return emitCGOFFICall(*ffi, node->methodName, node->arguments,
+                            node->targetParamTypes,
+                            node->targetReturnType ? node->targetReturnType
+                                                   : node->inferredType);
+    }
+    std::string result;
+    if (ffi && ffi->runtime == FFIRuntimeKind::Golang) {
+      result = registerGolangFFICall(*ffi, node->methodName);
+    } else {
+      result = identifier(node->targetMangledName.empty()
+                              ? node->targetType + "_" + node->methodName
+                              : node->targetMangledName);
+    }
     result += "(";
     for (size_t i = 0; i < node->arguments.size(); ++i) {
       if (i) result += ", ";
@@ -1606,7 +1673,13 @@ std::string GoCodeGen::expression(ExprPtr value) {
       result += parameterType ? convert(node->arguments[i], parameterType)
                               : expression(node->arguments[i]);
     }
-    return result + ")";
+    result += ")";
+    if (ffi && ffi->runtime == FFIRuntimeKind::Golang) {
+      TypePtr retType = node->targetReturnType ? node->targetReturnType
+                                               : node->inferredType;
+      return emitGolangMultiReturnCall(result, retType);
+    }
+    return result;
   }
   if (auto node = std::dynamic_pointer_cast<AssignExprAST>(value)) {
     auto index = std::dynamic_pointer_cast<IndexExprAST>(node->target);
@@ -1852,9 +1925,12 @@ std::string GoCodeGen::expression(ExprPtr value) {
     m_currentReturnType = savedReturnType;
     return "func() " + type(node->inferredType) + " " + bodyCode + "()";
   }
-  if (std::dynamic_pointer_cast<YieldExprAST>(value)) {
-    error(value->loc, "yield expressions require an async runtime");
-    return "nil";
+  if (auto node = std::dynamic_pointer_cast<YieldExprAST>(value)) {
+    if (!node->yieldedExpr) return "";
+    if (m_currentReturnType && !isVoid(m_currentReturnType)) {
+      return convert(node->yieldedExpr, m_currentReturnType);
+    }
+    return expression(node->yieldedExpr);
   }
   error(value->loc, "expression is not supported by the Go backend");
   return "nil";
@@ -2080,6 +2156,17 @@ std::string GoCodeGen::statement(StmtPtr value, int level) {
     }
     return pad + expression(node->expr) + "\n";
   }
+  if (auto node = std::dynamic_pointer_cast<YieldStmtAST>(value)) {
+    if (m_currentReturnType && !isVoid(m_currentReturnType)) {
+      return pad + "return " +
+             (node->value ? convert(node->value, m_currentReturnType) : "") +
+             "\n";
+    }
+    if (node->value) {
+      return pad + expression(node->value) + "\n";
+    }
+    return pad + "return\n";
+  }
   error(value->loc, "statement is not supported by the Go backend");
   return "";
 }
@@ -2108,6 +2195,312 @@ std::string GoCodeGen::block(std::shared_ptr<BlockExprAST> value, int level,
   return result + indent(level) + "}\n";
 }
 
+const FunctionFFIInfo* GoCodeGen::lookupFFI(
+    const std::string& mangledName, const FunctionFFIInfo& inlineFFI) const {
+  if (!mangledName.empty()) {
+    auto it = m_ffiByMangledName.find(mangledName);
+    if (it != m_ffiByMangledName.end() &&
+        it->second.runtime != FFIRuntimeKind::None) {
+      return &it->second;
+    }
+  }
+  if (inlineFFI.runtime != FFIRuntimeKind::None) {
+    return &inlineFFI;
+  }
+  return nullptr;
+}
+
+std::string GoCodeGen::registerGolangFFICall(
+    const FunctionFFIInfo& ffi, const std::string& fallbackName) {
+  std::string symbol = ffi.linkName.empty() ? fallbackName : ffi.linkName;
+  if (symbol.empty()) {
+    return identifier(fallbackName);
+  }
+
+  std::string pkgPath = ffi.packagePath;
+  std::string alias = ffi.packageAlias;
+
+  if (!pkgPath.empty()) {
+    if (alias.empty()) {
+      const size_t slash = pkgPath.rfind('/');
+      alias = (slash != std::string::npos && slash + 1 < pkgPath.size())
+                  ? pkgPath.substr(slash + 1)
+                  : pkgPath;
+    }
+    const std::string key = alias + " " + pkgPath;
+    if (m_usedGoImportPaths.insert(key).second) {
+      m_usedGoImports.emplace_back(pkgPath, alias);
+    }
+
+    const size_t dot = symbol.find('.');
+    if (dot != std::string::npos) {
+      const std::string prefix = symbol.substr(0, dot);
+      if (prefix == alias || prefix == pkgPath) {
+        return symbol;
+      }
+      const size_t slash = pkgPath.rfind('/');
+      const std::string lastSeg =
+          (slash != std::string::npos && slash + 1 < pkgPath.size())
+              ? pkgPath.substr(slash + 1)
+              : pkgPath;
+      if (prefix == lastSeg) {
+        return alias + symbol.substr(dot);
+      }
+    }
+    return alias + "." + symbol;
+  }
+
+  // No explicit packagePath: if link_name is dotted (e.g. "fmt.Println"),
+  // infer the package import from the qualifier.
+  const size_t dot = symbol.rfind('.');
+  if (dot != std::string::npos && dot > 0 && dot + 1 < symbol.size()) {
+    const std::string inferredPkg = symbol.substr(0, dot);
+    const std::string member = symbol.substr(dot + 1);
+    const std::string importAlias = alias.empty() ? inferredPkg : alias;
+    // Only auto-import when the qualifier looks like a valid package identifier
+    // or slash-separated import path.
+    const size_t slash = importAlias.rfind('/');
+    const std::string qual =
+        (slash != std::string::npos && slash + 1 < importAlias.size())
+            ? importAlias.substr(slash + 1)
+            : importAlias;
+    const std::string key = qual + " " + inferredPkg;
+    if (m_usedGoImportPaths.insert(key).second) {
+      m_usedGoImports.emplace_back(inferredPkg, qual);
+    }
+    return qual + "." + member;
+  }
+
+  return symbol;
+}
+
+std::string GoCodeGen::marshalArgToCGO(ExprPtr argExpr,
+                                       const std::string& argCode,
+                                       TypePtr targetType,
+                                       const std::string& cSymbol,
+                                       size_t paramIndex) {
+  (void)paramIndex;
+  auto isSizeTakingLibc = [](const std::string& sym) {
+    static const std::unordered_set<std::string> kSizeFuncs = {
+        "malloc",  "calloc",   "realloc",  "memcpy",   "memmove", "memset",
+        "memcmp",  "strncpy",  "strncmp",  "strncat",  "fread",   "fwrite",
+        "strnlen", "qsort",    "bsearch",  "alloca",   "aligned_alloc"};
+    return kSizeFuncs.count(sym) > 0;
+  };
+
+  auto cPrimitiveName = [&](TypePtr t) -> std::string {
+    if (!t) return "";
+    auto u = t->underlyingType();
+    if (!u || !u->isPrimitive()) return "";
+    if (u->name == "bool") return "bool";
+    if (u->name == "char") return "char";
+    if (u->name == "uchar") return "uchar";
+    if (u->name == "short") return "short";
+    if (u->name == "ushort") return "ushort";
+    if (u->name == "int") return "int";
+    if (u->name == "uint") return "uint";
+    if (u->name == "long") return "long";
+    if (u->name == "ulong") {
+      return isSizeTakingLibc(cSymbol) ? "size_t" : "ulong";
+    }
+    if (u->name == "size_t") return "size_t";
+    if (u->name == "float") return "float";
+    if (u->name == "double") return "double";
+    return "";
+  };
+
+  TypePtr effective =
+      targetType ? targetType->underlyingType()
+                 : (argExpr && argExpr->inferredType
+                        ? argExpr->inferredType->underlyingType()
+                        : nullptr);
+  TypePtr srcType =
+      (argExpr && argExpr->inferredType)
+          ? argExpr->inferredType->underlyingType()
+          : nullptr;
+
+  const bool isStringLit =
+      argExpr && std::dynamic_pointer_cast<StringLiteralExprAST>(argExpr);
+  if (isStringLit ||
+      (effective && effective->name == "std::string") ||
+      (srcType && srcType->name == "std::string")) {
+    return "C.CString(" + argCode + ")";
+  }
+
+  if (effective && effective->isPointer()) {
+    auto base = effective->pointerBase ? effective->pointerBase->underlyingType()
+                                       : nullptr;
+    if (!base || base->isVoid()) {
+      return "unsafe.Pointer(" + argCode + ")";
+    }
+    const std::string baseC = cPrimitiveName(base);
+    if (!baseC.empty()) {
+      return "(*C." + baseC + ")(unsafe.Pointer(" + argCode + "))";
+    }
+    return "unsafe.Pointer(" + argCode + ")";
+  }
+
+  const std::string cPrim = cPrimitiveName(effective);
+  if (!cPrim.empty()) {
+    if (cPrim == "bool") return "C.bool(" + argCode + ")";
+    return "C." + cPrim + "(" + argCode + ")";
+  }
+
+  return argCode;
+}
+
+std::string GoCodeGen::marshalReturnFromCGO(const std::string& callExpr,
+                                            TypePtr returnType) {
+  auto ret = returnType ? returnType->underlyingType() : nullptr;
+  if (!ret || ret->isVoid()) return callExpr;
+  if (ret->name == "std::string") {
+    return "C.GoString(" + callExpr + ")";
+  }
+  if (ret->isPointer()) {
+    auto base = ret->pointerBase ? ret->pointerBase->underlyingType() : nullptr;
+    if (!base || base->isVoid()) {
+      return "unsafe.Pointer(" + callExpr + ")";
+    }
+    if (base->isPrimitive() && base->name == "char") {
+      return "(*int8)(unsafe.Pointer(" + callExpr + "))";
+    }
+    return "(" + type(ret) + ")(unsafe.Pointer(" + callExpr + "))";
+  }
+  if (ret->isPrimitive()) {
+    if (ret->name == "bool") return "bool(" + callExpr + ")";
+    if (ret->name == "char") return "int8(" + callExpr + ")";
+    if (ret->name == "uchar") return "uint8(" + callExpr + ")";
+    if (ret->name == "short") return "int16(" + callExpr + ")";
+    if (ret->name == "ushort") return "uint16(" + callExpr + ")";
+    if (ret->name == "int") return "int32(" + callExpr + ")";
+    if (ret->name == "uint") return "uint32(" + callExpr + ")";
+    if (ret->name == "long") return "int64(" + callExpr + ")";
+    if (ret->name == "ulong") return "uint64(" + callExpr + ")";
+    if (ret->name == "size_t") return "uint(" + callExpr + ")";
+    if (ret->name == "float") return "float32(" + callExpr + ")";
+    if (ret->name == "double") return "float64(" + callExpr + ")";
+  }
+  return callExpr;
+}
+
+std::string GoCodeGen::emitGolangMultiReturnCall(const std::string& callExpr,
+                                                 TypePtr returnType) {
+  auto ret = returnType ? returnType->underlyingType() : nullptr;
+  if (!ret || !ret->isTuple() || ret->tupleElementTypes.size() < 2) {
+    return callExpr;
+  }
+  const std::string tupleGoType = type(ret);
+  std::ostringstream out;
+  out << "func() " << tupleGoType << " { ";
+  for (size_t i = 0; i < ret->tupleElementTypes.size(); ++i) {
+    if (i > 0) out << ", ";
+    out << "_r" << i;
+  }
+  out << " := " << callExpr << "; return " << tupleGoType << "{";
+  for (size_t i = 0; i < ret->tupleElementTypes.size(); ++i) {
+    if (i > 0) out << ", ";
+    auto elem = ret->tupleElementTypes[i]
+                    ? ret->tupleElementTypes[i]->underlyingType()
+                    : nullptr;
+    std::string val = "_r" + std::to_string(i);
+    if (elem && elem->isPrimitive() && elem->name != "bool" &&
+        elem->name != "void" && elem->name != "nullptr_t") {
+      val = type(elem) + "(" + val + ")";
+    }
+    out << "F" << i << ": " << val;
+  }
+  out << "} }()";
+  return out.str();
+}
+
+std::string GoCodeGen::emitCGOFFICall(const FunctionFFIInfo& ffi,
+                                      const std::string& fallbackName,
+                                      const std::vector<ExprPtr>& args,
+                                      const std::vector<TypePtr>& paramTypes,
+                                      TypePtr returnType,
+                                      const std::string& receiverCode,
+                                      TypePtr receiverType) {
+  m_usesCgo = true;
+  auto addUnique = [](std::vector<std::string>& list,
+                      std::unordered_set<std::string>& seen,
+                      const std::string& item) {
+    if (!item.empty() && seen.insert(item).second) {
+      list.push_back(item);
+    }
+  };
+  addUnique(m_usedCgoHeaders, m_seenCgoHeaders, "stdlib.h");
+  addUnique(m_usedCgoHeaders, m_seenCgoHeaders, "stdint.h");
+  for (const auto& header : ffi.cHeaders) {
+    addUnique(m_usedCgoHeaders, m_seenCgoHeaders, header);
+  }
+  for (const auto& flag : ffi.cCFlags) {
+    addUnique(m_usedCgoCFlags, m_seenCgoCFlags, flag);
+  }
+  for (const auto& flag : ffi.cCppFlags) {
+    addUnique(m_usedCgoCppFlags, m_seenCgoCppFlags, flag);
+  }
+  for (const auto& flag : ffi.cLdFlags) {
+    addUnique(m_usedCgoLdFlags, m_seenCgoLdFlags, flag);
+  }
+  for (const auto& pkg : ffi.cPkgConfig) {
+    addUnique(m_usedCgoPkgConfigs, m_seenCgoPkgConfigs, pkg);
+  }
+
+  const std::string cSym = ffi.linkName.empty() ? fallbackName : ffi.linkName;
+  std::vector<std::string> tempCStrings;
+  auto maybeWrapCStr = [&](const std::string& marshaled) -> std::string {
+    if (marshaled.rfind("C.CString(", 0) == 0) {
+      std::string tmp = "_glang_cstr_" + std::to_string(m_tempId++);
+      tempCStrings.push_back(tmp + " := " + marshaled);
+      return tmp;
+    }
+    return marshaled;
+  };
+
+  std::string call = "C." + cSym + "(";
+  bool hasAnyArg = false;
+
+  if (!receiverCode.empty()) {
+    TypePtr firstParam = paramTypes.empty() ? receiverType : paramTypes.front();
+    call += maybeWrapCStr(
+        marshalArgToCGO(nullptr, receiverCode, firstParam, cSym, 0));
+    hasAnyArg = true;
+  }
+
+  const size_t paramOffset = receiverCode.empty() ? 0 : 1;
+  for (size_t i = 0; i < args.size(); ++i) {
+    if (hasAnyArg) call += ", ";
+    hasAnyArg = true;
+    const size_t pIdx = i + paramOffset;
+    TypePtr pType = pIdx < paramTypes.size() ? paramTypes[pIdx] : nullptr;
+    std::string argCode = expression(args[i]);
+    call += maybeWrapCStr(marshalArgToCGO(args[i], argCode, pType, cSym, pIdx));
+  }
+  call += ")";
+
+  std::string retExpr = marshalReturnFromCGO(call, returnType);
+  if (tempCStrings.empty()) {
+    return retExpr;
+  }
+
+  auto ret = returnType ? returnType->underlyingType() : nullptr;
+  const bool isVoidRet = !ret || ret->isVoid();
+  std::ostringstream out;
+  out << "func()";
+  if (!isVoidRet) out << " " << type(ret);
+  out << " { ";
+  for (const auto& stmt : tempCStrings) {
+    std::string varName = stmt.substr(0, stmt.find(" := "));
+    out << stmt << "; defer C.free(unsafe.Pointer(" << varName << ")); ";
+  }
+  if (isVoidRet) {
+    out << retExpr << " }()";
+  } else {
+    out << "return " << retExpr << " }()";
+  }
+  return out.str();
+}
+
 std::string GoCodeGen::generate(
     const std::vector<ASTNodePtr>& nodes,
     const std::vector<StmtPtr>& topStatements,
@@ -2117,6 +2510,20 @@ std::string GoCodeGen::generate(
   m_tempId = 0;
   m_hasIntMain = false;
   m_hasNumericConstraints = false;
+  m_ffiByMangledName.clear();
+  m_usedGoImports.clear();
+  m_usedGoImportPaths.clear();
+  m_usedCgoHeaders.clear();
+  m_seenCgoHeaders.clear();
+  m_usedCgoCFlags.clear();
+  m_seenCgoCFlags.clear();
+  m_usedCgoCppFlags.clear();
+  m_seenCgoCppFlags.clear();
+  m_usedCgoLdFlags.clear();
+  m_seenCgoLdFlags.clear();
+  m_usedCgoPkgConfigs.clear();
+  m_seenCgoPkgConfigs.clear();
+  m_usesCgo = false;
 
   struct RtStructFieldMeta {
     std::string name;
@@ -2206,6 +2613,18 @@ std::string GoCodeGen::generate(
         rtEnums.push_back(std::move(meta));
       }
     } else if (auto declaration = std::dynamic_pointer_cast<FunctionDeclAST>(node)) {
+      if (declaration->ffi.runtime != FFIRuntimeKind::None) {
+        if (!declaration->mangledName.empty()) {
+          m_ffiByMangledName[declaration->mangledName] = declaration->ffi;
+        }
+        if (!declaration->ownerTypeName.empty()) {
+          m_ffiByMangledName.try_emplace(
+              declaration->ownerTypeName + "::" + declaration->name,
+              declaration->ffi);
+        } else {
+          m_ffiByMangledName.try_emplace(declaration->name, declaration->ffi);
+        }
+      }
       if (declaration->name == "main" && declaration->returnTypeAst &&
           type(declaration->returnTypeAst) != "") {
         m_hasIntMain = true;
@@ -2352,32 +2771,95 @@ std::string GoCodeGen::generate(
   const bool usesSort = usesPackage("sort");
   std::ostringstream result;
   result << "package main\n\n";
+  if (m_usesCgo) {
+    result << "/*\n";
+    for (const auto& header : m_usedCgoHeaders) {
+      if (header.empty()) continue;
+      if (header.front() == '<' || header.front() == '"') {
+        result << "#include " << header << "\n";
+      } else if (header.find('/') != std::string::npos) {
+        result << "#include \"" << header << "\"\n";
+      } else {
+        result << "#include <" << header << ">\n";
+      }
+    }
+    for (const auto& flag : m_usedCgoCFlags) {
+      if (!flag.empty()) {
+        result << "#cgo CFLAGS: " << flag << "\n";
+      }
+    }
+    for (const auto& flag : m_usedCgoCppFlags) {
+      if (!flag.empty()) {
+        result << "#cgo CPPFLAGS: " << flag << "\n";
+      }
+    }
+    for (const auto& pkg : m_usedCgoPkgConfigs) {
+      if (!pkg.empty()) {
+        result << "#cgo pkg-config: " << pkg << "\n";
+      }
+    }
+    for (const auto& flag : m_usedCgoLdFlags) {
+      if (!flag.empty()) {
+        result << "#cgo LDFLAGS: " << flag << "\n";
+      }
+    }
+    result << "*/\nimport \"C\"\n\n";
+  }
   std::vector<std::string> imports;
-  if (m_hasIntMain || usesOs) imports.push_back("os");
-  if (usesFilepath) imports.push_back("path/filepath");
-  if (usesFmt) imports.push_back("fmt");
-  if (usesUnicode) imports.push_back("unicode");
-  if (usesUtf8) imports.push_back("unicode/utf8");
-  if (usesStrings || usesRuntimeMeta) imports.push_back("strings");
+  std::unordered_set<std::string> seenImportPaths;
+  auto addImport = [&](const std::string& path) {
+    if (!path.empty() && seenImportPaths.insert(path).second) {
+      imports.push_back(path);
+    }
+  };
+  if (m_hasIntMain || usesOs) addImport("os");
+  if (usesFilepath) addImport("path/filepath");
+  if (usesFmt) addImport("fmt");
+  if (usesUnicode) addImport("unicode");
+  if (usesUtf8) addImport("unicode/utf8");
+  if (usesStrings || usesRuntimeMeta) addImport("strings");
   if (usesReflect || usesHashMap || usesRuntimeMeta || usesDynamicCast ||
       usesAnyAs || usesAnySeq || usesAnyTuple) {
-    imports.push_back("reflect");
+    addImport("reflect");
   }
-  if (usesUnsafe) imports.push_back("unsafe");
-  if (usesTime) imports.push_back("time");
-  if (usesSync) imports.push_back("sync");
-  if (usesNet) imports.push_back("net");
-  if (usesRuntime || usesRuntimeMeta) imports.push_back("runtime");
-  if (usesMath) imports.push_back("math");
-  if (usesStrconv) imports.push_back("strconv");
-  if (usesBytes) imports.push_back("bytes");
-  if (usesIo) imports.push_back("io");
-  if (usesBufio) imports.push_back("bufio");
-  if (usesSort) imports.push_back("sort");
-  if (!imports.empty()) {
+  if (usesUnsafe) addImport("unsafe");
+  if (usesTime) addImport("time");
+  if (usesSync) addImport("sync");
+  if (usesNet) addImport("net");
+  if (usesRuntime || usesRuntimeMeta) addImport("runtime");
+  if (usesMath) addImport("math");
+  if (usesStrconv) addImport("strconv");
+  if (usesBytes) addImport("bytes");
+  if (usesIo) addImport("io");
+  if (usesBufio) addImport("bufio");
+  if (usesSort) addImport("sort");
+
+  std::vector<std::pair<std::string, std::string>> aliasedImports;
+  for (const auto& goImp : m_usedGoImports) {
+    const std::string& path = goImp.first;
+    const std::string& alias = goImp.second;
+    if (path.empty()) continue;
+    size_t slash = path.rfind('/');
+    const std::string defaultAlias =
+        (slash != std::string::npos && slash + 1 < path.size())
+            ? path.substr(slash + 1)
+            : path;
+    if (!alias.empty() && alias != defaultAlias) {
+      if (seenImportPaths.insert(alias + " " + path).second) {
+        aliasedImports.push_back({alias, path});
+      }
+    } else {
+      addImport(path);
+    }
+  }
+
+  if (!imports.empty() || !aliasedImports.empty()) {
     result << "import (\n";
     for (const auto& imported : imports) {
       result << "  \"" << imported << "\"\n";
+    }
+    for (const auto& aliased : aliasedImports) {
+      result << "  " << aliased.first << " \"" << aliased.second << "\"\n";
     }
     result << ")\n\n";
   }

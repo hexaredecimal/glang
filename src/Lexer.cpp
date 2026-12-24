@@ -341,12 +341,6 @@ Token Lexer::lexQuotedOperator() {
     return Token(TokenKind::Invalid, name, startLoc);
   }
 
-  if (name == "|>") {
-    m_errors.emplace_back("Operator '|>' is not supported", startLoc.line,
-                          startLoc.column, m_filename, value);
-    return Token(TokenKind::Invalid, name, startLoc);
-  }
-
   return Token(TokenKind::QuotedOperator, std::move(name), startLoc);
 }
 

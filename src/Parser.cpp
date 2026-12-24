@@ -635,16 +635,22 @@ DeclPtr Parser::parseStructDecl() {
   std::vector<std::shared_ptr<TypeAliasDeclAST>> typeAliases;
 
   while (!isAtEnd() && !check(TokenKind::RBrace)) {
+    const size_t loopStart = m_current;
     if (match(TokenKind::KwType)) {
       auto alias = std::dynamic_pointer_cast<TypeAliasDeclAST>(
           parseTypeAliasDecl());
       if (alias) {
         typeAliases.push_back(std::move(alias));
       }
+      if (m_current == loopStart) advance();
       continue;
     }
     std::string fieldDoc = peek().leadingDoc;
     TypeASTPtr fType = parseType();
+    if (!fType && m_current == loopStart) {
+      advance();
+      continue;
+    }
     std::string fieldName;
     if (fType && !fType->declName.empty()) {
       fieldName = fType->declName;
@@ -657,6 +663,9 @@ DeclPtr Parser::parseStructDecl() {
               "Expected ';' after struct field declaration");
     }
     fields.push_back({fieldName, fType, fieldDoc});
+    if (m_current == loopStart) {
+      advance();
+    }
   }
 
   consume(TokenKind::RBrace, "Expected '}' after struct body");
@@ -695,11 +704,15 @@ DeclPtr Parser::parseUnionDecl() {
   std::vector<TypeASTPtr> variants;
 
   while (!isAtEnd() && !check(TokenKind::RBrace)) {
+    const size_t loopStart = m_current;
     TypeASTPtr vType = parseType();
     if (vType) {
       variants.push_back(std::move(vType));
     }
-    if (!match(TokenKind::Comma)) break;
+    if (!match(TokenKind::Comma)) {
+      if (m_current == loopStart) advance();
+      break;
+    }
   }
 
   consume(TokenKind::RBrace, "Expected '}' after union body");
@@ -725,6 +738,7 @@ DeclPtr Parser::parseEnumDecl() {
   std::vector<std::string> enums;
   std::vector<EnumMember> members;
   while (!isAtEnd() && !check(TokenKind::RBrace)) {
+    const size_t loopStart = m_current;
     std::string memberDoc = peek().leadingDoc;
     Token itemTok =
         consume(TokenKind::Identifier, "Expected enum member identifier");
@@ -732,6 +746,9 @@ DeclPtr Parser::parseEnumDecl() {
     members.push_back({itemTok.lexeme, memberDoc});
     match(TokenKind::Comma);
     match(TokenKind::Semicolon);
+    if (m_current == loopStart) {
+      advance();
+    }
   }
 
   consume(TokenKind::RBrace, "Expected '}' after enum body");
@@ -2495,6 +2512,7 @@ ExprPtr Parser::parseSwitchExpression() {
   };
 
   while (!isAtEnd() && !check(TokenKind::RBrace)) {
+    const size_t loopStart = m_current;
     if (match(TokenKind::KwDefault)) {
       consume(TokenKind::Arrow, "Expected '->' after 'default'");
       ExprPtr caseBody = parseBranchBody();
@@ -2529,6 +2547,9 @@ ExprPtr Parser::parseSwitchExpression() {
         }
       }
       cases.push_back(std::move(sc));
+    }
+    if (m_current == loopStart) {
+      advance();
     }
   }
 
@@ -2573,6 +2594,7 @@ ExprPtr Parser::parseBlockExpression() {
   ExprPtr lastExpr = nullptr;
 
   while (!isAtEnd() && !check(TokenKind::RBrace)) {
+    const size_t loopStart = m_current;
     if (check(TokenKind::KwYield)) {
       advance();  // consume yield
       yieldValue = parseExpression();
@@ -2588,6 +2610,9 @@ ExprPtr Parser::parseBlockExpression() {
       yieldValue = yStmt->value;
     } else if (auto eStmt = std::dynamic_pointer_cast<ExprStmtAST>(stmt)) {
       lastExpr = eStmt->expr;
+    }
+    if (m_current == loopStart) {
+      advance();
     }
   }
 
@@ -2656,6 +2681,7 @@ ExprPtr Parser::parseClosureExpression() {
   ExprPtr lastExpr = nullptr;
 
   while (!isAtEnd() && !check(TokenKind::RBrace)) {
+    const size_t loopStart = m_current;
     StmtPtr stmt = parseStatement();
     stmts.push_back(stmt);
 
@@ -2663,6 +2689,9 @@ ExprPtr Parser::parseClosureExpression() {
       yieldValue = yStmt->value;
     } else if (auto eStmt = std::dynamic_pointer_cast<ExprStmtAST>(stmt)) {
       lastExpr = eStmt->expr;
+    }
+    if (m_current == loopStart) {
+      advance();
     }
   }
 
@@ -2789,6 +2818,7 @@ std::shared_ptr<ProgramAST> Parser::parseProgramImpl() {
   auto program = std::make_shared<ProgramAST>(programLoc);
 
   while (!isAtEnd()) {
+    const size_t loopStart = m_current;
     if (check(TokenKind::KwImport)) {
       advance();
       program->imports.push_back(parseImport());
@@ -2854,6 +2884,9 @@ std::shared_ptr<ProgramAST> Parser::parseProgramImpl() {
           program->topStatements.push_back(stmt);
         }
       }
+    }
+    if (m_current == loopStart) {
+      advance();
     }
   }
 

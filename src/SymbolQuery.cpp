@@ -120,6 +120,196 @@ static bool matchesPrefix(const std::string& candidate, const std::string& prefi
     return startsWithIgnoreCase(candidate, prefix);
 }
 
+static bool isStringType(TypePtr t) {
+    TypePtr u = unwrapAlias(t);
+    return u && (u->name == "std::string" || u->name == "string");
+}
+
+static std::string normalizeLocFilename(std::string p) {
+    std::replace(p.begin(), p.end(), '\\', '/');
+    if (p.size() >= 2 && std::isalpha(static_cast<unsigned char>(p[0])) && p[1] == ':') {
+        p[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(p[0])));
+    }
+    return p;
+}
+
+static std::string formatFFINote(const FunctionFFIInfo& ffi) {
+    if (ffi.runtime == FFIRuntimeKind::None) return "";
+    std::string out = "extern [";
+    out += (ffi.runtime == FFIRuntimeKind::Golang) ? "Golang" : "CGO";
+    out += "]";
+    if (!ffi.packagePath.empty()) {
+        out += " package \"" + ffi.packagePath + "\"";
+    }
+    if (!ffi.linkName.empty()) {
+        out += " link_name \"" + ffi.linkName + "\"";
+    }
+    if (!ffi.cHeaders.empty()) {
+        out += " headers: ";
+        for (size_t i = 0; i < ffi.cHeaders.size(); ++i) {
+            if (i > 0) out += ", ";
+            out += ffi.cHeaders[i];
+        }
+    }
+    return out;
+}
+
+static bool matchTypePattern(TypePtr paramType,
+                             TypePtr recvType,
+                             std::map<std::string, TypePtr>& bindings,
+                             bool& usedGeneric) {
+    TypePtr p = unwrapAlias(paramType);
+    TypePtr r = unwrapAlias(recvType);
+    if (!p || !r) return false;
+
+    if (p->isGenericParam()) {
+        usedGeneric = true;
+        auto it = bindings.find(p->name);
+        if (it != bindings.end()) {
+            return it->second && r && it->second->equals(r, false);
+        }
+        bindings[p->name] = r;
+        return true;
+    }
+
+    if (p->isPointer() && r->isPointer()) {
+        return matchTypePattern(p->pointerBase, r->pointerBase, bindings, usedGeneric);
+    }
+
+    if (isStringType(p) && isStringType(r)) {
+        return true;
+    }
+
+    if (isSliceStructType(p)) {
+        TypePtr pElem = sliceStructElem(p);
+        if (isSliceStructType(r)) {
+            return matchTypePattern(pElem, sliceStructElem(r), bindings, usedGeneric);
+        }
+        if (r->isArray()) {
+            usedGeneric = true;
+            return matchTypePattern(pElem, r->elementType, bindings, usedGeneric);
+        }
+        return false;
+    }
+
+    if (p->isArray() && r->isArray()) {
+        if (p->arraySize != 0 && r->arraySize != 0 && p->arraySize != r->arraySize) {
+            return false;
+        }
+        return matchTypePattern(p->elementType, r->elementType, bindings, usedGeneric);
+    }
+
+    if (p->isHashMap() && r->isHashMap()) {
+        return matchTypePattern(p->keyType, r->keyType, bindings, usedGeneric) &&
+               matchTypePattern(p->elementType, r->elementType, bindings, usedGeneric);
+    }
+
+    if (p->isTuple() && r->isTuple()) {
+        if (p->tupleElementTypes.size() != r->tupleElementTypes.size()) return false;
+        for (size_t i = 0; i < p->tupleElementTypes.size(); ++i) {
+            if (!matchTypePattern(p->tupleElementTypes[i], r->tupleElementTypes[i], bindings, usedGeneric)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    if (p->kind != r->kind) return false;
+
+    if (p->isPrimitive()) {
+        return p->name == r->name;
+    }
+
+    if (p->isEnum()) {
+        return stripGenericArgs(p->name) == stripGenericArgs(r->name);
+    }
+
+    if (p->isStruct() || p->isUnion()) {
+        std::string pBase = stripGenericArgs(p->name);
+        std::string rBase = stripGenericArgs(r->name);
+        if (pBase.empty() || pBase != rBase) return false;
+        if (p->typeArgs.empty()) {
+            return r->typeArgs.empty();
+        }
+        if (p->typeArgs.size() != r->typeArgs.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < p->typeArgs.size(); ++i) {
+            if (!matchTypePattern(p->typeArgs[i], r->typeArgs[i], bindings, usedGeneric)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    return p->equals(r, false);
+}
+
+// Returns true if a function's first parameter matches a UFCS receiver type.
+// outMatchRank: 1 = concrete exact match, 2 = parameterized generic match, 3 = unconstrained generic T.
+static bool ufcsFirstParamMatches(TypePtr paramType,
+                                  TypePtr receiverType,
+                                  int& outMatchRank,
+                                  std::map<std::string, TypePtr>& outBindings) {
+    outBindings.clear();
+    outMatchRank = 99;
+    TypePtr p = unwrapAlias(paramType);
+    TypePtr r = unwrapAlias(receiverType);
+    if (!p || !r || p->isUnknown() || r->isUnknown() || p->isVoid() || r->isVoid()) {
+        return false;
+    }
+
+    // Unconstrained generic parameter `T` or `T*`
+    TypePtr pDeref = derefPointer(p);
+    TypePtr rDeref = derefPointer(r);
+    if (pDeref && pDeref->isGenericParam()) {
+        // Keep `T*` distinct from `char*`? Pointer auto-ref/deref works for both, just rank lowest.
+        if (p->isPointer() && r->isPointer()) {
+            outBindings[pDeref->name] = derefPointer(r);
+        } else if (p->isPointer()) {
+            outBindings[pDeref->name] = r;
+        } else {
+            outBindings[pDeref->name] = rDeref ? rDeref : r;
+        }
+        outMatchRank = 3;
+        return true;
+    }
+
+    // Prevent `char` from auto-matching `char*` (string pointer) silently unless both are pointers
+    bool pCharPtr = p->isPointer() && unwrapAlias(p->pointerBase) && unwrapAlias(p->pointerBase)->name == "char";
+    bool rCharPtr = r->isPointer() && unwrapAlias(r->pointerBase) && unwrapAlias(r->pointerBase)->name == "char";
+    if (pCharPtr != rCharPtr) {
+        return false;
+    }
+
+    // Exact match (preserving pointer level)
+    {
+        std::map<std::string, TypePtr> bindings;
+        bool usedGeneric = false;
+        if (matchTypePattern(p, r, bindings, usedGeneric)) {
+            outBindings = std::move(bindings);
+            outMatchRank = usedGeneric ? 2 : 1;
+            return true;
+        }
+    }
+
+    // Auto-ref / auto-deref (e.g. `Point` calling `fn(Point*)`, or `Point*` calling `fn(Point)`)
+    if (p->isPointer() != r->isPointer()) {
+        // Only allow single-level pointer auto-ref/deref when base types are non-pointer
+        if (pDeref && rDeref && !pDeref->isPointer() && !rDeref->isPointer()) {
+            std::map<std::string, TypePtr> bindings;
+            bool usedGeneric = false;
+            if (matchTypePattern(pDeref, rDeref, bindings, usedGeneric)) {
+                outBindings = std::move(bindings);
+                outMatchRank = usedGeneric ? 2 : 1;
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
 }  // namespace
 
 std::string SymbolQueryResult::toJSON() const {
@@ -638,19 +828,119 @@ TypePtr SymbolQueryEngine::resolveTypeAstFallback(const TypeASTPtr& ast) const {
     return prim;
 }
 
+std::vector<Type::Field> SymbolQueryEngine::resolvedFieldsForType(TypePtr rawType) const {
+    std::vector<Type::Field> out;
+    if (!rawType || (!rawType->isStruct() && !rawType->isUnion())) return out;
+
+    std::string baseName = stripGenericArgs(rawType->name);
+    const SymbolEntry* structEntry = lookupTypeSymbol(baseName);
+    const std::vector<Type::Field>* fieldsPtr = &rawType->fields;
+    std::vector<std::string> typeParams;
+    std::vector<Type::Field> astFields;
+
+    if (structEntry && structEntry->structAST) {
+        typeParams = structEntry->structAST->typeParams;
+    } else if (structEntry && structEntry->unionAST) {
+        typeParams = structEntry->unionAST->typeParams;
+    }
+
+    if (fieldsPtr->empty() && !baseName.empty()) {
+        if (Symbol* sSym = m_symbolTable.lookupType(baseName)) {
+            if (sSym->type && !sSym->type->fields.empty()) fieldsPtr = &sSym->type->fields;
+        }
+        if (fieldsPtr->empty() && structEntry && structEntry->type && !structEntry->type->fields.empty()) {
+            fieldsPtr = &structEntry->type->fields;
+        }
+        if (fieldsPtr->empty() && structEntry && structEntry->structAST) {
+            for (const auto& f : structEntry->structAST->fields) {
+                astFields.push_back({f.name, resolveTypeAstFallback(f.typeAst)});
+            }
+            fieldsPtr = &astFields;
+        } else if (fieldsPtr->empty() && structEntry && structEntry->unionAST) {
+            for (const auto& f : structEntry->unionAST->fields) {
+                astFields.push_back({f.name, resolveTypeAstFallback(f.typeAst)});
+            }
+            fieldsPtr = &astFields;
+        }
+    }
+
+    // Build generic substitution bindings if rawType has concrete typeArgs
+    std::map<std::string, TypePtr> bindings;
+    if (!rawType->typeArgs.empty()) {
+        if (!typeParams.empty() && typeParams.size() == rawType->typeArgs.size()) {
+            for (size_t i = 0; i < typeParams.size(); ++i) {
+                if (rawType->typeArgs[i] && !rawType->typeArgs[i]->isGenericParam()) {
+                    bindings[typeParams[i]] = rawType->typeArgs[i];
+                }
+            }
+        } else {
+            TypePtr templateType = (structEntry && structEntry->type) ? structEntry->type : nullptr;
+            if (!templateType && !baseName.empty()) {
+                if (Symbol* sSym = m_symbolTable.lookupType(baseName)) {
+                    templateType = sSym->type;
+                }
+            }
+            if (templateType && templateType->typeArgs.size() == rawType->typeArgs.size()) {
+                for (size_t i = 0; i < templateType->typeArgs.size(); ++i) {
+                    TypePtr paramT = templateType->typeArgs[i];
+                    TypePtr argT = rawType->typeArgs[i];
+                    if (paramT && paramT->isGenericParam() && argT && !argT->isGenericParam()) {
+                        bindings[paramT->name] = argT;
+                    }
+                }
+            }
+        }
+    }
+
+    out.reserve(fieldsPtr->size());
+    for (const auto& f : *fieldsPtr) {
+        TypePtr ft = f.type;
+        if (ft && !bindings.empty()) {
+            ft = ft->substitute(bindings);
+        }
+        out.push_back({f.name, ft});
+    }
+    return out;
+}
+
 std::string SymbolQueryEngine::formatFunctionSignature(
     const std::shared_ptr<FunctionDeclAST>& fDecl,
     const TypePtr& fnType,
     const std::string& displayName) const {
+    static const std::map<std::string, TypePtr> kEmpty;
+    return formatFunctionSignature(fDecl, fnType, displayName, kEmpty);
+}
+
+std::string SymbolQueryEngine::formatFunctionSignature(
+    const std::shared_ptr<FunctionDeclAST>& fDecl,
+    const TypePtr& fnType,
+    const std::string& displayName,
+    const std::map<std::string, TypePtr>& bindings) const {
+    auto applyBindings = [&](TypePtr t) -> TypePtr {
+        if (!t || bindings.empty()) return t;
+        return t->substitute(bindings);
+    };
+
     std::string retStr = "void";
     if (fnType && fnType->isFunction() && fnType->returnType && !fnType->returnType->isUnknown()) {
-        retStr = fnType->returnType->toString();
+        TypePtr r = applyBindings(fnType->returnType);
+        retStr = r ? r->toString() : "void";
     } else if (fDecl && fDecl->returnTypeAst) {
-        retStr = formatTypeAst(fDecl->returnTypeAst);
+        if (!bindings.empty()) {
+            auto it = bindings.find(fDecl->returnTypeAst->name);
+            if (!fDecl->returnTypeAst->isPointer && !fDecl->returnTypeAst->isArray &&
+                !fDecl->returnTypeAst->isSlice && it != bindings.end() && it->second) {
+                retStr = it->second->toString();
+            } else {
+                retStr = formatTypeAst(fDecl->returnTypeAst);
+            }
+        } else {
+            retStr = formatTypeAst(fDecl->returnTypeAst);
+        }
     }
 
     std::string sig = retStr + " " + displayName;
-    if (fDecl && !fDecl->typeParams.empty()) {
+    if (fDecl && !fDecl->typeParams.empty() && bindings.empty()) {
         sig += "<";
         for (size_t i = 0; i < fDecl->typeParams.size(); ++i) {
             if (i > 0) sig += ", ";
@@ -667,7 +957,8 @@ std::string SymbolQueryEngine::formatFunctionSignature(
             std::string pTypeStr;
             if (fnType && fnType->isFunction() && i < fnType->paramTypes.size() &&
                 fnType->paramTypes[i] && !fnType->paramTypes[i]->isUnknown()) {
-                pTypeStr = fnType->paramTypes[i]->toString();
+                TypePtr pt = applyBindings(fnType->paramTypes[i]);
+                pTypeStr = pt ? pt->toString() : "auto";
             } else {
                 pTypeStr = formatTypeAst(p.typeAst);
             }
@@ -677,12 +968,128 @@ std::string SymbolQueryEngine::formatFunctionSignature(
     } else if (fnType && fnType->isFunction()) {
         for (size_t i = 0; i < fnType->paramTypes.size(); ++i) {
             if (i > 0) sig += ", ";
-            sig += fnType->paramTypes[i] ? fnType->paramTypes[i]->toString() : "auto";
+            TypePtr pt = applyBindings(fnType->paramTypes[i]);
+            sig += pt ? pt->toString() : "auto";
         }
     }
 
     sig += ")";
     return sig;
+}
+
+ImportContextInfo SymbolQueryEngine::analyzeImportContext(const std::string& text, int line, int column) {
+    ImportContextInfo info;
+    if (text.empty() || line <= 0 || column <= 0) return info;
+
+    // Extract current line text up to column (1-based byte column)
+    int curLine = 1;
+    size_t lineStart = 0;
+    while (curLine < line && lineStart < text.size()) {
+        size_t nl = text.find('\n', lineStart);
+        if (nl == std::string::npos) return info;
+        lineStart = nl + 1;
+        curLine++;
+    }
+    size_t lineEnd = text.find('\n', lineStart);
+    if (lineEnd == std::string::npos) lineEnd = text.size();
+    size_t cursorPos = lineStart + static_cast<size_t>(std::max(0, column - 1));
+    if (cursorPos > lineEnd) cursorPos = lineEnd;
+
+    std::string prefixLine = text.substr(lineStart, cursorPos - lineStart);
+    // Strip leading whitespace
+    size_t firstNonWs = prefixLine.find_first_not_of(" \t\r");
+    if (firstNonWs == std::string::npos) return info;
+    std::string trimmed = prefixLine.substr(firstNonWs);
+
+    // Must start with "import" followed by whitespace
+    if (trimmed.size() < 7 || trimmed.compare(0, 6, "import") != 0 ||
+        !std::isspace(static_cast<unsigned char>(trimmed[6]))) {
+        return info;
+    }
+
+    // Ignore if there's already a semicolon or line comment before cursor
+    if (trimmed.find(';') != std::string::npos ||
+        trimmed.find("//") != std::string::npos) {
+        return info;
+    }
+
+    std::string rest = trimmed.substr(6);
+    // Parse according to Glang import grammar:
+    //   import mod.path [ : sym1, sym2 ] [ , mod2 ... ]
+    // Split carefully into comma-separated segments, tracking whether the
+    // current segment has entered selective mode via ':'.
+    bool inSelective = false;
+    std::string currentModulePath;
+    std::string currentToken;
+
+    auto flushTrim = [](std::string& s) {
+        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
+        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+    };
+
+    for (size_t i = 0; i < rest.size(); ++i) {
+        char c = rest[i];
+        if (c == ':') {
+            flushTrim(currentToken);
+            if (!currentToken.empty()) {
+                currentModulePath = currentToken;
+            }
+            inSelective = true;
+            currentToken.clear();
+        } else if (c == ',') {
+            if (inSelective) {
+                // Could be another selective symbol on the same module.
+                // Stay in selective mode; the user can complete more symbols from currentModulePath.
+                currentToken.clear();
+            } else {
+                currentModulePath.clear();
+                currentToken.clear();
+            }
+        } else if (std::isspace(static_cast<unsigned char>(c))) {
+            // Preserve whitespace boundary inside selective list
+            if (!currentToken.empty() && !std::isspace(static_cast<unsigned char>(currentToken.back()))) {
+                currentToken.push_back(' ');
+            }
+        } else {
+            currentToken.push_back(c);
+        }
+    }
+
+    // Clean currentToken (if there is trailing whitespace after a complete identifier
+    // outside selective mode and without '.', don't falsely treat e.g. `import std foo` as a module path).
+    bool endsWithWs = !currentToken.empty() && std::isspace(static_cast<unsigned char>(currentToken.back()));
+    flushTrim(currentToken);
+
+    info.isImport = true;
+    if (inSelective) {
+        info.isSelective = true;
+        info.modulePath = currentModulePath;
+        info.prefix = endsWithWs ? "" : currentToken;
+        return info;
+    }
+
+    // Module path completion: split on last '.'
+    if (currentToken.empty()) {
+        info.isSelective = false;
+        info.modulePath = "";
+        info.prefix = "";
+        return info;
+    }
+    if (endsWithWs && currentToken.back() != '.') {
+        // User typed a full module path and a space (e.g. "import std.string "), no more module prefix
+        info.isImport = false;
+        return info;
+    }
+
+    size_t lastDot = currentToken.rfind('.');
+    if (lastDot == std::string::npos) {
+        info.modulePath = "";
+        info.prefix = currentToken;
+    } else {
+        info.modulePath = currentToken.substr(0, lastDot);
+        info.prefix = currentToken.substr(lastDot + 1);
+    }
+    return info;
 }
 
 int SymbolQueryEngine::addScope(int parentId, const Location& startLoc, const Location& endLoc) {
@@ -791,6 +1198,18 @@ void SymbolQueryEngine::collectTopDeclarations(const std::vector<DeclPtr>& decls
 void SymbolQueryEngine::buildIndex() {
     precomputeMatchingBraces();
 
+    std::string currentFile;
+    for (const auto& tok : m_tokens) {
+        if (!tok.loc.filename.empty()) {
+            currentFile = normalizeLocFilename(tok.loc.filename);
+            break;
+        }
+    }
+    auto belongsToCurrentFile = [&](const Location& loc) -> bool {
+        if (currentFile.empty() || loc.filename.empty()) return true;
+        return normalizeLocFilename(loc.filename) == currentFile;
+    };
+
     Location globalStart("", 1, 1);
     Location globalEnd("", INT_MAX, INT_MAX);
     int rootScope = addScope(-1, globalStart, globalEnd);
@@ -798,9 +1217,10 @@ void SymbolQueryEngine::buildIndex() {
     std::vector<DeclPtr> mergedDecls;
     collectTopDeclarations(m_originalDecls, mergedDecls);
 
-    // First pass: register all type declarations (structs, unions, enums, type aliases)
+    // First pass: register current-file type declarations (structs, unions, enums, type aliases).
+    // Imported types remain accessible via m_symbolTable without polluting local scopes or outline symbols.
     for (const auto& decl : mergedDecls) {
-        if (!decl) continue;
+        if (!decl || !belongsToCurrentFile(decl->loc)) continue;
         if (std::dynamic_pointer_cast<StructDeclAST>(decl) ||
             std::dynamic_pointer_cast<UnionDeclAST>(decl) ||
             std::dynamic_pointer_cast<EnumDeclAST>(decl) ||
@@ -809,9 +1229,9 @@ void SymbolQueryEngine::buildIndex() {
         }
     }
 
-    // Second pass: register functions and top-level statements
+    // Second pass: register current-file functions and top-level statements
     for (const auto& decl : mergedDecls) {
-        if (!decl) continue;
+        if (!decl || !belongsToCurrentFile(decl->loc)) continue;
         if (std::dynamic_pointer_cast<FunctionDeclAST>(decl)) {
             visitDecl(decl, rootScope);
         }
@@ -819,18 +1239,14 @@ void SymbolQueryEngine::buildIndex() {
 
     if (m_program) {
         for (const auto& stmt : m_program->topStatements) {
+            if (!stmt || !belongsToCurrentFile(stmt->loc)) continue;
             visitStmt(stmt, rootScope);
         }
     }
 
-    // Release function bodies, ProgramAST, and raw top-level decl list once indexed.
-    for (const auto& fnSym : m_symbolTable.allFunctions()) {
-        if (fnSym && fnSym->funcAST) {
-            fnSym->funcAST->body.reset();
-        }
-    }
+    // Release function bodies belonging to this document, ProgramAST, and raw decl list once indexed.
     for (auto& sym : m_symbols) {
-        if (sym.funcAST) {
+        if (sym.funcAST && belongsToCurrentFile(sym.funcAST->loc)) {
             sym.funcAST->body.reset();
         }
     }
@@ -1081,9 +1497,22 @@ void SymbolQueryEngine::visitDecl(const DeclPtr& decl, int scopeId) {
                                    : fDecl->ownerTypeName + "::" + fDecl->name;
         Location nameLoc = findFunctionNameLocation(fDecl);
         Location funcEnd = fDecl->endLoc.line > 0 ? fDecl->endLoc : fDecl->loc;
+        if (compareLoc(funcEnd, fDecl->loc) <= 0 && fDecl->body) {
+            Location braceEnd = findBlockEndLocation(fDecl->body->loc, TokenKind::LBrace, TokenKind::RBrace);
+            if (compareLoc(braceEnd, fDecl->loc) > 0) {
+                funcEnd = braceEnd;
+            }
+        }
         if (funcEnd.line > 0) funcEnd.column += 1;
 
         std::string sig = formatFunctionSignature(fDecl, fnType, fullName);
+        std::string doc = fDecl->doc;
+        if (fDecl->ffi.runtime != FFIRuntimeKind::None) {
+            std::string ffiNote = formatFFINote(fDecl->ffi);
+            if (!ffiNote.empty()) {
+                doc = doc.empty() ? ffiNote : (doc + "\n\n" + ffiNote);
+            }
+        }
 
         SymbolEntry fEntry;
         fEntry.name = fDecl->name;
@@ -1093,7 +1522,7 @@ void SymbolQueryEngine::visitDecl(const DeclPtr& decl, int scopeId) {
         fEntry.type = fnType;
         fEntry.typeStr = fnType ? fnType->toString() : "fn()";
         fEntry.signature = sig;
-        fEntry.doc = fDecl->doc;
+        fEntry.doc = doc;
         fEntry.declLoc = fDecl->loc;
         fEntry.nameLoc = nameLoc;
         fEntry.endLoc = funcEnd;
@@ -1241,6 +1670,52 @@ void SymbolQueryEngine::visitStmt(const StmtPtr& stmt, int scopeId) {
         if (fStmt->condition) visitExpr(fStmt->condition, forScopeId);
         if (fStmt->post) visitExpr(fStmt->post, forScopeId);
         if (fStmt->body) visitStmt(fStmt->body, forScopeId);
+    } else if (auto feStmt = std::dynamic_pointer_cast<ForEachStmtAST>(stmt)) {
+        Location endLoc = findBlockEndLocation(feStmt->loc, TokenKind::LBrace, TokenKind::RBrace);
+        if (compareLoc(endLoc, feStmt->loc) == 0 && feStmt->body) {
+            endLoc = feStmt->body->loc;
+            endLoc.column += 1000;
+        }
+        int forScopeId = addScope(scopeId, feStmt->loc, endLoc);
+        if (feStmt->iterable) visitExpr(feStmt->iterable, scopeId);
+        if (!feStmt->elementName.empty() && feStmt->elementName != "_") {
+            TypePtr elemType = nullptr;
+            if (feStmt->typeAst && feStmt->typeAst->name != "auto") {
+                elemType = resolveTypeAstFallback(feStmt->typeAst);
+            } else if (feStmt->iterable && feStmt->iterable->inferredType) {
+                TypePtr it = derefPointer(feStmt->iterable->inferredType);
+                if (it) {
+                    if (it->isArray()) {
+                        elemType = it->elementType;
+                    } else if (isSliceStructType(it)) {
+                        elemType = sliceStructElem(it);
+                    } else if (it->isHashMap()) {
+                        elemType = Type::makeTuple({it->keyType ? it->keyType : Type::makeUnknown(),
+                                                    it->elementType ? it->elementType : Type::makeUnknown()});
+                    } else if (it->isStruct() && it->name == "std::range") {
+                        elemType = Type::makePrimitive("int");
+                    } else if (isStringType(it)) {
+                        elemType = Type::makePrimitive("char");
+                    }
+                }
+            }
+            if (!elemType) elemType = Type::makeUnknown();
+            Location vLoc = findVarDeclNameLocation(feStmt->loc, feStmt->elementName);
+            std::string tStr = elemType->toString();
+            SymbolEntry vEntry;
+            vEntry.name = feStmt->elementName;
+            vEntry.qualifiedName = feStmt->elementName;
+            vEntry.kind = "variable";
+            vEntry.type = elemType;
+            vEntry.typeStr = tStr;
+            vEntry.signature = tStr + " " + feStmt->elementName;
+            vEntry.declLoc = feStmt->loc;
+            vEntry.nameLoc = vLoc;
+            vEntry.endLoc = vLoc;
+            vEntry.scopeId = forScopeId;
+            addSymbol(std::move(vEntry));
+        }
+        if (feStmt->body) visitStmt(feStmt->body, forScopeId);
     } else if (auto taStmt = std::dynamic_pointer_cast<TypeAliasStmtAST>(stmt)) {
         if (taStmt->decl) visitDecl(taStmt->decl, scopeId);
     }
@@ -1277,7 +1752,20 @@ void SymbolQueryEngine::visitExpr(const ExprPtr& expr, int scopeId) {
     } else if (auto ifExpr = std::dynamic_pointer_cast<IfExprAST>(expr)) {
         int ifScopeId = scopeId;
         if (ifExpr->initDecl) {
-            ifScopeId = addScope(scopeId, ifExpr->loc, ifExpr->loc);
+            Location ifEnd = ifExpr->loc;
+            if (ifExpr->thenBranch) {
+                Location thenEnd = findBlockEndLocation(ifExpr->thenBranch->loc, TokenKind::LBrace, TokenKind::RBrace);
+                if (compareLoc(thenEnd, ifEnd) > 0) ifEnd = thenEnd;
+            }
+            if (ifExpr->elseBranch) {
+                Location elseEnd = findBlockEndLocation(ifExpr->elseBranch->loc, TokenKind::LBrace, TokenKind::RBrace);
+                if (compareLoc(elseEnd, ifEnd) > 0) ifEnd = elseEnd;
+            }
+            if (compareLoc(ifEnd, ifExpr->loc) <= 0) {
+                ifEnd.line = ifExpr->loc.line + 50;
+                ifEnd.column = 1;
+            }
+            ifScopeId = addScope(scopeId, ifExpr->loc, ifEnd);
             visitStmt(ifExpr->initDecl, ifScopeId);
         }
         visitExpr(ifExpr->condition, ifScopeId);
@@ -1288,16 +1776,60 @@ void SymbolQueryEngine::visitExpr(const ExprPtr& expr, int scopeId) {
         std::function<void(const PatternPtr&, int)> visitPat =
             [&](const PatternPtr& pat, int sId) {
                 if (!pat) return;
+                if (pat->kind == PatternKind::Binding && !pat->bindingName.empty() &&
+                    pat->bindingName != "_") {
+                    TypePtr bType = pat->resolvedType ? pat->resolvedType : Type::makeUnknown();
+                    std::string tStr = bType->toString();
+                    SymbolEntry bEntry;
+                    bEntry.name = pat->bindingName;
+                    bEntry.qualifiedName = pat->bindingName;
+                    bEntry.kind = "variable";
+                    bEntry.type = bType;
+                    bEntry.typeStr = tStr;
+                    bEntry.signature = tStr + " " + pat->bindingName;
+                    bEntry.declLoc = pat->loc;
+                    bEntry.nameLoc = pat->loc;
+                    bEntry.endLoc = pat->loc;
+                    bEntry.scopeId = sId;
+                    addSymbol(std::move(bEntry));
+                }
                 if (pat->expr) visitExpr(pat->expr, sId);
                 if (pat->rangeEnd) visitExpr(pat->rangeEnd, sId);
                 for (const auto& f : pat->fields) visitPat(f.pattern, sId);
                 for (const auto& e : pat->elements) visitPat(e, sId);
             };
         for (const auto& c : swExpr->cases) {
-            if (c.pattern) visitExpr(c.pattern, scopeId);
-            if (c.rangeEnd) visitExpr(c.rangeEnd, scopeId);
-            if (c.patternAst) visitPat(c.patternAst, scopeId);
-            if (c.body) visitExpr(c.body, scopeId);
+            int caseScopeId = scopeId;
+            if (c.body && (c.patternAst || !c.bindingName.empty())) {
+                Location caseStart = c.patternAst ? c.patternAst->loc
+                                   : (c.pattern ? c.pattern->loc : c.body->loc);
+                Location caseEnd = findBlockEndLocation(c.body->loc, TokenKind::LBrace, TokenKind::RBrace);
+                if (compareLoc(caseEnd, caseStart) <= 0) {
+                    caseEnd = c.body->loc;
+                    caseEnd.column += 1000;
+                }
+                caseScopeId = addScope(scopeId, caseStart, caseEnd);
+            }
+            if (c.pattern) visitExpr(c.pattern, caseScopeId);
+            if (c.rangeEnd) visitExpr(c.rangeEnd, caseScopeId);
+            if (c.patternAst) visitPat(c.patternAst, caseScopeId);
+            if (!c.bindingName.empty() && c.bindingName != "_" && !c.patternAst) {
+                TypePtr bType = c.patternType ? resolveTypeAstFallback(c.patternType) : Type::makeUnknown();
+                Location bLoc = c.body ? c.body->loc : swExpr->loc;
+                SymbolEntry bEntry;
+                bEntry.name = c.bindingName;
+                bEntry.qualifiedName = c.bindingName;
+                bEntry.kind = "variable";
+                bEntry.type = bType;
+                bEntry.typeStr = bType->toString();
+                bEntry.signature = bEntry.typeStr + " " + c.bindingName;
+                bEntry.declLoc = bLoc;
+                bEntry.nameLoc = bLoc;
+                bEntry.endLoc = bLoc;
+                bEntry.scopeId = caseScopeId;
+                addSymbol(std::move(bEntry));
+            }
+            if (c.body) visitExpr(c.body, caseScopeId);
         }
     } else if (auto clsExpr = std::dynamic_pointer_cast<ClosureExprAST>(expr)) {
         Location endLoc = findBlockEndLocation(clsExpr->loc, TokenKind::LBrace, TokenKind::RBrace);
@@ -1582,9 +2114,19 @@ bool SymbolQueryEngine::isMemberArrowToken(int arrowIdx) const {
 }
 
 bool SymbolQueryEngine::extractReceiverTokenRange(int opIdx, int& outStart, int& outEnd) const {
+    outStart = -1;
+    outEnd = -1;
     if (opIdx <= 0 || opIdx >= static_cast<int>(m_tokens.size())) return false;
     int cur = opIdx - 1;
     outEnd = cur;
+
+    auto canBePostfixTarget = [&](int idx) -> bool {
+        if (idx < 0 || idx >= static_cast<int>(m_tokens.size())) return false;
+        TokenKind k = m_tokens[idx].kind;
+        return k == TokenKind::Identifier || isPrimitiveTypeKeyword(k) ||
+               k == TokenKind::RParen || k == TokenKind::RBracket ||
+               k == TokenKind::RBrace || k == TokenKind::Greater;
+    };
 
     while (cur >= 0) {
         const Token& tok = m_tokens[cur];
@@ -1598,6 +2140,18 @@ bool SymbolQueryEngine::extractReceiverTokenRange(int opIdx, int& outStart, int&
                 cur--;
             }
             if (depth != 0) return false;
+            int openIdx = cur + 1;
+            outStart = openIdx;
+
+            // If this is a parenthesized expression like `(p).`, `(a + b).`, `(*ptr).`
+            // and is NOT preceded by a postfix callee/target, stop right at `(`.
+            if (tok.kind == TokenKind::RParen && !canBePostfixTarget(cur)) {
+                return true;
+            }
+            if (tok.kind == TokenKind::RBracket && !canBePostfixTarget(cur)) {
+                return false;
+            }
+
             // Continue onto the callee or target before '(' / '['
             if (cur >= 0 && m_tokens[cur].kind == TokenKind::Greater) {
                 // Skip template arguments e.g. Foo<int>::new() or id<int>()
@@ -1613,7 +2167,7 @@ bool SymbolQueryEngine::extractReceiverTokenRange(int opIdx, int& outStart, int&
         }
 
         if (tok.kind == TokenKind::RBrace) {
-            // Either struct init `Vec2{...}` or trailing closure `foo(...) { ... }`
+            // Either struct init `Vec2{...}` / `Box<int>{...}` or trailing closure `foo(...) { ... }`
             int depth = 1;
             int closeCur = cur;
             cur--;
@@ -1623,6 +2177,19 @@ bool SymbolQueryEngine::extractReceiverTokenRange(int opIdx, int& outStart, int&
                 cur--;
             }
             if (depth != 0) return false;
+            if (cur >= 0 && m_tokens[cur].kind == TokenKind::Greater) {
+                int aDepth = 1;
+                cur--;
+                while (cur >= 0 && aDepth > 0) {
+                    if (m_tokens[cur].kind == TokenKind::Greater) aDepth++;
+                    else if (m_tokens[cur].kind == TokenKind::Less) aDepth--;
+                    cur--;
+                }
+                if (cur >= 0 && m_tokens[cur].kind == TokenKind::Identifier) {
+                    outStart = cur;
+                    return true;
+                }
+            }
             if (cur >= 0 && (m_tokens[cur].kind == TokenKind::RParen ||
                              m_tokens[cur].kind == TokenKind::Identifier ||
                              m_tokens[cur].kind == TokenKind::Greater)) {
@@ -1648,10 +2215,10 @@ bool SymbolQueryEngine::extractReceiverTokenRange(int opIdx, int& outStart, int&
             return true;
         }
 
-        return false;
+        return outStart >= 0;
     }
 
-    return false;
+    return outStart >= 0;
 }
 
 SymbolQueryEngine::CursorContext SymbolQueryEngine::analyzeCursor(int line, int column, bool forCompletion) const {
@@ -1845,6 +2412,15 @@ SymbolQueryEngine::CursorContext SymbolQueryEngine::analyzeCursor(int line, int 
         }
         if (prevTok.kind == TokenKind::DoubleColon && prevTok.loc.line == line && prevIdx >= 1) {
             int sIdx = prevIdx - 1;
+            if (m_tokens[sIdx].kind == TokenKind::Greater) {
+                int aDepth = 1;
+                sIdx--;
+                while (sIdx >= 0 && aDepth > 0) {
+                    if (m_tokens[sIdx].kind == TokenKind::Greater) aDepth++;
+                    else if (m_tokens[sIdx].kind == TokenKind::Less) aDepth--;
+                    sIdx--;
+                }
+            }
             std::string scope;
             while (sIdx >= 0 && (m_tokens[sIdx].kind == TokenKind::Identifier ||
                                  isPrimitiveTypeKeyword(m_tokens[sIdx].kind))) {
@@ -1881,16 +2457,11 @@ TypePtr SymbolQueryEngine::resolveFieldOrMethodResultType(
 
     if (!isCall) {
         if (raw->isStruct() || raw->isUnion()) {
-            const auto* fields = &raw->fields;
-            std::vector<Type::Field> fallbackFields;
-            if (fields->empty() && !raw->name.empty()) {
-                if (Symbol* sSym = m_symbolTable.lookupType(raw->name)) {
-                    if (sSym->type) fields = &sSym->type->fields;
-                } else if (const SymbolEntry* te = lookupTypeSymbol(raw->name)) {
-                    if (te->type) fields = &te->type->fields;
-                }
+            if (isSliceStructType(raw) && memberName == "length") {
+                return Type::makePrimitive("ulong");
             }
-            for (const auto& f : *fields) {
+            auto fields = resolvedFieldsForType(raw);
+            for (const auto& f : fields) {
                 if (f.name == memberName) return f.type;
             }
         } else if (raw->isArray() || raw->isHashMap()) {
@@ -1921,27 +2492,28 @@ TypePtr SymbolQueryEngine::resolveFieldOrMethodResultType(
     }
 
     auto fnSyms = m_symbolTable.lookupFunctions(memberName);
-    for (Symbol* fn : fnSyms) {
-        if (!fn || !fn->type || !fn->type->isFunction()) continue;
-        if (fn->type->paramTypes.empty()) continue;
-        TypePtr firstArg = derefPointer(fn->type->paramTypes[0]);
-        if (firstArg && firstArg->name == raw->name) {
-            if (argCount < 0 || static_cast<int>(fn->type->paramTypes.size()) == argCount + 1) {
-                return fn->type->returnType;
-            }
-        }
-    }
+    TypePtr bestRet = nullptr;
+    int bestRank = 99;
+    bool bestArityMatch = false;
     for (Symbol* fn : fnSyms) {
         if (!fn || !fn->type || !fn->type->isFunction() || fn->type->paramTypes.empty()) continue;
-        TypePtr firstArg = derefPointer(fn->type->paramTypes[0]);
-        if (firstArg && firstArg->name == raw->name) {
-            return fn->type->returnType;
+        int rank = 99;
+        std::map<std::string, TypePtr> bindings;
+        if (!ufcsFirstParamMatches(fn->type->paramTypes[0], recvType, rank, bindings)) continue;
+        bool arityOk = (argCount < 0 || static_cast<int>(fn->type->paramTypes.size()) == argCount + 1);
+        if (!bestRet || (arityOk && !bestArityMatch) || (arityOk == bestArityMatch && rank < bestRank)) {
+            TypePtr r = fn->type->returnType;
+            if (r && !bindings.empty()) r = r->substitute(bindings);
+            bestRet = r;
+            bestRank = rank;
+            bestArityMatch = arityOk;
         }
     }
+    if (bestRet) return bestRet;
 
     // Check function-typed field on struct/union
     if (raw->isStruct() || raw->isUnion()) {
-        for (const auto& f : raw->fields) {
+        for (const auto& f : resolvedFieldsForType(raw)) {
             if (f.name == memberName && f.type && (f.type->isFunction() || f.type->isClosure())) {
                 return f.type->returnType;
             }
@@ -1978,8 +2550,17 @@ TypePtr SymbolQueryEngine::evaluateTokenRangeType(int startTok, int endTok, int 
         bool isF = !first.suffix.empty() && (first.suffix == "f" || first.suffix == "F");
         curType = Type::makePrimitive(isF ? "float" : "double");
         cur++;
+    } else if (first.kind == TokenKind::Star) {
+        TypePtr inner = evaluateTokenRangeType(cur + 1, endTok, line, column, tokensOverride, closeOverride);
+        if (inner && inner->isPointer() && inner->pointerBase) {
+            return inner->pointerBase;
+        }
+        return inner;
+    } else if (first.kind == TokenKind::Ampersand) {
+        TypePtr inner = evaluateTokenRangeType(cur + 1, endTok, line, column, tokensOverride, closeOverride);
+        return inner ? Type::makePointer(inner) : nullptr;
     } else if (first.kind == TokenKind::StringLiteral) {
-        curType = Type::makePointer(Type::makePrimitive("char"), true);
+        curType = Type::makeStruct("std::string");
         cur++;
     } else if (first.kind == TokenKind::CharLiteral) {
         curType = Type::makePrimitive("char");
@@ -2025,13 +2606,51 @@ TypePtr SymbolQueryEngine::evaluateTokenRangeType(int startTok, int endTok, int 
         std::string baseName = first.lexeme;
         cur++;
 
-        // Skip optional generic args <...>
+        // Parse optional generic args <...>
+        std::vector<TypePtr> parsedTypeArgs;
         if (cur <= endTok && toks[cur].kind == TokenKind::Less) {
             int depth = 1;
             int look = cur + 1;
+            int argStart = look;
             while (look <= endTok && depth > 0) {
                 if (toks[look].kind == TokenKind::Less) depth++;
-                else if (toks[look].kind == TokenKind::Greater) depth--;
+                else if (toks[look].kind == TokenKind::Greater) {
+                    depth--;
+                    if (depth == 0) {
+                        if (look > argStart) {
+                            std::string argName = toks[argStart].lexeme;
+                            TypePtr argT = nullptr;
+                            if (Symbol* aSym = m_symbolTable.lookupType(argName)) {
+                                argT = aSym->type;
+                            } else if (const SymbolEntry* ae = lookupTypeSymbol(argName)) {
+                                argT = ae->type;
+                            } else if (!argName.empty()) {
+                                argT = Type::makePrimitive(argName);
+                            }
+                            if (argT && argStart + 1 < look && toks[argStart + 1].kind == TokenKind::Star) {
+                                argT = Type::makePointer(argT);
+                            }
+                            if (argT) parsedTypeArgs.push_back(argT);
+                        }
+                    }
+                } else if (depth == 1 && toks[look].kind == TokenKind::Comma) {
+                    if (look > argStart) {
+                        std::string argName = toks[argStart].lexeme;
+                        TypePtr argT = nullptr;
+                        if (Symbol* aSym = m_symbolTable.lookupType(argName)) {
+                            argT = aSym->type;
+                        } else if (const SymbolEntry* ae = lookupTypeSymbol(argName)) {
+                            argT = ae->type;
+                        } else if (!argName.empty()) {
+                            argT = Type::makePrimitive(argName);
+                        }
+                        if (argT && argStart + 1 < look && toks[argStart + 1].kind == TokenKind::Star) {
+                            argT = Type::makePointer(argT);
+                        }
+                        if (argT) parsedTypeArgs.push_back(argT);
+                    }
+                    argStart = look + 1;
+                }
                 look++;
             }
             if (depth == 0) {
@@ -2089,12 +2708,21 @@ TypePtr SymbolQueryEngine::evaluateTokenRangeType(int startTok, int endTok, int 
             }
         } else if (cur <= endTok && toks[cur].kind == TokenKind::LBrace &&
                    closeTbl[cur] > cur && closeTbl[cur] <= endTok) {
-            // Struct initialization `Vec2{...}`
+            // Struct initialization `Vec2{...}` or `Box<int>{...}`
             cur = closeTbl[cur] + 1;
+            TypePtr baseType = nullptr;
             if (Symbol* sSym = m_symbolTable.lookupType(baseName)) {
-                curType = sSym->type;
+                baseType = sSym->type;
             } else if (const SymbolEntry* te = lookupTypeSymbol(baseName)) {
-                curType = te->type;
+                baseType = te->type;
+            }
+            if (baseType && !parsedTypeArgs.empty() && (baseType->isStruct() || baseType->isUnion())) {
+                auto inst = baseType->isStruct() ? Type::makeStruct(stripGenericArgs(baseType->name), parsedTypeArgs)
+                                                 : Type::makeUnion(stripGenericArgs(baseType->name), parsedTypeArgs);
+                inst->fields = resolvedFieldsForType(inst);
+                curType = inst;
+            } else {
+                curType = baseType;
             }
         } else if (cur <= endTok && toks[cur].kind == TokenKind::LParen &&
                    closeTbl[cur] > cur && closeTbl[cur] <= endTok) {
@@ -2309,16 +2937,20 @@ void SymbolQueryEngine::populateTypeMembers(
         std::string baseName = stripGenericArgs(rawType->name);
         const SymbolEntry* structEntry = lookupTypeSymbol(baseName);
 
-        const std::vector<Type::Field>* fieldsPtr = &rawType->fields;
-        if (fieldsPtr->empty() && !baseName.empty()) {
-            if (Symbol* sSym = m_symbolTable.lookupType(baseName)) {
-                if (sSym->type && !sSym->type->fields.empty()) fieldsPtr = &sSym->type->fields;
-            } else if (structEntry && structEntry->type && !structEntry->type->fields.empty()) {
-                fieldsPtr = &structEntry->type->fields;
-            }
+        if (isSliceStructType(rawType) && matchesPrefix("length", filterPrefix) &&
+            seen.insert("length").second) {
+            SymbolMember m;
+            m.name = "length";
+            m.type = "ulong";
+            m.kind = "property";
+            m.signature = "ulong length";
+            m.doc = "Number of elements in slice";
+            m.sortPriority = 0;
+            outMembers.push_back(std::move(m));
         }
 
-        for (const auto& f : *fieldsPtr) {
+        auto fields = resolvedFieldsForType(rawType);
+        for (const auto& f : fields) {
             if (!matchesPrefix(f.name, filterPrefix)) continue;
             if (!seen.insert(f.name).second) continue;
 
@@ -2327,6 +2959,7 @@ void SymbolQueryEngine::populateTypeMembers(
             m.type = f.type ? f.type->toString() : "unknown";
             m.kind = "field";
             m.signature = m.type + " " + f.name;
+            m.sortPriority = 0;
             if (structEntry) {
                 for (int cid : structEntry->childIds) {
                     const auto& child = m_symbols[cid];
@@ -2354,8 +2987,15 @@ void SymbolQueryEngine::populateTypeMembers(
                 m.type = sm->type ? sm->type->toString() : "fn()";
                 m.kind = "static_method";
                 m.signature = formatFunctionSignature(sm->funcAST, sm->type, baseName + "::" + sm->name);
+                m.sortPriority = 1;
                 if (sm->funcAST) {
                     m.doc = sm->funcAST->doc;
+                    if (sm->funcAST->ffi.runtime != FFIRuntimeKind::None) {
+                        std::string ffiNote = formatFFINote(sm->funcAST->ffi);
+                        if (!ffiNote.empty()) {
+                            m.doc = m.doc.empty() ? ffiNote : (m.doc + "\n\n" + ffiNote);
+                        }
+                    }
                     auto entries = lookupFunctionEntries(sm->name, baseName);
                     if (!entries.empty()) {
                         m.file = entries[0]->nameLoc.filename;
@@ -2378,6 +3018,7 @@ void SymbolQueryEngine::populateTypeMembers(
             m.kind = "property";
             m.signature = "ulong length";
             m.doc = "Number of elements in array";
+            m.sortPriority = 0;
             outMembers.push_back(std::move(m));
         }
     } else if (rawType->isHashMap()) {
@@ -2388,6 +3029,7 @@ void SymbolQueryEngine::populateTypeMembers(
             m.kind = "property";
             m.signature = "ulong length";
             m.doc = "Number of entries in hashmap";
+            m.sortPriority = 0;
             outMembers.push_back(std::move(m));
         }
     } else if (rawType->isTuple()) {
@@ -2400,47 +3042,80 @@ void SymbolQueryEngine::populateTypeMembers(
             m.kind = "field";
             m.signature = m.type + " ." + idxStr;
             m.doc = "Tuple element at index " + idxStr;
+            m.sortPriority = 0;
             outMembers.push_back(std::move(m));
         }
     }
 
-    // UFCS functions whose first parameter matches rawType (or pointer to rawType)
-    std::string targetBase = stripGenericArgs(rawType->name);
-    for (const auto& fnSym : m_symbolTable.allFunctions()) {
-        if (!fnSym || !fnSym->type || !fnSym->type->isFunction()) continue;
-        if (!fnSym->ownerType.empty()) continue;
-        const auto& pTypes = fnSym->type->paramTypes;
-        if (pTypes.empty() || !pTypes[0]) continue;
+    // UFCS functions whose first parameter matches type (including generics & pointer auto-ref/deref)
+    auto considerUfcs = [&](const std::string& fnName,
+                            const TypePtr& fnType,
+                            const std::shared_ptr<FunctionDeclAST>& fnAST,
+                            const std::string& ownerType,
+                            const std::string& docFallback,
+                            const Location& locFallback) {
+        if (!fnType || !fnType->isFunction()) return;
+        if (!ownerType.empty()) return;
+        const auto& pTypes = fnType->paramTypes;
+        if (pTypes.empty() || !pTypes[0]) return;
+        if (!matchesPrefix(fnName, filterPrefix)) return;
 
-        TypePtr firstArg = derefPointer(pTypes[0]);
-        if (!firstArg) continue;
-        bool typeMatches = (!targetBase.empty() && stripGenericArgs(firstArg->name) == targetBase) &&
-                           (firstArg->kind == rawType->kind ||
-                            (firstArg->isGenericParam() && rawType->isGenericParam()));
-        if (!typeMatches) continue;
-        if (!matchesPrefix(fnSym->name, filterPrefix)) continue;
-        if (!seen.insert(fnSym->name).second) continue;
+        int matchRank = 99;
+        std::map<std::string, TypePtr> bindings;
+        if (!ufcsFirstParamMatches(pTypes[0], type, matchRank, bindings)) return;
+        if (!seen.insert(fnName).second) return;
 
         SymbolMember m;
-        m.name = fnSym->name;
-        m.type = fnSym->type->toString();
+        m.name = fnName;
+        TypePtr displayType = bindings.empty() ? fnType : fnType->substitute(bindings);
+        m.type = displayType ? displayType->toString() : fnType->toString();
         m.kind = "method";
-        m.signature = formatFunctionSignature(fnSym->funcAST, fnSym->type, fnSym->name);
-        if (fnSym->funcAST) {
-            m.doc = fnSym->funcAST->doc;
-            auto entries = lookupFunctionEntries(fnSym->name);
+        m.signature = formatFunctionSignature(fnAST, fnType, fnName, bindings);
+        m.sortPriority = matchRank;  // 1 = concrete, 2 = parameterized generic, 3 = unconstrained generic
+        if (fnAST) {
+            m.doc = fnAST->doc;
+            if (fnAST->ffi.runtime != FFIRuntimeKind::None) {
+                std::string ffiNote = formatFFINote(fnAST->ffi);
+                if (!ffiNote.empty()) {
+                    m.doc = m.doc.empty() ? ffiNote : (m.doc + "\n\n" + ffiNote);
+                }
+            }
+            auto entries = lookupFunctionEntries(fnName);
             if (!entries.empty()) {
                 m.file = entries[0]->nameLoc.filename;
                 m.declLine = entries[0]->nameLoc.line;
                 m.declColumn = entries[0]->nameLoc.column;
             } else {
-                m.file = fnSym->funcAST->loc.filename;
-                m.declLine = fnSym->funcAST->loc.line;
-                m.declColumn = fnSym->funcAST->loc.column;
+                m.file = fnAST->loc.filename;
+                m.declLine = fnAST->loc.line;
+                m.declColumn = fnAST->loc.column;
             }
+        } else {
+            m.doc = docFallback;
+            m.file = locFallback.filename;
+            m.declLine = locFallback.line;
+            m.declColumn = locFallback.column;
         }
         outMembers.push_back(std::move(m));
+    };
+
+    for (const auto& fnSym : m_symbolTable.allFunctions()) {
+        if (!fnSym) continue;
+        considerUfcs(fnSym->name, fnSym->type, fnSym->funcAST, fnSym->ownerType, "", Location());
     }
+    // Fallback to indexed local symbols if SymbolTable missed functions (e.g. partial parse while editing)
+    for (const auto& entry : m_symbols) {
+        if (entry.kind != "function") continue;
+        considerUfcs(entry.name, entry.type, entry.funcAST, entry.ownerType, entry.doc, entry.nameLoc);
+    }
+
+    std::stable_sort(outMembers.begin(), outMembers.end(),
+                     [](const SymbolMember& a, const SymbolMember& b) {
+                         if (a.sortPriority != b.sortPriority) {
+                             return a.sortPriority < b.sortPriority;
+                         }
+                         return a.name < b.name;
+                     });
 }
 
 SymbolQueryResult SymbolQueryEngine::buildResultFromEntry(
@@ -2489,18 +3164,11 @@ SymbolQueryResult SymbolQueryEngine::resolveMemberOnType(
 
     std::string baseName = stripGenericArgs(rawType->name);
 
-    // 1. Struct / union fields
+    // 1. Struct / union fields (with generic substitution)
     if (rawType->isStruct() || rawType->isUnion()) {
         const SymbolEntry* structEntry = lookupTypeSymbol(baseName);
-        const std::vector<Type::Field>* fieldsPtr = &rawType->fields;
-        if (fieldsPtr->empty() && !baseName.empty()) {
-            if (Symbol* sSym = m_symbolTable.lookupType(baseName)) {
-                if (sSym->type) fieldsPtr = &sSym->type->fields;
-            } else if (structEntry && structEntry->type) {
-                fieldsPtr = &structEntry->type->fields;
-            }
-        }
-        for (const auto& f : *fieldsPtr) {
+        auto fields = resolvedFieldsForType(rawType);
+        for (const auto& f : fields) {
             if (f.name == memberName) {
                 res.found = true;
                 res.name = memberName;
@@ -2534,14 +3202,14 @@ SymbolQueryResult SymbolQueryEngine::resolveMemberOnType(
     }
 
     // 2. Built-in properties (.length, tuple .0)
-    if (rawType->isArray() || rawType->isHashMap()) {
+    if (rawType->isArray() || rawType->isHashMap() || isSliceStructType(rawType)) {
         if (memberName == "length") {
             res.found = true;
             res.name = "length";
             res.type = "ulong";
             res.kind = "property";
             res.signature = "ulong length";
-            res.doc = "Number of elements";
+            res.doc = isSliceStructType(rawType) ? "Number of elements in slice" : "Number of elements";
             res.file = queryFile;
             res.line = line;
             res.column = column;
@@ -2568,28 +3236,39 @@ SymbolQueryResult SymbolQueryEngine::resolveMemberOnType(
     }
 
     // 3. Static methods on owner type & UFCS functions
-    auto pickBestFn = [&](const std::vector<Symbol*>& syms, const std::string& kind, const std::string& ownerPrefix) -> Symbol* {
+    std::map<std::string, TypePtr> matchedBindings;
+    auto pickBestFn = [&](const std::vector<Symbol*>& syms) -> Symbol* {
         for (Symbol* s : syms) {
             if (!s) continue;
-            if (!targetMangled.empty() && s->mangledName == targetMangled) return s;
-        }
-        if (argCount >= 0) {
-            for (Symbol* s : syms) {
-                if (s && s->type && s->type->isFunction() &&
-                    static_cast<int>(s->type->paramTypes.size()) == argCount + 1) {
-                    return s;
+            if (!targetMangled.empty() && s->mangledName == targetMangled) {
+                if (s->type && s->type->isFunction() && !s->type->paramTypes.empty()) {
+                    int rank = 99;
+                    ufcsFirstParamMatches(s->type->paramTypes[0], type, rank, matchedBindings);
                 }
+                return s;
             }
         }
+        Symbol* best = nullptr;
+        int bestRank = 99;
+        bool bestArity = false;
+        std::map<std::string, TypePtr> bestBindings;
         for (Symbol* s : syms) {
-            if (s && s->type && s->type->isFunction() && !s->type->paramTypes.empty()) {
-                TypePtr firstArg = derefPointer(s->type->paramTypes[0]);
-                if (firstArg && stripGenericArgs(firstArg->name) == baseName) {
-                    return s;
-                }
+            if (!s || !s->type || !s->type->isFunction() || s->type->paramTypes.empty()) continue;
+            int rank = 99;
+            std::map<std::string, TypePtr> bindings;
+            if (!ufcsFirstParamMatches(s->type->paramTypes[0], type, rank, bindings)) continue;
+            bool arityOk = (argCount < 0 || static_cast<int>(s->type->paramTypes.size()) == argCount + 1);
+            if (!best || (arityOk && !bestArity) || (arityOk == bestArity && rank < bestRank)) {
+                best = s;
+                bestRank = rank;
+                bestArity = arityOk;
+                bestBindings = std::move(bindings);
             }
         }
-        return nullptr;
+        if (best) {
+            matchedBindings = std::move(bestBindings);
+        }
+        return best;
     };
 
     Symbol* matched = nullptr;
@@ -2597,7 +3276,7 @@ SymbolQueryResult SymbolQueryEngine::resolveMemberOnType(
     std::string displayPrefix;
     if (!baseName.empty()) {
         auto smSyms = m_symbolTable.lookupStaticMethods(baseName, memberName);
-        matched = pickBestFn(smSyms, "static_method", baseName + "::");
+        matched = pickBestFn(smSyms);
         if (matched) {
             matchedKind = "static_method";
             displayPrefix = baseName + "::";
@@ -2605,16 +3284,23 @@ SymbolQueryResult SymbolQueryEngine::resolveMemberOnType(
     }
     if (!matched) {
         auto fnSyms = m_symbolTable.lookupFunctions(memberName);
-        matched = pickBestFn(fnSyms, "method", "");
+        matched = pickBestFn(fnSyms);
     }
 
     if (matched) {
         res.found = true;
         res.name = matched->name;
-        res.type = matched->type ? matched->type->toString() : "fn()";
+        TypePtr displayType = matchedBindings.empty() ? matched->type : (matched->type ? matched->type->substitute(matchedBindings) : nullptr);
+        res.type = displayType ? displayType->toString() : "fn()";
         res.kind = matchedKind;
-        res.signature = formatFunctionSignature(matched->funcAST, matched->type, displayPrefix + matched->name);
+        res.signature = formatFunctionSignature(matched->funcAST, matched->type, displayPrefix + matched->name, matchedBindings);
         res.doc = matched->funcAST ? matched->funcAST->doc : "";
+        if (matched->funcAST && matched->funcAST->ffi.runtime != FFIRuntimeKind::None) {
+            std::string ffiNote = formatFFINote(matched->funcAST->ffi);
+            if (!ffiNote.empty()) {
+                res.doc = res.doc.empty() ? ffiNote : (res.doc + "\n\n" + ffiNote);
+            }
+        }
         res.file = queryFile;
         res.line = line;
         res.column = column;
@@ -2694,8 +3380,22 @@ SymbolQueryResult SymbolQueryEngine::queryScopedSymbol(const std::string& fullSc
         res.name = scopeName + "::" + sm->name;
         res.type = sm->type ? sm->type->toString() : "fn()";
         res.kind = "static_method";
-        res.signature = formatFunctionSignature(sm->funcAST, sm->type, res.name);
-        if (sm->funcAST) res.doc = sm->funcAST->doc;
+        std::string allSigs = formatFunctionSignature(sm->funcAST, sm->type, res.name);
+        for (size_t i = 1; i < smSyms.size(); ++i) {
+            if (smSyms[i]) {
+                allSigs += "\n" + formatFunctionSignature(smSyms[i]->funcAST, smSyms[i]->type, res.name);
+            }
+        }
+        res.signature = std::move(allSigs);
+        if (sm->funcAST) {
+            res.doc = sm->funcAST->doc;
+            if (sm->funcAST->ffi.runtime != FFIRuntimeKind::None) {
+                std::string ffiNote = formatFFINote(sm->funcAST->ffi);
+                if (!ffiNote.empty()) {
+                    res.doc = res.doc.empty() ? ffiNote : (res.doc + "\n\n" + ffiNote);
+                }
+            }
+        }
         auto entries = lookupFunctionEntries(sm->name, scopeName);
         if (!entries.empty()) {
             res.file = entries[0]->nameLoc.filename;
@@ -2724,6 +3424,34 @@ SymbolQueryResult SymbolQueryEngine::queryScopedSymbol(const std::string& fullSc
                 return buildResultFromEntry(&ch, "", 0, 0);
             }
         }
+    }
+
+    // 5. Imported scoped type / variable / constant from SymbolTable (e.g. std::string, std::Option)
+    if (Symbol* scopedType = m_symbolTable.lookupType(fullScopedPath)) {
+        if (scopedType->type) {
+            res.found = true;
+            res.name = fullScopedPath;
+            res.type = scopedType->type->toString();
+            res.kind = scopedType->type->isStruct() ? "struct"
+                     : scopedType->type->isUnion()  ? "union"
+                     : scopedType->type->isEnum()   ? "enum" : "type";
+            res.signature = res.kind + " " + res.type;
+            if (scopedType->type->isEnum()) {
+                auto scopeRes = enumerateScope(fullScopedPath, "");
+                res.members = std::move(scopeRes.members);
+            } else {
+                populateTypeMembers(scopedType->type, "", res.members, true);
+            }
+            return res;
+        }
+    }
+    if (Symbol* scopedVar = m_symbolTable.lookupVar(fullScopedPath)) {
+        res.found = true;
+        res.name = fullScopedPath;
+        res.type = scopedVar->type ? scopedVar->type->toString() : "unknown";
+        res.kind = scopedVar->isConst ? "constant" : "variable";
+        res.signature = (scopedVar->isConst ? "const " : "") + res.type + " " + fullScopedPath;
+        return res;
     }
 
     res.found = false;
@@ -2785,17 +3513,27 @@ SymbolQueryResult SymbolQueryEngine::enumerateScope(const std::string& scopeName
         m.signature = formatFunctionSignature(sm->funcAST, sm->type, cleanScope + "::" + sm->name);
         if (sm->funcAST) {
             m.doc = sm->funcAST->doc;
+            if (sm->funcAST->ffi.runtime != FFIRuntimeKind::None) {
+                std::string ffiNote = formatFFINote(sm->funcAST->ffi);
+                if (!ffiNote.empty()) {
+                    m.doc = m.doc.empty() ? ffiNote : (m.doc + "\n\n" + ffiNote);
+                }
+            }
             auto entries = lookupFunctionEntries(sm->name, cleanScope);
             if (!entries.empty()) {
                 m.file = entries[0]->nameLoc.filename;
                 m.declLine = entries[0]->nameLoc.line;
                 m.declColumn = entries[0]->nameLoc.column;
+            } else {
+                m.file = sm->funcAST->loc.filename;
+                m.declLine = sm->funcAST->loc.line;
+                m.declColumn = sm->funcAST->loc.column;
             }
         }
         res.members.push_back(std::move(m));
     }
 
-    // Scoped variables, constants, and nested type aliases on scope
+    // Scoped variables, constants, and nested type aliases on scope (local)
     std::string prefix = cleanScope + "::";
     for (const auto& entry : m_symbols) {
         if (entry.qualifiedName.rfind(prefix, 0) != 0) continue;
@@ -2814,6 +3552,36 @@ SymbolQueryResult SymbolQueryEngine::enumerateScope(const std::string& scopeName
         m.declLine = entry.nameLoc.line;
         m.declColumn = entry.nameLoc.column;
         res.members.push_back(std::move(m));
+    }
+
+    // Imported scoped types, constants, and namespace members from SymbolTable (e.g. std::string, std::Option)
+    if (auto gScope = m_symbolTable.globalScope()) {
+        for (const auto& kv : gScope->symbols()) {
+            const Symbol& sym = kv.second;
+            if (sym.isFunction) continue;
+            if (sym.name.rfind(prefix, 0) != 0) continue;
+            std::string subName = sym.name.substr(prefix.length());
+            if (subName.empty()) continue;
+            size_t nestedSep = subName.find("::");
+            std::string seg = (nestedSep == std::string::npos) ? subName : subName.substr(0, nestedSep);
+            if (!matchesPrefix(seg, filterPrefix) || !seen.insert(seg).second) continue;
+
+            SymbolMember m;
+            m.name = seg;
+            if (nestedSep != std::string::npos) {
+                m.kind = "struct";
+                m.type = prefix + seg;
+                m.signature = "namespace " + prefix + seg;
+            } else {
+                m.type = sym.type ? sym.type->toString() : "type";
+                m.kind = sym.isType
+                             ? (sym.type && sym.type->isEnum() ? "enum"
+                                : (sym.type && sym.type->isUnion() ? "union" : "struct"))
+                             : (sym.isConst ? "constant" : "variable");
+                m.signature = m.kind + " " + sym.name;
+            }
+            res.members.push_back(std::move(m));
+        }
     }
 
     if (!res.members.empty() || resolvedType || typeEntry) {
@@ -3031,9 +3799,21 @@ SymbolQueryResult SymbolQueryEngine::resolveAt(const std::string& file, int line
         res.name = tok.lexeme;
         res.type = impFns[0]->type ? impFns[0]->type->toString() : "fn()";
         res.kind = "function";
-        res.signature = formatFunctionSignature(impFns[0]->funcAST, impFns[0]->type, tok.lexeme);
+        std::string allSigs = formatFunctionSignature(impFns[0]->funcAST, impFns[0]->type, tok.lexeme);
+        for (size_t i = 1; i < impFns.size(); ++i) {
+            if (impFns[i]) {
+                allSigs += "\n" + formatFunctionSignature(impFns[i]->funcAST, impFns[i]->type, tok.lexeme);
+            }
+        }
+        res.signature = std::move(allSigs);
         if (impFns[0]->funcAST) {
             res.doc = impFns[0]->funcAST->doc;
+            if (impFns[0]->funcAST->ffi.runtime != FFIRuntimeKind::None) {
+                std::string ffiNote = formatFFINote(impFns[0]->funcAST->ffi);
+                if (!ffiNote.empty()) {
+                    res.doc = res.doc.empty() ? ffiNote : (res.doc + "\n\n" + ffiNote);
+                }
+            }
             res.file = impFns[0]->funcAST->loc.filename;
             res.declLine = impFns[0]->funcAST->loc.line;
             res.declColumn = impFns[0]->funcAST->loc.column;
@@ -3084,7 +3864,7 @@ CompletionQueryResult SymbolQueryEngine::completeAt(const std::string& /*file*/,
             item.kind = m.kind;
             item.doc = m.doc;
             item.insertText = m.name;
-            item.sortPriority = (m.kind == "field" || m.kind == "property") ? 1 : 2;
+            item.sortPriority = m.sortPriority;
             comp.items.push_back(std::move(item));
         }
         return comp;
@@ -3161,6 +3941,12 @@ CompletionQueryResult SymbolQueryEngine::completeAt(const std::string& /*file*/,
         item.detail = sig;
         item.kind = "function";
         item.doc = fnSym->funcAST ? fnSym->funcAST->doc : "";
+        if (fnSym->funcAST) {
+            std::string ffiNote = formatFFINote(fnSym->funcAST->ffi);
+            if (!ffiNote.empty()) {
+                item.doc = item.doc.empty() ? ffiNote : (item.doc + "\n\n" + ffiNote);
+            }
+        }
         item.insertText = fnSym->name;
         item.sortPriority = depthRank + 1;
         comp.items.push_back(std::move(item));
@@ -3591,6 +4377,345 @@ SymbolQueryResult SymbolQueryEngine::query(const std::string& file, int line, in
     }
 
     return resolveAt(file, line, column);
+}
+
+const std::vector<std::string>& SymbolQueryEngine::semanticTokenLegend() {
+    static const std::vector<std::string> legend = {
+        "namespace",   // 0
+        "type",        // 1
+        "struct",      // 2
+        "enum",        // 3
+        "enumMember",  // 4
+        "function",    // 5
+        "method",      // 6
+        "parameter",   // 7
+        "variable",    // 8
+        "property",    // 9
+        "keyword",     // 10
+        "number",      // 11
+        "string",      // 12
+        "operator"     // 13
+    };
+    return legend;
+}
+
+const std::vector<std::string>& SymbolQueryEngine::semanticTokenModifiers() {
+    static const std::vector<std::string> mods = {
+        "declaration",  // bit 0
+        "readonly",     // bit 1
+        "static"        // bit 2
+    };
+    return mods;
+}
+
+std::vector<ReferenceLocationInfo> SymbolQueryEngine::findReferences(
+    const std::string& file,
+    int line,
+    int column,
+    bool includeDeclaration) const {
+    std::vector<ReferenceLocationInfo> refs;
+    SymbolQueryResult target = resolveAt(file, line, column);
+    if (!target.found || target.name.empty()) {
+        return refs;
+    }
+
+    std::string shortName = target.name;
+    size_t scopePos = shortName.rfind("::");
+    if (scopePos != std::string::npos) {
+        shortName = shortName.substr(scopePos + 2);
+    }
+    if (shortName.empty()) return refs;
+
+    const bool sameFileDecl =
+        target.file.empty() ||
+        normalizeLocFilename(target.file) == normalizeLocFilename(file);
+
+    for (size_t i = 0; i < m_tokens.size(); ++i) {
+        const Token& tok = m_tokens[i];
+        if (tok.kind != TokenKind::Identifier || tok.lexeme != shortName) continue;
+        if (tok.loc.line <= 0) continue;
+
+        const bool isDecl = sameFileDecl &&
+                            tok.loc.line == target.declLine &&
+                            tok.loc.column == target.declColumn;
+        if (isDecl && !includeDeclaration) continue;
+
+        if (!isDecl && target.declLine > 0) {
+            SymbolQueryResult here = resolveAt(file, tok.loc.line, tok.loc.column);
+            if (!here.found) continue;
+            if (here.declLine != target.declLine ||
+                here.declColumn != target.declColumn ||
+                (!here.file.empty() && !target.file.empty() &&
+                 normalizeLocFilename(here.file) != normalizeLocFilename(target.file))) {
+                continue;
+            }
+        }
+
+        ReferenceLocationInfo info;
+        info.file = file;
+        info.line = tok.loc.line;
+        info.column = tok.loc.column;
+        info.endLine = tok.loc.line;
+        info.endColumn = tok.loc.column + static_cast<int>(tok.lexeme.size());
+        info.isDeclaration = isDecl;
+        refs.push_back(std::move(info));
+    }
+    return refs;
+}
+
+SymbolQueryResult SymbolQueryEngine::typeDefinitionAt(const std::string& file,
+                                                      int line,
+                                                      int column) const {
+    SymbolQueryResult sym = resolveAt(file, line, column);
+    if (!sym.found) return sym;
+    if (sym.kind == "struct" || sym.kind == "union" ||
+        sym.kind == "enum" || sym.kind == "type_alias") {
+        return sym;
+    }
+
+    std::string typeName = sym.type;
+    // Strip leading const, trailing pointers, references, array brackets, and generic args.
+    if (typeName.rfind("const ", 0) == 0) typeName = typeName.substr(6);
+    while (!typeName.empty() && (typeName.back() == '*' || typeName.back() == '&' || typeName.back() == ' ')) {
+        typeName.pop_back();
+    }
+    size_t bracket = typeName.find('[');
+    if (bracket != std::string::npos) typeName = typeName.substr(0, bracket);
+    typeName = stripGenericArgs(typeName);
+    if (typeName.empty()) {
+        SymbolQueryResult miss;
+        return miss;
+    }
+
+    if (const SymbolEntry* tEntry = lookupTypeSymbol(typeName)) {
+        return buildResultFromEntry(tEntry, file, line, column);
+    }
+    if (Symbol* tSym = m_symbolTable.lookupType(typeName)) {
+        SymbolQueryResult res;
+        res.found = true;
+        res.name = typeName;
+        res.type = tSym->type ? tSym->type->toString() : typeName;
+        res.kind = (tSym->type && tSym->type->isEnum()) ? "enum"
+                   : (tSym->type && tSym->type->isUnion()) ? "union"
+                                                           : "struct";
+        res.signature = res.kind + " " + typeName;
+        if (tSym->aliasAST) {
+            res.file = tSym->aliasAST->loc.filename;
+            res.declLine = tSym->aliasAST->loc.line;
+            res.declColumn = tSym->aliasAST->loc.column;
+            res.doc = tSym->aliasAST->doc;
+        }
+        return res;
+    }
+    return SymbolQueryResult{};
+}
+
+std::vector<FoldingRangeInfo> SymbolQueryEngine::foldingRanges() const {
+    std::vector<FoldingRangeInfo> ranges;
+    for (size_t i = 0; i < m_tokens.size() && i < m_matchingClose.size(); ++i) {
+        if (m_tokens[i].kind != TokenKind::LBrace) continue;
+        int closeIdx = m_matchingClose[i];
+        if (closeIdx <= static_cast<int>(i) ||
+            closeIdx >= static_cast<int>(m_tokens.size())) {
+            continue;
+        }
+        const Location& start = m_tokens[i].loc;
+        const Location& end = m_tokens[closeIdx].loc;
+        if (start.line > 0 && end.line > start.line) {
+            FoldingRangeInfo r;
+            r.startLine = start.line;
+            r.startColumn = start.column;
+            r.endLine = end.line;
+            r.endColumn = end.column + 1;
+            r.kind = "region";
+            ranges.push_back(std::move(r));
+        }
+    }
+    return ranges;
+}
+
+std::vector<SemanticTokenInfo> SymbolQueryEngine::semanticTokens() const {
+    std::vector<SemanticTokenInfo> out;
+    out.reserve(m_tokens.size());
+
+    for (size_t i = 0; i < m_tokens.size(); ++i) {
+        const Token& tok = m_tokens[i];
+        if (tok.kind == TokenKind::EndOfFile || tok.loc.line <= 0 || tok.loc.column <= 0) {
+            continue;
+        }
+        int tokType = -1;
+        int mods = 0;
+        if (isKeywordToken(tok.kind) || isPrimitiveTypeKeyword(tok.kind)) {
+            tokType = 10;  // keyword
+        } else if (tok.kind == TokenKind::IntegerLiteral || tok.kind == TokenKind::FloatLiteral) {
+            tokType = 11;  // number
+        } else if (tok.kind == TokenKind::StringLiteral || tok.kind == TokenKind::CharLiteral) {
+            tokType = 12;  // string
+        } else if (tok.kind == TokenKind::Identifier) {
+            if (i + 1 < m_tokens.size() && m_tokens[i + 1].kind == TokenKind::DoubleColon) {
+                if (const SymbolEntry* tEntry = lookupTypeSymbol(tok.lexeme)) {
+                    tokType = (tEntry->kind == "enum") ? 3 : 2;
+                } else {
+                    tokType = 0;  // namespace
+                }
+            } else if (const SymbolEntry* entry =
+                           lookupLexicalSymbol(tok.lexeme, tok.loc.line, tok.loc.column, true)) {
+                if (entry->kind == "struct" || entry->kind == "union") tokType = 2;
+                else if (entry->kind == "enum") tokType = 3;
+                else if (entry->kind == "enum_member") { tokType = 4; mods |= 2; }
+                else if (entry->kind == "function") tokType = 5;
+                else if (entry->kind == "static_method" || entry->kind == "method") {
+                    tokType = 6;
+                    if (entry->kind == "static_method") mods |= 4;
+                } else if (entry->kind == "parameter") tokType = 7;
+                else if (entry->kind == "field" || entry->kind == "property") tokType = 9;
+                else if (entry->kind == "type_alias") tokType = 1;
+                else if (entry->kind == "constant") { tokType = 8; mods |= 2; }
+                else tokType = 8;
+                if (entry->isConst) mods |= 2;
+                if (entry->isStatic) mods |= 4;
+                if (entry->nameLoc.line == tok.loc.line && entry->nameLoc.column == tok.loc.column) {
+                    mods |= 1;
+                }
+            } else if (i + 1 < m_tokens.size() && m_tokens[i + 1].kind == TokenKind::LParen) {
+                tokType = 5;  // function call
+            } else if (i > 0 && (m_tokens[i - 1].kind == TokenKind::Dot ||
+                                 m_tokens[i - 1].kind == TokenKind::Arrow)) {
+                tokType = 9;  // property / field
+            } else {
+                tokType = 8;  // variable
+            }
+        }
+        if (tokType >= 0) {
+            SemanticTokenInfo st;
+            st.line = tok.loc.line;
+            st.column = tok.loc.column;
+            st.length = tokenDisplayLength(tok);
+            st.tokenType = tokType;
+            st.modifiers = mods;
+            if (st.length > 0) {
+                out.push_back(st);
+            }
+        }
+    }
+    return out;
+}
+
+std::vector<InlayHintInfo> SymbolQueryEngine::inlayHints(int startLine, int endLine) const {
+    std::vector<InlayHintInfo> hints;
+    for (const auto& sym : m_symbols) {
+        if (sym.kind != "variable" && sym.kind != "constant") continue;
+        if (sym.nameLoc.line <= 0) continue;
+        if (startLine > 0 && sym.nameLoc.line < startLine) continue;
+        if (endLine > 0 && sym.nameLoc.line > endLine) continue;
+        if (sym.typeStr.empty() || sym.typeStr == "unknown" || sym.typeStr == "error") continue;
+
+        // Show hint only if the variable declaration used `auto`.
+        int tokIdx = findTokenAt(sym.nameLoc.line, sym.nameLoc.column, false);
+        if (tokIdx <= 0) continue;
+        bool isAuto = false;
+        for (int back = tokIdx - 1; back >= 0 && back >= tokIdx - 4; --back) {
+            if (m_tokens[back].kind == TokenKind::KwAuto) {
+                isAuto = true;
+                break;
+            }
+            if (m_tokens[back].kind == TokenKind::Semicolon ||
+                m_tokens[back].kind == TokenKind::LBrace ||
+                m_tokens[back].kind == TokenKind::RBrace) {
+                break;
+            }
+        }
+        if (!isAuto) continue;
+
+        InlayHintInfo h;
+        h.line = sym.nameLoc.line;
+        h.column = sym.nameLoc.column + static_cast<int>(sym.name.size());
+        h.label = ": " + sym.typeStr;
+        h.kind = "type";
+        hints.push_back(std::move(h));
+    }
+    return hints;
+}
+
+std::string SymbolQueryEngine::formatDocument(const std::string& text,
+                                              int tabSize,
+                                              bool insertSpaces) {
+    const std::string unit = insertSpaces ? std::string(std::max(1, tabSize), ' ') : "\t";
+    std::istringstream iss(text);
+    std::string rawLine;
+    std::vector<std::string> outLines;
+    int indentLevel = 0;
+    bool inBlockComment = false;
+    int blankRun = 0;
+
+    while (std::getline(iss, rawLine)) {
+        if (!rawLine.empty() && rawLine.back() == '\r') {
+            rawLine.pop_back();
+        }
+        size_t first = rawLine.find_first_not_of(" \t");
+        if (first == std::string::npos) {
+            blankRun++;
+            if (blankRun <= 2) outLines.emplace_back();
+            continue;
+        }
+        blankRun = 0;
+        size_t last = rawLine.find_last_not_of(" \t");
+        std::string trimmed = rawLine.substr(first, last - first + 1);
+
+        int leadingCloses = 0;
+        for (char c : trimmed) {
+            if (c == '}') leadingCloses++;
+            else break;
+        }
+        int lineIndent = std::max(0, indentLevel - leadingCloses);
+        std::string formatted;
+        for (int k = 0; k < lineIndent; ++k) formatted += unit;
+        formatted += trimmed;
+        outLines.push_back(std::move(formatted));
+
+        // Update brace depth while ignoring strings, chars, and comments.
+        bool inStr = false;
+        bool inChar = false;
+        bool escaped = false;
+        for (size_t i = 0; i < trimmed.size(); ++i) {
+            char c = trimmed[i];
+            char next = (i + 1 < trimmed.size()) ? trimmed[i + 1] : '\0';
+            if (inBlockComment) {
+                if (c == '*' && next == '/') {
+                    inBlockComment = false;
+                    i++;
+                }
+                continue;
+            }
+            if (inStr) {
+                if (escaped) escaped = false;
+                else if (c == '\\') escaped = true;
+                else if (c == '"') inStr = false;
+                continue;
+            }
+            if (inChar) {
+                if (escaped) escaped = false;
+                else if (c == '\\') escaped = true;
+                else if (c == '\'') inChar = false;
+                continue;
+            }
+            if (c == '/' && next == '/') break;
+            if (c == '/' && next == '*') { inBlockComment = true; i++; continue; }
+            if (c == '"') { inStr = true; continue; }
+            if (c == '\'') { inChar = true; continue; }
+            if (c == '{') indentLevel++;
+            else if (c == '}' && indentLevel > 0) indentLevel--;
+        }
+    }
+
+    while (!outLines.empty() && outLines.back().empty()) {
+        outLines.pop_back();
+    }
+    std::ostringstream out;
+    for (const auto& l : outLines) {
+        out << l << "\n";
+    }
+    return out.str();
 }
 
 }  // namespace Glang

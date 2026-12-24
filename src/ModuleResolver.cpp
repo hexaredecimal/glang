@@ -155,4 +155,138 @@ std::optional<ResolvedModule> ModuleResolver::load(
   return std::nullopt;
 }
 
+std::vector<ModuleCompletionCandidate> ModuleResolver::listModules(
+    const std::string& parentPrefix, const std::string& importerPath) const {
+  std::string normalizedPrefix = parentPrefix;
+  while (!normalizedPrefix.empty() && normalizedPrefix.back() == '.') {
+    normalizedPrefix.pop_back();
+  }
+  while (!normalizedPrefix.empty() && normalizedPrefix.front() == '.') {
+    normalizedPrefix.erase(normalizedPrefix.begin());
+  }
+
+  fs::path relativeSubdir;
+  if (!normalizedPrefix.empty()) {
+    std::string rel = normalizedPrefix;
+    for (char& ch : rel) {
+      if (ch == '.') ch = '/';
+    }
+    relativeSubdir = rel;
+  }
+
+  struct SearchRoot {
+    fs::path dir;
+    std::string prefix;
+  };
+  std::vector<SearchRoot> roots;
+  if (!importerPath.empty()) {
+    const fs::path importer = absoluteOrOriginal(importerPath);
+    roots.push_back({importer.parent_path(), ""});
+  }
+  for (const auto& includeDir : m_includeDirs) {
+    roots.push_back({includeDir, ""});
+  }
+  for (const auto& root : m_standardLibraryRoots) {
+    roots.push_back({root, ""});
+    if (normalizedPrefix == "std" || normalizedPrefix.rfind("std.", 0) == 0) {
+      roots.push_back({root / "std", "std"});
+    } else if (normalizedPrefix.empty()) {
+      roots.push_back({root, ""});
+    }
+  }
+
+  std::set<fs::path> visitedDirs;
+  std::vector<ModuleCompletionCandidate> results;
+  std::set<std::string> seenKey;  // fullPath + (isPackage ? "/" : "")
+  std::set<std::string> seenPackageNames;
+  std::set<std::string> seenModuleNames;
+
+  auto mergeCandidate = [&](const std::string& name,
+                            const std::string& fullPath,
+                            bool isPackage,
+                            const fs::path& filePath) {
+    if (name.empty() || name[0] == '.') return;
+    if (isPackage) {
+      if (!seenPackageNames.insert(fullPath).second) return;
+    } else {
+      if (!seenModuleNames.insert(fullPath).second) return;
+    }
+    const std::string key = fullPath + (isPackage ? "/" : "");
+    if (!seenKey.insert(key).second) return;
+    results.push_back({name, fullPath, isPackage, filePath});
+  };
+
+  for (const auto& sr : roots) {
+    fs::path targetDir = sr.dir;
+    if (!relativeSubdir.empty()) {
+      if (!sr.prefix.empty()) {
+        if (normalizedPrefix == sr.prefix) {
+          // targetDir is already root/std
+        } else if (normalizedPrefix.rfind(sr.prefix + ".", 0) == 0) {
+          std::string rest = normalizedPrefix.substr(sr.prefix.size() + 1);
+          for (char& ch : rest) {
+            if (ch == '.') ch = '/';
+          }
+          targetDir /= rest;
+        } else {
+          continue;
+        }
+      } else {
+        targetDir /= relativeSubdir;
+      }
+    }
+
+    const fs::path normDir = absoluteOrOriginal(targetDir);
+    if (!visitedDirs.insert(normDir).second) continue;
+
+    std::error_code ec;
+    if (!fs::is_directory(normDir, ec) || ec) continue;
+
+    for (const auto& entry : fs::directory_iterator(
+             normDir, fs::directory_options::skip_permission_denied, ec)) {
+      if (ec) break;
+      const fs::path p = entry.path();
+      const std::string fname = p.filename().string();
+      if (fname.empty() || fname[0] == '.') continue;
+
+      std::error_code entryEc;
+      if (entry.is_directory(entryEc) && !entryEc) {
+        if (fname == "build" || fname == "thirdparty" || fname == "node_modules" ||
+            fname == "tests") {
+          continue;
+        }
+        // Only advertise directories that contain at least one .g file directly
+        // or in a subdirectory (or is named "std").
+        bool hasGFile = (fname == "std");
+        if (!hasGFile) {
+          std::error_code scanEc;
+          for (const auto& sub : fs::recursive_directory_iterator(
+                   p, fs::directory_options::skip_permission_denied, scanEc)) {
+            if (scanEc) break;
+            std::error_code subEc;
+            if (sub.is_regular_file(subEc) && !subEc &&
+                sub.path().extension() == ".g") {
+              hasGFile = true;
+              break;
+            }
+          }
+        }
+        if (!hasGFile) continue;
+        const std::string fullPath =
+            normalizedPrefix.empty() ? fname : (normalizedPrefix + "." + fname);
+        mergeCandidate(fname, fullPath, true, p);
+      } else if (entry.is_regular_file(entryEc) && !entryEc &&
+                 p.extension() == ".g") {
+        const std::string stem = p.stem().string();
+        if (stem.empty()) continue;
+        const std::string fullPath =
+            normalizedPrefix.empty() ? stem : (normalizedPrefix + "." + stem);
+        mergeCandidate(stem, fullPath, false, absoluteOrOriginal(p));
+      }
+    }
+  }
+
+  return results;
+}
+
 }  // namespace Glang

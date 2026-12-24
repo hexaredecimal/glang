@@ -270,6 +270,7 @@ static ExprPtr cloneExpr(const ExprPtr& expr) {
     cloned->targetParamTypes = node->targetParamTypes;
     cloned->targetReturnType = node->targetReturnType;
     cloned->targetVariadic = node->targetVariadic;
+    cloned->targetFFI = node->targetFFI;
     copy = std::move(cloned);
   } else if (auto node = std::dynamic_pointer_cast<StaticMethodCallExprAST>(expr)) {
     std::vector<TypeASTPtr> templateArgs;
@@ -283,6 +284,8 @@ static ExprPtr cloneExpr(const ExprPtr& expr) {
     cloned->targetMangledName = node->targetMangledName;
     cloned->targetParamTypes = node->targetParamTypes;
     cloned->targetReturnType = node->targetReturnType;
+    cloned->targetVariadic = node->targetVariadic;
+    cloned->targetFFI = node->targetFFI;
     copy = std::move(cloned);
   } else if (auto node = std::dynamic_pointer_cast<StructInitExprAST>(expr)) {
     std::vector<std::pair<std::string, ExprPtr>> fields;
@@ -478,6 +481,195 @@ static std::string getExternLinkName(const std::vector<Attribute>& attrs) {
   return "";
 }
 
+static bool parseRuntimeKindExpr(const ExprPtr& expr, FFIRuntimeKind& outKind) {
+  if (!expr) return false;
+  if (auto scoped = std::dynamic_pointer_cast<ScopedIdentifierExprAST>(expr)) {
+    if (scoped->scopeName == "Runtime") {
+      if (scoped->memberName == "Golang" || scoped->memberName == "Go") {
+        outKind = FFIRuntimeKind::Golang;
+        return true;
+      }
+      if (scoped->memberName == "CGO" || scoped->memberName == "C") {
+        outKind = FFIRuntimeKind::CGO;
+        return true;
+      }
+    }
+  }
+  if (auto ident = std::dynamic_pointer_cast<IdentifierExprAST>(expr)) {
+    if (ident->name == "Golang" || ident->name == "Go") {
+      outKind = FFIRuntimeKind::Golang;
+      return true;
+    }
+    if (ident->name == "CGO" || ident->name == "C") {
+      outKind = FFIRuntimeKind::CGO;
+      return true;
+    }
+  }
+  if (auto strLit = std::dynamic_pointer_cast<StringLiteralExprAST>(expr)) {
+    if (strLit->value == "Golang" || strLit->value == "golang" ||
+        strLit->value == "go" || strLit->value == "Go") {
+      outKind = FFIRuntimeKind::Golang;
+      return true;
+    }
+    if (strLit->value == "CGO" || strLit->value == "cgo" ||
+        strLit->value == "c" || strLit->value == "C") {
+      outKind = FFIRuntimeKind::CGO;
+      return true;
+    }
+  }
+  return false;
+}
+
+static FunctionFFIInfo extractFunctionFFIInfo(
+    const std::vector<Attribute>& attrs, const std::string& funcName,
+    std::string* outError, Location* outErrorLoc) {
+  FunctionFFIInfo info;
+  info.isExtern = hasAttribute(attrs, "extern");
+  info.isCAbi = hasAttribute(attrs, "c_abi");
+  info.linkName = getExternLinkName(attrs);
+
+  for (const auto& a : attrs) {
+    if (a.name == "runtime") {
+      for (const auto& arg : a.args) {
+        if (arg.name == "kind" || arg.name.empty()) {
+          FFIRuntimeKind parsedKind = FFIRuntimeKind::None;
+          if (!parseRuntimeKindExpr(arg.value, parsedKind)) {
+            if (outError) {
+              *outError =
+                  "Invalid runtime kind in [[runtime(...)]]; expected "
+                  "Runtime::Golang or Runtime::CGO";
+            }
+            if (outErrorLoc) *outErrorLoc = a.loc;
+            continue;
+          }
+          info.runtime = parsedKind;
+        } else if (arg.name == "package" || arg.name == "pkg") {
+          auto strLit =
+              std::dynamic_pointer_cast<StringLiteralExprAST>(arg.value);
+          if (!strLit || strLit->value.empty()) {
+            if (outError) {
+              *outError =
+                  "runtime(" + arg.name + ") expects a non-empty string literal";
+            }
+            if (outErrorLoc) *outErrorLoc = a.loc;
+            continue;
+          }
+          info.packagePath = strLit->value;
+        } else if (arg.name == "alias") {
+          auto strLit =
+              std::dynamic_pointer_cast<StringLiteralExprAST>(arg.value);
+          if (!strLit || strLit->value.empty()) {
+            if (outError) {
+              *outError =
+                  "runtime(alias) expects a non-empty string literal";
+            }
+            if (outErrorLoc) *outErrorLoc = a.loc;
+            continue;
+          }
+          info.packageAlias = strLit->value;
+        } else if (arg.name == "header" || arg.name == "include") {
+          auto strLit =
+              std::dynamic_pointer_cast<StringLiteralExprAST>(arg.value);
+          if (!strLit || strLit->value.empty()) {
+            if (outError) {
+              *outError =
+                  "runtime(" + arg.name + ") expects a non-empty string literal";
+            }
+            if (outErrorLoc) *outErrorLoc = a.loc;
+            continue;
+          }
+          info.cHeaders.push_back(strLit->value);
+        } else if (arg.name == "ldflags") {
+          auto strLit =
+              std::dynamic_pointer_cast<StringLiteralExprAST>(arg.value);
+          if (!strLit || strLit->value.empty()) {
+            if (outError) {
+              *outError =
+                  "runtime(ldflags) expects a non-empty string literal";
+            }
+            if (outErrorLoc) *outErrorLoc = a.loc;
+            continue;
+          }
+          info.cLdFlags.push_back(strLit->value);
+        } else if (arg.name == "cflags") {
+          auto strLit =
+              std::dynamic_pointer_cast<StringLiteralExprAST>(arg.value);
+          if (!strLit || strLit->value.empty()) {
+            if (outError) {
+              *outError =
+                  "runtime(cflags) expects a non-empty string literal";
+            }
+            if (outErrorLoc) *outErrorLoc = a.loc;
+            continue;
+          }
+          info.cCFlags.push_back(strLit->value);
+        } else if (arg.name == "cppflags") {
+          auto strLit =
+              std::dynamic_pointer_cast<StringLiteralExprAST>(arg.value);
+          if (!strLit || strLit->value.empty()) {
+            if (outError) {
+              *outError =
+                  "runtime(cppflags) expects a non-empty string literal";
+            }
+            if (outErrorLoc) *outErrorLoc = a.loc;
+            continue;
+          }
+          info.cCppFlags.push_back(strLit->value);
+        } else if (arg.name == "pkg_config" || arg.name == "pkgconfig") {
+          auto strLit =
+              std::dynamic_pointer_cast<StringLiteralExprAST>(arg.value);
+          if (!strLit || strLit->value.empty()) {
+            if (outError) {
+              *outError =
+                  "runtime(" + arg.name + ") expects a non-empty string literal";
+            }
+            if (outErrorLoc) *outErrorLoc = a.loc;
+            continue;
+          }
+          info.cPkgConfig.push_back(strLit->value);
+        } else if (arg.name == "lib") {
+          auto strLit =
+              std::dynamic_pointer_cast<StringLiteralExprAST>(arg.value);
+          if (!strLit || strLit->value.empty()) {
+            if (outError) {
+              *outError = "runtime(lib) expects a non-empty string literal";
+            }
+            if (outErrorLoc) *outErrorLoc = a.loc;
+            continue;
+          }
+          info.cLdFlags.push_back("-l" + strLit->value);
+        } else {
+          if (outError) {
+            *outError = "Unknown argument '" + arg.name +
+                        "' in [[runtime(...)]]";
+          }
+          if (outErrorLoc) *outErrorLoc = a.loc;
+        }
+      }
+    }
+  }
+
+  // Infer Go package path from dotted link_name("fmt.Println") when not set explicitly.
+  if (info.runtime == FFIRuntimeKind::Golang && info.packagePath.empty()) {
+    size_t dot = info.linkName.rfind('.');
+    if (dot != std::string::npos && dot > 0 &&
+        dot + 1 < info.linkName.size()) {
+      info.packagePath = info.linkName.substr(0, dot);
+      info.linkName = info.linkName.substr(dot + 1);
+    }
+  }
+  if (!info.packagePath.empty() && info.packageAlias.empty()) {
+    size_t slash = info.packagePath.rfind('/');
+    info.packageAlias = (slash != std::string::npos && slash + 1 < info.packagePath.size())
+                            ? info.packagePath.substr(slash + 1)
+                            : info.packagePath;
+  }
+  if (info.linkName.empty() && info.runtime != FFIRuntimeKind::None) {
+    info.linkName = funcName;
+  }
+  return info;
+}
+
 TypeChecker::TypeChecker() {}
 
 void TypeChecker::registerModuleSource(const std::string& moduleName, const std::string& sourceCode) {
@@ -597,12 +789,6 @@ TypePtr TypeChecker::resolveTypeAST(TypeASTPtr ast) {
   }
   if (ast->isPointer) {
     auto baseType = resolveTypeAST(ast->pointerBase);
-    if (baseType && baseType->isVoid()) {
-      diagError(ast->loc, "E0308",
-                "'void*' is not supported in Glang; use 'std::any' instead",
-                "replace 'void*' with 'std::any'");
-      return Type::makeError();
-    }
     return Type::makePointer(baseType, ast->isConst);
   }
   if (ast->isArray) {
@@ -1353,6 +1539,7 @@ std::string TypeChecker::instantiateFunction(std::shared_ptr<FunctionDeclAST> fD
   instFunc->inferredType =
       Type::makeFunction(pTypes, subRetType, isVariadic);
   instFunc->mangledName = instMangled;
+  instFunc->ffi = fDecl->ffi;
   m_symbolTable.defineFunction(instFunc->name, instFunc->ownerTypeName,
                                instFunc->inferredType, instFunc, instMangled);
 
@@ -1896,7 +2083,9 @@ void TypeChecker::registerFunctions(std::shared_ptr<ProgramAST> program) {
       auto funcType = Type::makeFunction(pTypes, retType, isVariadic);
 
       bool isCurrentExtern =
-          hasAttribute(fDecl->attributes, "extern") || (fDecl->body == nullptr);
+          hasAttribute(fDecl->attributes, "extern") ||
+          hasAttribute(fDecl->attributes, "runtime") ||
+          (fDecl->body == nullptr);
 
       std::vector<Symbol*> existing =
           fDecl->ownerTypeName.empty()
@@ -1955,16 +2144,39 @@ void TypeChecker::registerFunctions(std::shared_ptr<ProgramAST> program) {
         }
       }
 
+      std::string ffiErr;
+      Location ffiErrLoc = fDecl->loc;
+      FunctionFFIInfo ffiInfo =
+          extractFunctionFFIInfo(fDecl->attributes, fDecl->name, &ffiErr, &ffiErrLoc);
+      if (!ffiErr.empty()) {
+        error(ffiErrLoc, ffiErr);
+      }
+      if (ffiInfo.runtime != FFIRuntimeKind::None && fDecl->body != nullptr) {
+        error(fDecl->loc,
+              "Extern FFI function '" + fDecl->name + "' cannot have a body");
+      }
+      fDecl->ffi = ffiInfo;
+
       std::string extLinkName = getExternLinkName(fDecl->attributes);
       std::string mangled;
       if (fDecl->name == "main") {
         mangled = "main";
+      } else if (ffiInfo.runtime == FFIRuntimeKind::Golang) {
+        if (!ffiInfo.packagePath.empty()) {
+          mangled = "__ffi_go_" + ffiInfo.packagePath + "." +
+                    (ffiInfo.linkName.empty() ? fDecl->name : ffiInfo.linkName);
+        } else {
+          mangled = ffiInfo.linkName.empty() ? fDecl->name : ffiInfo.linkName;
+        }
+      } else if (ffiInfo.runtime == FFIRuntimeKind::CGO) {
+        mangled = "__ffi_cgo_" +
+                  (ffiInfo.linkName.empty() ? fDecl->name : ffiInfo.linkName);
       } else if (isCurrentExtern) {
         mangled = extLinkName.empty() ? fDecl->name : extLinkName;
       } else {
         mangled = mangleFunctionName(fDecl->name, fDecl->ownerTypeName, pTypes);
       }
-      if (!isCurrentExtern) {
+      if (!isCurrentExtern && ffiInfo.runtime == FFIRuntimeKind::None) {
         mangled = qualifyImportedFunctionName(*fDecl, mangled);
       }
       fDecl->mangledName = mangled;
@@ -2306,6 +2518,11 @@ TypeCheckResult TypeChecker::check(std::shared_ptr<ProgramAST> program) {
 
   importPreludeIfAvailable(program);
   processImports(program);
+
+  if (!m_symbolTable.lookupType("Runtime")) {
+    auto runtimeEnum = Type::makeEnum("Runtime", {"Golang", "CGO"});
+    m_symbolTable.defineType("Runtime", runtimeEnum);
+  }
 
   registerTypes(program);
   registerFunctions(program);
@@ -3515,6 +3732,9 @@ void TypeChecker::checkStatement(StmtPtr stmt) {
       }
     }
 
+    const bool prevInAuto = m_inAutoVarInit;
+    m_inAutoVarInit = (!declType || declType->name == "auto");
+    m_pendingDeferredStaticInit = {};
     if (vStmt->initializer) {
       if (auto arrLit = std::dynamic_pointer_cast<ArrayLiteralExprAST>(
               vStmt->initializer)) {
@@ -3531,6 +3751,9 @@ void TypeChecker::checkStatement(StmtPtr stmt) {
         initType = checkExpression(vStmt->initializer, expectedInitType);
       }
     }
+    DeferredStaticInit pendingStatic = m_pendingDeferredStaticInit;
+    m_pendingDeferredStaticInit = {};
+    m_inAutoVarInit = prevInAuto;
 
     if (!declType || declType->name == "auto") {
       if (initType) {
@@ -3557,6 +3780,12 @@ void TypeChecker::checkStatement(StmtPtr stmt) {
         declType->isConst = true;
       }
       if (initType && !declType->isGenericParam()) {
+        if (vStmt->initializer &&
+            inferGenericStructFromExpected(vStmt->initializer, declType,
+                                           vStmt->loc) &&
+            vStmt->initializer->inferredType) {
+          initType = vStmt->initializer->inferredType;
+        }
         // Type check assignment compatibility
         const bool initializesCorePointerWithNull =
             std::dynamic_pointer_cast<NullLiteralExprAST>(vStmt->initializer) &&
@@ -3581,6 +3810,21 @@ void TypeChecker::checkStatement(StmtPtr stmt) {
     }
 
     vStmt->inferredType = declType;
+    m_deferredStaticInits.erase(vStmt->name);
+    if (declType && containsGenericParam(declType)) {
+      if (pendingStatic.call || pendingStatic.freeCall) {
+        pendingStatic.varDecl = vStmt;
+        m_deferredStaticInits[vStmt->name] = std::move(pendingStatic);
+      } else if (auto stInit =
+                     std::dynamic_pointer_cast<StructInitExprAST>(
+                         vStmt->initializer)) {
+        DeferredStaticInit deferred;
+        deferred.structInit = stInit;
+        deferred.varDecl = vStmt;
+        deferred.loc = vStmt->loc;
+        m_deferredStaticInits[vStmt->name] = std::move(deferred);
+      }
+    }
     if (auto clsInit = std::dynamic_pointer_cast<ClosureExprAST>(
             vStmt->initializer)) {
       if (containsUnknownType(declType)) {
@@ -3620,6 +3864,13 @@ void TypeChecker::checkStatement(StmtPtr stmt) {
                   "Cannot return a value from a function returning 'void'",
                   "remove the return expression or change the function return type");
       } else if (m_currentReturnType->name != "void") {
+        if (rStmt->value &&
+            inferGenericStructFromExpected(rStmt->value, m_currentReturnType,
+                                           rStmt->loc) &&
+            rStmt->value->inferredType) {
+          retValType = rStmt->value->inferredType;
+          rStmt->inferredType = retValType;
+        }
         if (!isAssignable(retValType, m_currentReturnType)) {
           std::string help =
               describeAssignableFailure(retValType, m_currentReturnType);
@@ -5350,6 +5601,8 @@ TypeChecker::FunctionOverloadMatch TypeChecker::findBestDirectFunctionOverload(
           (!arrayLitToContainer &&
            !isVariadicArgAssignable(argTypes[i], subExpectedP) &&
            !isDeferredStructPointerMatch(argTypes[i], expectedP, bindings) &&
+           !canSpecializeDeferredGenericStruct(argTypes[i], subExpectedP,
+                                               bindings) &&
            !isDeferredGenericArgMatch(argTypes[i], subExpectedP))) {
         match = false;
         break;
@@ -5561,6 +5814,8 @@ TypeChecker::UfcsOverloadMatch TypeChecker::findBestUfcsFunctionOverload(
            (i >= fType->paramTypes.size() ||
             !isDeferredStructPointerMatch(argTypes[i], fType->paramTypes[i],
                                           bindings)) &&
+           !canSpecializeDeferredGenericStruct(argTypes[i], subExpectedP,
+                                               bindings) &&
            !isDeferredGenericArgMatch(argTypes[i], expectedP))) {
         match = false;
         break;
@@ -5631,6 +5886,7 @@ void TypeChecker::setMatchedFunctionTarget(
     expr->targetMangledName = matchedFn->mangledName;
   }
   if (matchedFn->funcAST) {
+    expr->targetFFI = matchedFn->funcAST->ffi;
     std::string instMangled =
         instantiateFunction(matchedFn->funcAST, bindings, expr->loc);
     if (!instMangled.empty()) {
@@ -5645,6 +5901,10 @@ void TypeChecker::packVariadicCallArguments(
   if (!matchedFn || !matchedFn->funcAST ||
       matchedFn->funcAST->parameters.empty() ||
       !matchedFn->funcAST->parameters.back().isVariadic) {
+    return;
+  }
+  if (matchedFn->funcAST->ffi.runtime == FFIRuntimeKind::Golang ||
+      matchedFn->funcAST->ffi.runtime == FFIRuntimeKind::CGO) {
     return;
   }
 
@@ -5738,6 +5998,9 @@ void TypeChecker::resolveDeferredPointerArguments(
         *variable->type = *variableType;
         instantiateType(variable->type, loc);
         resolvedType = variable->type;
+        if (!containsGenericParam(variable->type)) {
+          finalizeDeferredStaticInit(rootIdent->name, variable->type, loc);
+        }
       }
     }
     if (!resolvedType || containsGenericParam(resolvedType)) continue;
@@ -5777,9 +6040,15 @@ void TypeChecker::resolveDeferredVariableParam(ExprPtr expr, TypePtr concreteTyp
   TypePtr effectiveTarget = argType->underlyingType();
   if (!effectiveTarget || !effectiveTarget->isGenericParam()) return;
 
-  auto rootIdent = getRootIdentifier(expr);
-  if (!rootIdent) return;
-  Symbol* variable = m_symbolTable.lookupVar(rootIdent->name);
+  std::string varName;
+  if (auto rootIdent = getRootIdentifier(expr)) {
+    varName = rootIdent->name;
+  } else if (auto it = m_deferredReturnVars.find(expr.get());
+             it != m_deferredReturnVars.end()) {
+    varName = it->second;
+  }
+  if (varName.empty()) return;
+  Symbol* variable = m_symbolTable.lookupVar(varName);
   if (!variable || !variable->type) return;
   TypePtr variableType = variable->type->underlyingType();
   TypePtr genericType = variableType;
@@ -5818,7 +6087,10 @@ void TypeChecker::resolveDeferredVariableParam(ExprPtr expr, TypePtr concreteTyp
     bindingIt->second = concreteType;
     TypePtr resolvedType = variable->type->substitute(bindings);
     *variable->type = *resolvedType;
-    instantiateType(variable->type, expr->loc);
+    if (!containsGenericParam(variable->type)) {
+      instantiateType(variable->type, expr->loc);
+      finalizeDeferredStaticInit(varName, variable->type, expr->loc);
+    }
     expr->inferredType = argType->substitute(bindings);
   }
 }
@@ -5881,10 +6153,43 @@ TypePtr TypeChecker::applyMatchedFunctionCall(
     }
   }
 
+  TypePtr ret = resolveMatchedFunctionReturnType(matchedFn, bindings);
+  bool hasGenericBinding = false;
+  for (const auto& kv : bindings) {
+    if (kv.second && containsGenericParam(kv.second)) {
+      hasGenericBinding = true;
+      break;
+    }
+  }
+  if (hasGenericBinding && !expr->arguments.empty()) {
+    if (IdentifierExprAST* rootIdent = getRootIdentifier(expr->arguments[0])) {
+      Symbol* var = m_symbolTable.lookupVar(rootIdent->name);
+      if (var && var->type && containsGenericParam(var->type)) {
+        expr->targetMangledName = matchedFn->mangledName;
+        if (matchedFn->funcAST) expr->targetFFI = matchedFn->funcAST->ffi;
+        expr->targetReturnType = ret;
+        expr->inferredType = ret;
+        setCallTargetParamTypes(expr, matchedFn, bindings);
+        auto& deferred = m_deferredStaticInits[rootIdent->name];
+        PendingDeferredCall pending;
+        pending.call = expr;
+        pending.fnSym = matchedFn;
+        pending.bindings = bindings;
+        pending.rawReturnType =
+            matchedFn->type ? matchedFn->type->returnType : ret;
+        pending.loc = expr->loc;
+        deferred.pendingCalls.push_back(std::move(pending));
+        if (ret && containsGenericParam(ret)) {
+          m_deferredReturnVars[expr.get()] = rootIdent->name;
+        }
+        return ret;
+      }
+    }
+  }
   setMatchedFunctionTarget(expr, matchedFn, bindings);
   packVariadicCallArguments(expr, matchedFn, bindings);
   setCallTargetParamTypes(expr, matchedFn, bindings);
-  return resolveMatchedFunctionReturnType(matchedFn, bindings);
+  return ret;
 }
 
 TypePtr TypeChecker::finalizeUfcsMatchedCall(
@@ -5944,12 +6249,45 @@ TypePtr TypeChecker::finalizeUfcsMatchedCall(
       }
     }
   }
+  expr->callee =
+      std::make_shared<IdentifierExprAST>(expr->loc, matchedFn->name);
+  TypePtr ret = resolveMatchedFunctionReturnType(matchedFn, bindings);
+  bool hasGenericBinding = false;
+  for (const auto& kv : bindings) {
+    if (kv.second && containsGenericParam(kv.second)) {
+      hasGenericBinding = true;
+      break;
+    }
+  }
+  if (hasGenericBinding && !expr->arguments.empty()) {
+    if (IdentifierExprAST* rootIdent = getRootIdentifier(expr->arguments[0])) {
+      Symbol* var = m_symbolTable.lookupVar(rootIdent->name);
+      if (var && var->type && containsGenericParam(var->type)) {
+        expr->targetMangledName = matchedFn->mangledName;
+        if (matchedFn->funcAST) expr->targetFFI = matchedFn->funcAST->ffi;
+        expr->targetReturnType = ret;
+        expr->inferredType = ret;
+        setCallTargetParamTypes(expr, matchedFn, bindings);
+        auto& deferred = m_deferredStaticInits[rootIdent->name];
+        PendingDeferredCall pending;
+        pending.call = expr;
+        pending.fnSym = matchedFn;
+        pending.bindings = bindings;
+        pending.rawReturnType =
+            matchedFn->type ? matchedFn->type->returnType : ret;
+        pending.loc = expr->loc;
+        deferred.pendingCalls.push_back(std::move(pending));
+        if (ret && containsGenericParam(ret)) {
+          m_deferredReturnVars[expr.get()] = rootIdent->name;
+        }
+        return ret;
+      }
+    }
+  }
   setMatchedFunctionTarget(expr, matchedFn, bindings);
   packVariadicCallArguments(expr, matchedFn, bindings);
   setCallTargetParamTypes(expr, matchedFn, bindings);
-  expr->callee =
-      std::make_shared<IdentifierExprAST>(expr->loc, matchedFn->name);
-  return resolveMatchedFunctionReturnType(matchedFn, bindings);
+  return ret;
 }
 
 void TypeChecker::reportDirectCallMismatchErrors(
@@ -6141,6 +6479,42 @@ TypePtr TypeChecker::checkUserLiteralCall(std::shared_ptr<CallExprAST> expr,
   return Type::makeError();
 }
 
+static std::vector<Symbol*> filterInstantiatedOverloads(
+    const std::vector<Symbol*>& syms,
+    const std::set<std::string>& instantiatedFuncKeys) {
+  if (syms.size() <= 1 || instantiatedFuncKeys.empty()) return syms;
+  std::vector<size_t> genericArities;
+  for (Symbol* sym : syms) {
+    if (!sym || !sym->funcAST || !sym->type || !sym->type->isFunction()) {
+      continue;
+    }
+    const bool isInstantiated =
+        !sym->mangledName.empty() &&
+        instantiatedFuncKeys.find(sym->mangledName) !=
+            instantiatedFuncKeys.end();
+    if (!sym->funcAST->typeParams.empty() && !isInstantiated) {
+      genericArities.push_back(sym->type->paramTypes.size());
+    }
+  }
+  if (genericArities.empty()) return syms;
+  std::vector<Symbol*> filtered;
+  filtered.reserve(syms.size());
+  for (Symbol* sym : syms) {
+    if (sym && sym->funcAST && sym->funcAST->typeParams.empty() && sym->type &&
+        sym->type->isFunction() && !sym->mangledName.empty() &&
+        instantiatedFuncKeys.find(sym->mangledName) !=
+            instantiatedFuncKeys.end()) {
+      const size_t arity = sym->type->paramTypes.size();
+      if (std::find(genericArities.begin(), genericArities.end(), arity) !=
+          genericArities.end()) {
+        continue;
+      }
+    }
+    filtered.push_back(sym);
+  }
+  return filtered.empty() ? syms : filtered;
+}
+
 TypePtr TypeChecker::checkMemberAccessCall(
     std::shared_ptr<CallExprAST> expr,
     std::shared_ptr<MemberAccessExprAST> memAccess, TypePtr expectedType) {
@@ -6154,9 +6528,14 @@ TypePtr TypeChecker::checkMemberAccessCall(
   }
 
   std::string ownerName = rawObjType ? rawObjType->name : "";
+  std::vector<Symbol*> staticMethods;
   if (!ownerName.empty()) {
-    std::vector<Symbol*> staticMethods = m_symbolTable.lookupStaticMethods(
+    staticMethods = m_symbolTable.lookupStaticMethods(
         ownerName, memAccess->memberName);
+    if (expr->templateArgs.empty()) {
+      staticMethods = filterInstantiatedOverloads(staticMethods,
+                                                  m_instantiatedFuncKeys);
+    }
     if (!staticMethods.empty()) {
       UfcsOverloadMatch match =
           findBestUfcsFunctionOverload(expr, objType, staticMethods, memAccess,
@@ -6170,6 +6549,9 @@ TypePtr TypeChecker::checkMemberAccessCall(
 
   std::vector<Symbol*> funcs =
       m_symbolTable.lookupFunctions(memAccess->memberName);
+  if (expr->templateArgs.empty()) {
+    funcs = filterInstantiatedOverloads(funcs, m_instantiatedFuncKeys);
+  }
   if (!funcs.empty()) {
     UfcsOverloadMatch match =
         findBestUfcsFunctionOverload(expr, objType, funcs, memAccess,
@@ -6178,6 +6560,24 @@ TypePtr TypeChecker::checkMemberAccessCall(
       return finalizeUfcsMatchedCall(expr, match.function, match.bindings,
                                      match.fullArguments);
     }
+  }
+
+  if (rawObjType && containsGenericParam(rawObjType)) {
+    if (!staticMethods.empty()) {
+      if (TypePtr deferredRet = tryDeferredPartialUfcsMatch(
+              expr, memAccess, objType, staticMethods, expectedType)) {
+        return deferredRet;
+      }
+    }
+    if (!funcs.empty()) {
+      if (TypePtr deferredRet = tryDeferredPartialUfcsMatch(
+              expr, memAccess, objType, funcs, expectedType)) {
+        return deferredRet;
+      }
+    }
+  }
+
+  if (!funcs.empty()) {
     reportUfcsCallMismatchErrors(expr, memAccess, funcs);
     return Type::makeError();
   }
@@ -6312,13 +6712,76 @@ TypePtr TypeChecker::checkIdentifierCall(
     return checkCallableExprCall(expr);
   }
 
+  std::vector<Symbol*> candidateFuncs =
+      expr->templateArgs.empty()
+          ? filterInstantiatedOverloads(funcs, m_instantiatedFuncKeys)
+          : funcs;
   FunctionOverloadMatch match =
-      findBestDirectFunctionOverload(expr, funcs, expectedType);
+      findBestDirectFunctionOverload(expr, candidateFuncs, expectedType);
   if (match.function) {
     return applyMatchedFunctionCall(expr, match.function, match.bindings);
   }
 
-  reportDirectCallMismatchErrors(expr, funcs[0], ident->name);
+  // Allow deferred generic inference for `auto x = make_list(...)` when a free
+  // generic function returns a generic struct carrying unbound type parameters.
+  if (m_inAutoVarInit && !expectedType && expr->templateArgs.empty()) {
+    std::vector<Symbol*> deferredTemplates;
+    for (Symbol* f : candidateFuncs) {
+      if (f && f->funcAST && !f->funcAST->typeParams.empty() && f->type &&
+          f->type->isFunction() &&
+          f->type->paramTypes.size() == expr->arguments.size()) {
+        deferredTemplates.push_back(f);
+      }
+    }
+    if (deferredTemplates.size() == 1) {
+      Symbol* fnSym = deferredTemplates[0];
+      std::map<std::string, TypePtr> deferredBindings;
+      bool argsOk = true;
+      for (size_t i = 0; i < expr->arguments.size(); ++i) {
+        TypePtr argT = checkExpression(expr->arguments[i]);
+        if (!argT || argT->kind == TypeKind::Error) {
+          argsOk = false;
+          break;
+        }
+        deduceTemplateArgs(fnSym->type->paramTypes[i], argT, deferredBindings);
+      }
+      if (argsOk) {
+        m_symbolTable.enterScope();
+        for (const auto& tp : fnSym->funcAST->typeParams) {
+          auto it = deferredBindings.find(tp);
+          if (it != deferredBindings.end() && it->second) {
+            m_symbolTable.defineType(tp, it->second);
+          } else {
+            m_symbolTable.defineType(tp, Type::makeGenericParam(tp));
+          }
+        }
+        TypePtr ret = fnSym->funcAST->returnTypeAst
+                          ? resolveTypeAST(fnSym->funcAST->returnTypeAst)
+                          : Type::makePrimitive("void");
+        m_symbolTable.exitScope();
+        TypePtr retBase = ret ? ret->underlyingType() : nullptr;
+        if (retBase && retBase->isPointer()) retBase = retBase->pointerBase;
+        if (retBase && retBase->isStruct() && containsGenericParam(ret) &&
+            m_genericStructDecls.find(retBase->name) !=
+                m_genericStructDecls.end()) {
+          expr->targetMangledName = fnSym->mangledName;
+          expr->targetFFI = fnSym->funcAST->ffi;
+          expr->targetReturnType = ret;
+          expr->inferredType = ret;
+          DeferredStaticInit pending;
+          pending.freeCall = expr;
+          pending.smSym = fnSym;
+          pending.rawReturnType = ret;
+          pending.initialBindings = deferredBindings;
+          pending.loc = expr->loc;
+          m_pendingDeferredStaticInit = std::move(pending);
+          return ret;
+        }
+      }
+    }
+  }
+
+  reportDirectCallMismatchErrors(expr, candidateFuncs[0], ident->name);
   return Type::makeError();
 }
 
@@ -6593,11 +7056,16 @@ TypePtr TypeChecker::checkStaticMethodCallExpr(
     return Type::makeError();
   }
 
+  std::vector<Symbol*> candidateSmSyms =
+      expr->templateArgs.empty()
+          ? filterInstantiatedOverloads(smSyms, m_instantiatedFuncKeys)
+          : smSyms;
+
   Symbol* bestSm = nullptr;
   std::map<std::string, TypePtr> bestBindings;
   int maxScore = -1;
 
-  for (Symbol* smSym : smSyms) {
+  for (Symbol* smSym : candidateSmSyms) {
     if (!smSym->type || !smSym->type->isFunction()) continue;
     auto fType = smSym->type;
     const bool isVariadic =
@@ -6636,7 +7104,7 @@ TypePtr TypeChecker::checkStaticMethodCallExpr(
       }
     }
 
-    const bool isSpeculativeProbe = smSyms.size() > 1;
+    const bool isSpeculativeProbe = candidateSmSyms.size() > 1;
     const size_t probeErrWatermark = m_result.errors.size();
     const size_t probeWarnWatermark = m_result.warnings.size();
 
@@ -6784,7 +7252,8 @@ TypePtr TypeChecker::checkStaticMethodCallExpr(
         (isVariadic && bestSm->type && !bestSm->type->paramTypes.empty())
             ? bestSm->type->paramTypes.size() - 1
             : (bestSm->type ? bestSm->type->paramTypes.size() : 0);
-    if (smSyms.size() > 1 && bestSm->type && bestSm->type->isFunction()) {
+    if (candidateSmSyms.size() > 1 && bestSm->type &&
+        bestSm->type->isFunction()) {
       for (size_t i = 0; i < expr->arguments.size(); ++i) {
         if (std::dynamic_pointer_cast<ClosureExprAST>(expr->arguments[i])) {
           continue;
@@ -6866,12 +7335,16 @@ TypePtr TypeChecker::checkStaticMethodCallExpr(
       expr->targetMangledName = bestSm->mangledName;
     }
     if (bestSm->funcAST) {
+      expr->targetFFI = bestSm->funcAST->ffi;
       std::string instMangled =
           instantiateFunction(bestSm->funcAST, bestBindings, expr->loc);
       if (!instMangled.empty()) {
         expr->targetMangledName = instMangled;
       }
     }
+    expr->targetVariadic =
+        bestSm->funcAST && !bestSm->funcAST->parameters.empty() &&
+        bestSm->funcAST->parameters.back().isVariadic;
 
     expr->targetParamTypes = bestSm->type && !bestSm->type->paramTypes.empty()
                                  ? bestSm->type->paramTypes
@@ -6920,7 +7393,63 @@ TypePtr TypeChecker::checkStaticMethodCallExpr(
     return expr->targetReturnType;
   }
 
-  Symbol* smSym = smSyms[0];
+  // Allow deferred generic inference for `auto x = GenericType::new(...)` when
+  // the return type carries the generic struct's unbound type parameters.
+  if (m_inAutoVarInit && !expectedReturnType && expr->templateArgs.empty() &&
+      m_genericStructDecls.find(targetType) != m_genericStructDecls.end()) {
+    std::vector<Symbol*> deferredTemplates;
+    for (Symbol* cand : candidateSmSyms) {
+      if (cand && cand->funcAST && !cand->funcAST->typeParams.empty() &&
+          cand->type && cand->type->isFunction() &&
+          cand->type->paramTypes.size() == expr->arguments.size()) {
+        deferredTemplates.push_back(cand);
+      }
+    }
+    if (deferredTemplates.size() == 1) {
+      Symbol* smSym = deferredTemplates[0];
+      std::map<std::string, TypePtr> deferredBindings;
+      bool argsOk = true;
+      for (size_t i = 0; i < expr->arguments.size(); ++i) {
+        TypePtr argT = checkExpression(expr->arguments[i]);
+        if (!argT || argT->kind == TypeKind::Error) {
+          argsOk = false;
+          break;
+        }
+        deduceTemplateArgs(smSym->type->paramTypes[i], argT, deferredBindings);
+      }
+      if (argsOk) {
+        m_symbolTable.enterScope();
+        for (const auto& tp : smSym->funcAST->typeParams) {
+          auto it = deferredBindings.find(tp);
+          if (it != deferredBindings.end() && it->second) {
+            m_symbolTable.defineType(tp, it->second);
+          } else {
+            m_symbolTable.defineType(tp, Type::makeGenericParam(tp));
+          }
+        }
+        TypePtr ret = smSym->funcAST->returnTypeAst
+                          ? resolveTypeAST(smSym->funcAST->returnTypeAst)
+                          : Type::makePrimitive("void");
+        m_symbolTable.exitScope();
+        if (ret && containsGenericParam(ret)) {
+          expr->targetMangledName = smSym->mangledName;
+          expr->targetFFI = smSym->funcAST->ffi;
+          expr->targetReturnType = ret;
+          expr->inferredType = ret;
+          DeferredStaticInit pending;
+          pending.call = expr;
+          pending.smSym = smSym;
+          pending.rawReturnType = ret;
+          pending.initialBindings = deferredBindings;
+          pending.loc = expr->loc;
+          m_pendingDeferredStaticInit = std::move(pending);
+          return ret;
+        }
+      }
+    }
+  }
+
+  Symbol* smSym = candidateSmSyms[0];
   auto fType = smSym ? smSym->type : nullptr;
   if (fType && fType->isFunction()) {
     if (expr->arguments.size() != fType->paramTypes.size()) {
@@ -7303,6 +7832,10 @@ TypePtr TypeChecker::checkStructInitExpr(
           }
         } else {
           checkExpression(fieldInit.second, targetFieldType);
+          if (targetFieldType) {
+            inferGenericStructFromExpected(fieldInit.second, targetFieldType,
+                                           fieldInit.second->loc);
+          }
         }
       }
       if (!normalizedType || !normalizedType->isStruct() ||
@@ -8122,8 +8655,24 @@ TypePtr TypeChecker::checkBlockExpr(std::shared_ptr<BlockExprAST> expr,
 
   TypePtr blockType = Type::makePrimitive("void");
 
-  if (expr->yieldExpr) {  // TODO: Report an error if
-    blockType = checkExpression(expr->yieldExpr, expectedType);
+  if (expr->yieldExpr) {
+    TypePtr yieldExprType = checkExpression(expr->yieldExpr, expectedType);
+    if (expectedType && yieldExprType && yieldExprType->kind != TypeKind::Error &&
+        !isAssignable(yieldExprType, expectedType)) {
+      diagError(expr->yieldExpr->loc, "E0308",
+                "Block yield expression has type '" + yieldExprType->toString() +
+                    "', expected '" + expectedType->toString() + "'",
+                describeAssignableFailure(yieldExprType, expectedType));
+    } else if (m_currentYieldType && yieldExprType &&
+               yieldExprType->kind != TypeKind::Error &&
+               !isAssignable(yieldExprType, m_currentYieldType) &&
+               !isAssignable(m_currentYieldType, yieldExprType)) {
+      diagError(expr->yieldExpr->loc, "E0308",
+                "Conflicting yield types in block: '" +
+                    m_currentYieldType->toString() + "' and '" +
+                    yieldExprType->toString() + "'");
+    }
+    blockType = yieldExprType;
   } else if (m_currentYieldType) {
     blockType = m_currentYieldType;
   }
@@ -8316,6 +8865,11 @@ TypePtr TypeChecker::checkAssignExpr(std::shared_ptr<AssignExprAST> expr) {
   }
 
   if (targetType && valType) {
+    if (expr->value && !containsGenericParam(targetType) &&
+        inferGenericStructFromExpected(expr->value, targetType, expr->loc) &&
+        expr->value->inferredType) {
+      valType = expr->value->inferredType;
+    }
     inferGenericStructFromAssignment(expr->target, valType, expr->loc);
     if (expr->target->inferredType) {
       targetType = expr->target->inferredType;
@@ -8371,7 +8925,11 @@ TypePtr TypeChecker::checkAssignExpr(std::shared_ptr<AssignExprAST> expr) {
                 bindingIt->second = valType;
                 TypePtr resolvedType = variable->type->substitute(bindings);
                 *variable->type = *resolvedType;
-                instantiateType(variable->type, expr->loc);
+                if (!containsGenericParam(variable->type)) {
+                  instantiateType(variable->type, expr->loc);
+                  finalizeDeferredStaticInit(rootIdent->name, variable->type,
+                                             expr->loc);
+                }
                 expr->target->inferredType =
                     targetType->substitute(bindings);
                 targetType = expr->target->inferredType;
@@ -8500,6 +9058,7 @@ bool TypeChecker::inferGenericStructFromAssignment(
 
   if (!containsGenericParam(instance)) {
     instantiateType(instance, loc);
+    finalizeDeferredStaticInit(root->name, instance, loc);
   }
   member->inferredType = declaredFieldType->substitute(bindings);
   target->inferredType = member->inferredType;
@@ -8573,6 +9132,7 @@ bool TypeChecker::inferGenericStructFromExpected(
 
   if (!containsGenericParam(sourceType)) {
     instantiateType(sourceType, loc);
+    finalizeDeferredStaticInit(root->name, sourceType, loc);
   }
   root->inferredType = variable->type;
   if (auto address = std::dynamic_pointer_cast<UnaryExprAST>(value);
@@ -9375,8 +9935,7 @@ bool TypeChecker::isBuiltInAttributeName(const std::string& name) const {
          name == "async" ||
          name == "infix_operator" || name == "prefix_operator" ||
          name == "postfix_operator" || name == "assign_operator" ||
-         name == "index_operator" || name == "cpp_include" ||
-         name == "link_name";
+         name == "index_operator" || name == "link_name" || name == "runtime";
 }
 
 std::shared_ptr<StructDeclAST> TypeChecker::findAttributeStructDecl(
@@ -9744,6 +10303,11 @@ void TypeChecker::checkAndRecordAttributes(
   for (size_t i = 0; i < attributes.size(); ++i) {
     const auto& attr = attributes[i];
     if (isBuiltInAttributeName(attr.name)) {
+      if (attr.name == "runtime") {
+        // Already parsed and validated structurally in registerFunctions()
+        // for Runtime::Golang / Runtime::CGO and string options.
+        continue;
+      }
       for (const auto& arg : attr.args) {
         if (arg.value) {
           checkExpression(arg.value);
@@ -9763,7 +10327,8 @@ void TypeChecker::checkAndRecordAttributes(
           "attribute",    "extern",     "c_abi",      "core",
           "private",      "user_literal", "no_custom_operators",
           "infix_operator", "prefix_operator", "postfix_operator",
-          "assign_operator", "index_operator", "cpp_include", "link_name"};
+          "assign_operator", "index_operator", "link_name",
+          "runtime"};
       for (const auto& kv : m_attributeStructDecls) {
         knownAttrs.push_back(kv.first);
       }
@@ -9790,6 +10355,353 @@ void TypeChecker::checkAndRecordAttributes(
     info.functionMangledName = functionMangledName;
     info.data = std::move(data);
     m_result.usedAttributes.push_back(std::move(info));
+  }
+}
+
+bool TypeChecker::canSpecializeDeferredGenericStruct(
+    TypePtr argType, TypePtr expectedType,
+    const std::map<std::string, TypePtr>& bindings) const {
+  if (!argType || !expectedType || !containsGenericParam(argType)) {
+    return false;
+  }
+  TypePtr effArg = argType->underlyingType();
+  TypePtr subExp = expectedType->substitute(bindings);
+  TypePtr effExp = subExp ? subExp->underlyingType() : nullptr;
+  if (!effArg || !effExp || containsGenericParam(effExp)) return false;
+
+  const bool argPtr = effArg->isPointer();
+  const bool expPtr = effExp->isPointer();
+  if (argPtr != expPtr) return false;
+  if (argPtr) {
+    effArg = effArg->pointerBase ? effArg->pointerBase->underlyingType() : nullptr;
+    effExp = effExp->pointerBase ? effExp->pointerBase->underlyingType() : nullptr;
+  }
+  if (!effArg || !effExp || !effArg->isStruct() || !effExp->isStruct()) {
+    return false;
+  }
+  if (effArg->name != effExp->name ||
+      effArg->typeArgs.size() != effExp->typeArgs.size() ||
+      effArg->typeArgs.empty()) {
+    return false;
+  }
+  if (m_genericStructDecls.find(effArg->name) == m_genericStructDecls.end()) {
+    return false;
+  }
+  for (size_t i = 0; i < effArg->typeArgs.size(); ++i) {
+    TypePtr a = effArg->typeArgs[i];
+    TypePtr e = effExp->typeArgs[i];
+    if (!a || !e) return false;
+    if (!a->isGenericParam() && !a->equals(e)) return false;
+  }
+  return true;
+}
+
+TypePtr TypeChecker::tryDeferredPartialUfcsMatch(
+    std::shared_ptr<CallExprAST> expr,
+    std::shared_ptr<MemberAccessExprAST> memAccess,
+    TypePtr objType,
+    const std::vector<Symbol*>& candidates,
+    TypePtr expectedReturnType) {
+  IdentifierExprAST* rootIdent = getRootIdentifier(memAccess->object);
+  if (!rootIdent) return nullptr;
+  Symbol* variable = m_symbolTable.lookupVar(rootIdent->name);
+  if (!variable || !variable->type) return nullptr;
+
+  TypePtr rawObj = objType ? objType->underlyingType() : nullptr;
+  if (rawObj && rawObj->isPointer()) {
+    rawObj = rawObj->pointerBase ? rawObj->pointerBase->underlyingType() : nullptr;
+  }
+  if (!rawObj || !rawObj->isStruct() || rawObj->typeArgs.empty()) {
+    return nullptr;
+  }
+  auto sDeclIt = m_genericStructDecls.find(rawObj->name);
+  if (sDeclIt == m_genericStructDecls.end() ||
+      sDeclIt->second->typeParams.size() != rawObj->typeArgs.size()) {
+    return nullptr;
+  }
+  const auto& structParams = sDeclIt->second->typeParams;
+
+  // Try matching candidates where receiver matches rawObj and arguments
+  // bind zero or more remaining generic params of rawObj (without conflicts).
+  Symbol* bestFn = nullptr;
+  std::map<std::string, TypePtr> bestBindings;
+  std::vector<ExprPtr> bestFullArgs;
+  std::map<std::string, TypePtr> bestStructBindings;
+
+  for (Symbol* fnSym : candidates) {
+    if (!fnSym || !fnSym->funcAST || !fnSym->type || !fnSym->type->isFunction()) {
+      continue;
+    }
+    const bool isVariadic =
+        !fnSym->funcAST->parameters.empty() &&
+        fnSym->funcAST->parameters.back().isVariadic;
+    if (isVariadic) continue;
+
+    std::vector<ExprPtr> fullArgs = buildUfcsFullArguments(
+        memAccess, objType, expr->arguments, fnSym->type, false);
+    if (fullArgs.empty() || fullArgs.size() != fnSym->type->paramTypes.size()) {
+      continue;
+    }
+
+    std::map<std::string, TypePtr> bindings =
+        collectExplicitTemplateBindings(expr, fnSym->funcAST);
+    bool valid = true;
+    for (size_t i = 0; i < fullArgs.size(); ++i) {
+      TypePtr argT = (i == 0) ? fullArgs[0]->inferredType
+                              : checkExpression(fullArgs[i]);
+      if (!argT || argT->kind == TypeKind::Error) {
+        valid = false;
+        break;
+      }
+      deduceTemplateArgs(fnSym->type->paramTypes[i], argT, bindings);
+    }
+    if (!valid) continue;
+
+    if (expectedReturnType) {
+      deduceTemplateArgsFromExpectedReturn(
+          fnSym->funcAST, fnSym->type->returnType, expectedReturnType, bindings);
+    }
+
+    // Check parameter 0 matches receiver structure.
+    TypePtr p0 = fnSym->type->paramTypes[0]
+                     ? fnSym->type->paramTypes[0]->substitute(bindings)
+                     : nullptr;
+    TypePtr p0Base = p0 ? p0->underlyingType() : nullptr;
+    if (p0Base && p0Base->isPointer()) {
+      p0Base = p0Base->pointerBase ? p0Base->pointerBase->underlyingType() : nullptr;
+    }
+    if (!p0Base || !p0Base->isStruct() || p0Base->name != rawObj->name ||
+        p0Base->typeArgs.size() != rawObj->typeArgs.size()) {
+      continue;
+    }
+
+    // Compute updated struct type args from parameter 0.
+    std::map<std::string, TypePtr> structBindings;
+    for (size_t i = 0; i < structParams.size(); ++i) {
+      TypePtr existing = rawObj->typeArgs[i];
+      TypePtr inferred = p0Base->typeArgs[i];
+      if (!existing || !inferred) {
+        valid = false;
+        break;
+      }
+      if (!existing->isGenericParam() && !inferred->isGenericParam() &&
+          !existing->equals(inferred)) {
+        valid = false;
+        break;
+      }
+      if (existing->isGenericParam() && !containsGenericParam(inferred)) {
+        structBindings[existing->name] = inferred;
+      }
+    }
+    if (!valid) continue;
+
+    // Ensure every unbound function template param corresponds to one of
+    // rawObj's still-unbound type params.
+    for (const auto& tp : fnSym->funcAST->typeParams) {
+      auto it = bindings.find(tp);
+      if (it == bindings.end() || !it->second ||
+          containsGenericParam(it->second)) {
+        bool inStruct = false;
+        for (const auto& ta : rawObj->typeArgs) {
+          if (ta && ta->isGenericParam() &&
+              (ta->name == tp ||
+               (it != bindings.end() && it->second &&
+                it->second->isGenericParam() &&
+                ta->name == it->second->name))) {
+            inStruct = true;
+            break;
+          }
+        }
+        if (!inStruct) {
+          valid = false;
+          break;
+        }
+      }
+    }
+    if (!valid) continue;
+
+    if (bestFn) {
+      // Ambiguous partial match — bail out.
+      return nullptr;
+    }
+    bestFn = fnSym;
+    bestBindings = bindings;
+    bestFullArgs = fullArgs;
+    bestStructBindings = structBindings;
+  }
+
+  if (!bestFn) return nullptr;
+
+  // Apply any newly inferred struct bindings to the receiver variable.
+  if (!bestStructBindings.empty()) {
+    TypePtr updatedVarType = variable->type->substitute(bestStructBindings);
+    if (updatedVarType) {
+      *variable->type = *updatedVarType;
+    }
+    if (memAccess->object->inferredType) {
+      memAccess->object->inferredType =
+          memAccess->object->inferredType->substitute(bestStructBindings);
+    }
+    if (!bestFullArgs.empty() && bestFullArgs[0] &&
+        bestFullArgs[0]->inferredType) {
+      bestFullArgs[0]->inferredType =
+          bestFullArgs[0]->inferredType->substitute(bestStructBindings);
+    }
+  }
+
+  expr->arguments = bestFullArgs;
+  expr->callee =
+      std::make_shared<IdentifierExprAST>(expr->loc, bestFn->name);
+  expr->targetMangledName = bestFn->mangledName;
+  expr->targetFFI = bestFn->funcAST->ffi;
+  TypePtr ret = resolveMatchedFunctionReturnType(bestFn, bestBindings);
+  expr->targetReturnType = ret;
+  expr->inferredType = ret;
+  expr->targetParamTypes.clear();
+  for (const auto& pt : bestFn->type->paramTypes) {
+    expr->targetParamTypes.push_back(pt ? pt->substitute(bestBindings) : nullptr);
+  }
+
+  if (!containsGenericParam(variable->type)) {
+    // Fully concrete now! Instantiate call and finalize deferred init.
+    instantiateType(variable->type, expr->loc);
+    std::string instMangled =
+        instantiateFunction(bestFn->funcAST, bestBindings, expr->loc);
+    if (!instMangled.empty()) expr->targetMangledName = instMangled;
+    finalizeDeferredStaticInit(rootIdent->name, variable->type, expr->loc);
+  } else {
+    // Still partially generic: record call so it is instantiated once complete.
+    auto& deferred = m_deferredStaticInits[rootIdent->name];
+    PendingDeferredCall pending;
+    pending.call = expr;
+    pending.fnSym = bestFn;
+    pending.bindings = bestBindings;
+    pending.rawReturnType = bestFn->type ? bestFn->type->returnType : ret;
+    pending.loc = expr->loc;
+    deferred.pendingCalls.push_back(std::move(pending));
+    if (ret && containsGenericParam(ret)) {
+      m_deferredReturnVars[expr.get()] = rootIdent->name;
+    }
+  }
+  return ret;
+}
+
+void TypeChecker::finalizeDeferredStaticInit(const std::string& varName,
+                                             TypePtr concreteType,
+                                             const Location& loc) {
+  auto it = m_deferredStaticInits.find(varName);
+  if (it == m_deferredStaticInits.end() || !concreteType) {
+    return;
+  }
+  TypePtr concreteBase = concreteType->underlyingType();
+  if (concreteBase && concreteBase->isPointer()) {
+    concreteBase = concreteBase->pointerBase
+                       ? concreteBase->pointerBase->underlyingType()
+                       : nullptr;
+  }
+  if (!concreteBase || containsGenericParam(concreteBase)) {
+    return;
+  }
+  DeferredStaticInit deferred = std::move(it->second);
+  m_deferredStaticInits.erase(it);
+
+  instantiateType(concreteBase, loc);
+
+  std::map<std::string, TypePtr> bindings = deferred.initialBindings;
+  if (deferred.rawReturnType) {
+    TypePtr rawBase = deferred.rawReturnType->underlyingType();
+    if (rawBase && rawBase->isPointer()) {
+      rawBase = rawBase->pointerBase ? rawBase->pointerBase->underlyingType()
+                                     : nullptr;
+    }
+    if (rawBase) {
+      deduceTemplateArgs(rawBase, concreteBase, bindings);
+    }
+  }
+
+  if (deferred.call && deferred.smSym && deferred.smSym->funcAST) {
+    std::string instMangled =
+        instantiateFunction(deferred.smSym->funcAST, bindings, deferred.loc);
+    if (!instMangled.empty()) {
+      deferred.call->targetMangledName = instMangled;
+    }
+    deferred.call->targetReturnType = concreteBase;
+    deferred.call->inferredType = concreteBase;
+    if (deferred.smSym->type && deferred.smSym->type->isFunction()) {
+      deferred.call->targetParamTypes.clear();
+      for (const auto& pt : deferred.smSym->type->paramTypes) {
+        deferred.call->targetParamTypes.push_back(
+            pt ? pt->substitute(bindings) : nullptr);
+      }
+    }
+  }
+
+  if (deferred.freeCall && deferred.smSym && deferred.smSym->funcAST) {
+    std::string instMangled =
+        instantiateFunction(deferred.smSym->funcAST, bindings, deferred.loc);
+    if (!instMangled.empty()) {
+      deferred.freeCall->targetMangledName = instMangled;
+    }
+    deferred.freeCall->targetReturnType = concreteBase;
+    deferred.freeCall->inferredType = concreteBase;
+    if (deferred.smSym->type && deferred.smSym->type->isFunction()) {
+      deferred.freeCall->targetParamTypes.clear();
+      for (const auto& pt : deferred.smSym->type->paramTypes) {
+        deferred.freeCall->targetParamTypes.push_back(
+            pt ? pt->substitute(bindings) : nullptr);
+      }
+    }
+  }
+
+  if (deferred.structInit) {
+    deferred.structInit->structType =
+        makeTypeASTFromType(concreteBase, deferred.structInit->loc);
+    deferred.structInit->inferredType = concreteBase;
+  }
+
+  if (deferred.varDecl) {
+    deferred.varDecl->inferredType = concreteType;
+    deferred.varDecl->typeAst =
+        makeTypeASTFromType(concreteType, deferred.varDecl->loc);
+  }
+
+  // Replay and instantiate any partially-bound calls recorded on this var.
+  for (auto& pending : deferred.pendingCalls) {
+    if (!pending.call || !pending.fnSym || !pending.fnSym->funcAST) continue;
+    std::map<std::string, TypePtr> callBindings = pending.bindings;
+    if (pending.fnSym->type && pending.fnSym->type->isFunction() &&
+        !pending.fnSym->type->paramTypes.empty()) {
+      TypePtr p0 = pending.fnSym->type->paramTypes[0];
+      TypePtr p0Base = p0 ? p0->underlyingType() : nullptr;
+      if (p0Base && p0Base->isPointer()) {
+        p0Base = p0Base->pointerBase ? p0Base->pointerBase->underlyingType()
+                                     : nullptr;
+      }
+      if (p0Base) {
+        deduceTemplateArgs(p0Base, concreteBase, callBindings);
+      }
+    }
+    std::string instMangled =
+        instantiateFunction(pending.fnSym->funcAST, callBindings, pending.loc);
+    if (!instMangled.empty()) {
+      pending.call->targetMangledName = instMangled;
+    }
+    if (pending.fnSym->type && pending.fnSym->type->isFunction()) {
+      pending.call->targetParamTypes.clear();
+      for (const auto& pt : pending.fnSym->type->paramTypes) {
+        pending.call->targetParamTypes.push_back(
+            pt ? pt->substitute(callBindings) : nullptr);
+      }
+    }
+    TypePtr concreteRet =
+        resolveMatchedFunctionReturnType(pending.fnSym, callBindings);
+    pending.call->targetReturnType = concreteRet;
+    pending.call->inferredType = concreteRet;
+    if (!pending.call->arguments.empty() && pending.call->arguments[0] &&
+        pending.call->arguments[0]->inferredType) {
+      pending.call->arguments[0]->inferredType =
+          pending.call->arguments[0]->inferredType->substitute(callBindings);
+    }
   }
 }
 
