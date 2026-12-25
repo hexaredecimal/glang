@@ -184,6 +184,7 @@ class ScopedIdentifierExprAST : public ExprAST {
 public:
     std::string scopeName;
     std::string memberName;
+    bool isEnumVariant = false;
     ScopedIdentifierExprAST(Location l, std::string scope, std::string member)
         : ExprAST(std::move(l)), scopeName(std::move(scope)), memberName(std::move(member)) {}
     std::string toTreeString(int indent = 0) const override;

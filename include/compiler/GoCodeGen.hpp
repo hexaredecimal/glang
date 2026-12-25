@@ -70,12 +70,21 @@ class GoCodeGen {
   std::string emitGolangMultiReturnCall(const std::string& callExpr,
                                         TypePtr returnType);
 
+  void pushVarScope();
+  void popVarScope();
+  void bindNormalLocal(const std::string& glangName);
+  void bindStaticLocal(const std::string& glangName, const std::string& goName);
+  std::string resolveLocalVar(const std::string& glangName) const;
+  bool isConstantStaticInit(ExprPtr expr) const;
+
   std::vector<Error> m_errors;
   std::vector<std::shared_ptr<UnionDeclAST>> m_unions;
   TypePtr m_currentReturnType;
   size_t m_tempId{0};
   bool m_hasIntMain{false};
   bool m_hasNumericConstraints{false};
+  std::vector<std::string> m_hoistedStaticDecls;
+  std::vector<std::unordered_map<std::string, std::string>> m_localVarOverrides;
 
   std::unordered_map<std::string, FunctionFFIInfo> m_ffiByMangledName;
   std::vector<std::pair<std::string, std::string>> m_usedGoImports; // (path, alias)
