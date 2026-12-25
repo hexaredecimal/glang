@@ -232,3 +232,10 @@ void clear(std::List<T>* self) {
 [[index_operator]]
 T `[]`<T>(const std::List<T> values, int index) => values.get(index);
 
+/// Read a List element with `values[index]` from a pointer.
+[[index_operator]]
+T `[]`<T>(const std::List<T>* values, int index) => values.get(index);
+
+/// Assign a List element with `values[index] = value`.
+[[index_operator]]
+void `[]=`<T>(std::List<T>* values, int index, T value) => values.set(index, value);
