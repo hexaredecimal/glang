@@ -318,7 +318,7 @@ static void build_target(const char *output, const char *main_source) {
     if (is_older_or_missing(objPath, srcPath) ||
         is_older_than_any_header(objPath, "include/compiler")) {
       Nob_Cmd cmd = {0};
-      nob_cmd_append(&cmd, "g++", "-std=c++20", "-ggdb", "-O0", "-I./include",
+      nob_cmd_append(&cmd, "g++", "-std=c++20", "-ggdb", "-O3", "-I./include",
                      "-I./thirdparty/lsp-framework", "-I./build/lsp/generated");
 #if defined(_WIN32) || defined(_WIN64)
       nob_cmd_append(&cmd, "-D_WIN32_WINNT=0x0A00", "-DWINVER=0x0A00");
@@ -348,7 +348,7 @@ static void build_target(const char *output, const char *main_source) {
   if (!needsLink) return;
 
   Nob_Cmd cmd = {0};
-  nob_cmd_append(&cmd, "g++", "-std=c++20", "-ggdb", "-O0");
+  nob_cmd_append(&cmd, "g++", "-std=c++20", "-ggdb", "-O3");
   for (const auto &obj : objectFiles) {
     nob_cmd_append(&cmd, obj.c_str());
   }
