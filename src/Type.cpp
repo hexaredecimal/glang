@@ -218,6 +218,16 @@ std::string Type::toString() const {
         return res;
     }
 
+    if (kind == TypeKind::Array) {
+        std::string res = (elementType ? elementType->toString() : "?") + "[" +
+                          (arraySizeType ? arraySizeType->toString() : std::to_string(arraySize)) +
+                          "]";
+        if (isConst && !(elementType && elementType->isConst)) {
+            res += " const";
+        }
+        return res;
+    }
+
     if (kind == TypeKind::ConstValue) {
         return name;
     }
@@ -237,9 +247,6 @@ std::string Type::toString() const {
             break;
 
         case TypeKind::Array:
-            res += (elementType ? elementType->toString() : "?") + "[" +
-                   (arraySizeType ? arraySizeType->toString() : std::to_string(arraySize)) +
-                   "]";
             break;
 
         case TypeKind::HashMap:
@@ -248,6 +255,11 @@ std::string Type::toString() const {
 
         case TypeKind::Struct:
         case TypeKind::Union: {
+            if (kind == TypeKind::Struct && name == "Slice" &&
+                typeArgs.size() == 1) {
+                res += (typeArgs[0] ? typeArgs[0]->toString() : "?") + "[]";
+                break;
+            }
             res += name;
             if (!typeArgs.empty()) {
                 res += "<";

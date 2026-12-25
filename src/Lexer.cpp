@@ -217,23 +217,202 @@ Token Lexer::lexNumber() {
   std::string lexeme;
   bool isFloat = false;
 
-  while (!isAtEnd() && (std::isdigit(peek()) || peek() == '_')) {
-    char c = advance();
-    if (c != '_') lexeme += c;
-  }
+  auto isBinDigit = [](char c) { return c == '0' || c == '1'; };
+  auto isOctDigit = [](char c) { return c >= '0' && c <= '7'; };
 
-  if (!isAtEnd() && peek() == '.' && std::isdigit(peekNext())) {
-    isFloat = true;
-    lexeme += advance();  // Note:  '.'
-    while (!isAtEnd() && (std::isdigit(peek()) || peek() == '_')) {
+  auto peekAt = [this](size_t offset) -> char {
+    if (m_cursor + offset >= m_source.size()) return '\0';
+    return m_source[m_cursor + offset];
+  };
+
+  if (peek() == '0' &&
+      (peekNext() == 'x' || peekNext() == 'X' || peekNext() == 'b' ||
+       peekNext() == 'B' || peekNext() == 'o' || peekNext() == 'O')) {
+    advance();  // consume '0'
+    char prefix = advance();
+
+    if (prefix == 'x' || prefix == 'X') {
+      lexeme = std::string("0") + prefix;
+      bool hasDigits = false;
+      while (!isAtEnd() && (std::isxdigit(static_cast<unsigned char>(peek())) ||
+                            peek() == '_')) {
+        char c = advance();
+        if (c != '_') {
+          lexeme += c;
+          hasDigits = true;
+        }
+      }
+      if (!isAtEnd() && peek() == '.' &&
+          std::isxdigit(static_cast<unsigned char>(peekNext()))) {
+        isFloat = true;
+        lexeme += advance();  // '.'
+        while (!isAtEnd() &&
+               (std::isxdigit(static_cast<unsigned char>(peek())) ||
+                peek() == '_')) {
+          char c = advance();
+          if (c != '_') {
+            lexeme += c;
+            hasDigits = true;
+          }
+        }
+      }
+      if (!isAtEnd() && (peek() == 'p' || peek() == 'P')) {
+        char next1 = peekAt(1);
+        char next2 = peekAt(2);
+        bool validExp =
+            std::isdigit(static_cast<unsigned char>(next1)) ||
+            ((next1 == '+' || next1 == '-') &&
+             std::isdigit(static_cast<unsigned char>(next2)));
+        if (validExp) {
+          isFloat = true;
+          lexeme += advance();  // 'p' or 'P'
+          if (peek() == '+' || peek() == '-') {
+            lexeme += advance();
+          }
+          while (!isAtEnd() &&
+                 (std::isdigit(static_cast<unsigned char>(peek())) ||
+                  peek() == '_')) {
+            char c = advance();
+            if (c != '_') lexeme += c;
+          }
+        } else {
+          isFloat = true;
+          char pChar = advance();
+          m_errors.emplace_back(
+              "Invalid hexadecimal float exponent: expected digits after '" +
+                  std::string(1, pChar) + "'",
+              startLoc.line, startLoc.column, startLoc.filename, lexeme);
+        }
+      }
+      if (!hasDigits) {
+        m_errors.emplace_back(
+            "Invalid hexadecimal literal: expected at least one hex digit",
+            startLoc.line, startLoc.column, startLoc.filename, lexeme);
+        Token tok(TokenKind::Invalid, lexeme, startLoc);
+        return tok;
+      }
+    } else if (prefix == 'b' || prefix == 'B') {
+      lexeme = std::string("0") + prefix;
+      bool hasDigits = false;
+      bool badDigit = false;
+      while (!isAtEnd() && (std::isdigit(static_cast<unsigned char>(peek())) ||
+                            peek() == '_')) {
+        char c = advance();
+        if (c == '_') continue;
+        if (isBinDigit(c)) {
+          lexeme += c;
+          hasDigits = true;
+        } else {
+          lexeme += c;
+          if (!badDigit) {
+            badDigit = true;
+            m_errors.emplace_back(
+                "Invalid digit '" + std::string(1, c) + "' in binary literal",
+                startLoc.line, startLoc.column, startLoc.filename, lexeme);
+          }
+        }
+      }
+      if (!hasDigits && !badDigit) {
+        m_errors.emplace_back(
+            "Invalid binary literal: expected at least one binary digit",
+            startLoc.line, startLoc.column, startLoc.filename, lexeme);
+        return Token(TokenKind::Invalid, lexeme, startLoc);
+      }
+      if (badDigit) {
+        return Token(TokenKind::Invalid, lexeme, startLoc);
+      }
+    } else {
+      // 'o' or 'O'
+      lexeme = std::string("0") + prefix;
+      bool hasDigits = false;
+      bool badDigit = false;
+      while (!isAtEnd() && (std::isdigit(static_cast<unsigned char>(peek())) ||
+                            peek() == '_')) {
+        char c = advance();
+        if (c == '_') continue;
+        if (isOctDigit(c)) {
+          lexeme += c;
+          hasDigits = true;
+        } else {
+          lexeme += c;
+          if (!badDigit) {
+            badDigit = true;
+            m_errors.emplace_back(
+                "Invalid digit '" + std::string(1, c) + "' in octal literal",
+                startLoc.line, startLoc.column, startLoc.filename, lexeme);
+          }
+        }
+      }
+      if (!hasDigits && !badDigit) {
+        m_errors.emplace_back(
+            "Invalid octal literal: expected at least one octal digit",
+            startLoc.line, startLoc.column, startLoc.filename, lexeme);
+        return Token(TokenKind::Invalid, lexeme, startLoc);
+      }
+      if (badDigit) {
+        return Token(TokenKind::Invalid, lexeme, startLoc);
+      }
+    }
+  } else {
+    while (!isAtEnd() && (std::isdigit(static_cast<unsigned char>(peek())) ||
+                          peek() == '_')) {
       char c = advance();
       if (c != '_') lexeme += c;
+    }
+
+    if (!isAtEnd() && peek() == '.' &&
+        std::isdigit(static_cast<unsigned char>(peekNext()))) {
+      isFloat = true;
+      lexeme += advance();  // '.'
+      while (!isAtEnd() && (std::isdigit(static_cast<unsigned char>(peek())) ||
+                            peek() == '_')) {
+        char c = advance();
+        if (c != '_') lexeme += c;
+      }
+    }
+
+    if (!isAtEnd() && (peek() == 'e' || peek() == 'E')) {
+      char next1 = peekAt(1);
+      char next2 = peekAt(2);
+      bool hasExpDigits =
+          std::isdigit(static_cast<unsigned char>(next1)) ||
+          ((next1 == '+' || next1 == '-') &&
+           std::isdigit(static_cast<unsigned char>(next2)));
+      if (hasExpDigits) {
+        isFloat = true;
+        lexeme += advance();  // 'e' or 'E'
+        if (peek() == '+' || peek() == '-') {
+          lexeme += advance();
+        }
+        while (!isAtEnd() && (std::isdigit(static_cast<unsigned char>(peek())) ||
+                              peek() == '_')) {
+          char c = advance();
+          if (c != '_') lexeme += c;
+        }
+      }
+    }
+
+    // C-style leading-zero octal integer literal (e.g. 0755 -> 0o755)
+    if (!isFloat && lexeme.size() > 1 && lexeme[0] == '0') {
+      for (size_t i = 1; i < lexeme.size(); ++i) {
+        if (!isOctDigit(lexeme[i])) {
+          m_errors.emplace_back(
+              "Invalid digit '" + std::string(1, lexeme[i]) +
+                  "' in octal literal",
+              startLoc.line, startLoc.column, startLoc.filename, lexeme);
+          return Token(TokenKind::Invalid, lexeme, startLoc);
+        }
+      }
+      lexeme = "0o" + lexeme.substr(1);
     }
   }
 
   std::string suffix;
-  if (!isAtEnd() && (std::isalpha(peek()) || peek() == '_')) {
-    while (!isAtEnd() && (std::isalnum(peek()) || peek() == '_')) {
+  if (!isAtEnd() &&
+      (std::isalpha(static_cast<unsigned char>(peek())) || peek() == '_')) {
+    while (!isAtEnd() &&
+           (std::isalnum(static_cast<unsigned char>(peek())) ||
+            peek() == '_')) {
       suffix += advance();
     }
   }

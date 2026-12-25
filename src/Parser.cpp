@@ -6,6 +6,7 @@
 #include <utility>
 
 #include "compiler/Lexer.hpp"
+#include "compiler/NumberLiteral.hpp"
 
 namespace Glang {
 
@@ -114,11 +115,7 @@ TypeASTPtr Parser::parseTemplateArgument() {
     if (check(TokenKind::IntegerLiteral)) {
         Token tok = advance();
         long long val = 0;
-        try {
-            val = std::stoll(tok.lexeme, nullptr, 0);
-        } catch (...) {
-            val = 0;
-        }
+        parseSignedIntegerLiteral(tok.lexeme, false, val);
         auto node = std::make_shared<TypeASTNode>(loc, tok.lexeme);
         node->isConstValue = true;
         node->constIntValue = val;
@@ -130,11 +127,7 @@ TypeASTPtr Parser::parseTemplateArgument() {
         advance();
         Token tok = advance();
         long long val = 0;
-        try {
-            val = -std::stoll(tok.lexeme, nullptr, 0);
-        } catch (...) {
-            val = 0;
-        }
+        parseSignedIntegerLiteral(tok.lexeme, true, val);
         std::string lit = "-" + tok.lexeme;
         auto node = std::make_shared<TypeASTNode>(loc, lit);
         node->isConstValue = true;
@@ -279,6 +272,9 @@ TypeASTPtr Parser::parseType() {
         }
     }
 
+    if (!isConst && match(TokenKind::KwConst)) {
+        isConst = true;
+    }
     typeAst->isConst = isConst;
 
     while (true) {
@@ -299,16 +295,20 @@ TypeASTPtr Parser::parseType() {
             typeAst = ptrAst;
         } else if (match(TokenKind::LBracket)) {
             if (match(TokenKind::RBracket)) {
+                bool sliceConst = match(TokenKind::KwConst);
                 auto sliceAst = std::make_shared<TypeASTNode>(loc, typeAst->name + "[]");
                 sliceAst->isSlice = true;
+                sliceAst->isConst = sliceConst;
                 sliceAst->elementType = typeAst;
                 typeAst = sliceAst;
             } else if (check(TokenKind::IntegerLiteral)) {
                 Token szTok = advance();
                 consume(TokenKind::RBracket, "Expected ']' after array size");
+                bool arrConst = match(TokenKind::KwConst);
                 int sz = std::stoi(szTok.lexeme);
                 auto arrAst = std::make_shared<TypeASTNode>(loc, typeAst->name + "[" + std::to_string(sz) + "]");
                 arrAst->isArray = true;
+                arrAst->isConst = arrConst;
                 arrAst->arraySize = sz;
                 arrAst->elementType = typeAst;
                 typeAst = arrAst;
@@ -321,9 +321,11 @@ TypeASTPtr Parser::parseType() {
                     m_errors.size() == savedErrCount;
                 if (parsedAsExpression) {
                     consume(TokenKind::RBracket, "Expected ']' after array size");
+                    bool arrConst = match(TokenKind::KwConst);
                     auto sizedAst = std::make_shared<TypeASTNode>(
                         loc, typeAst->name + "[runtime]");
                     sizedAst->isArray = true;
+                    sizedAst->isConst = arrConst;
                     sizedAst->isRuntimeSizedArray = true;
                     sizedAst->arraySizeExpr = sizeExpr;
                     sizedAst->elementType = typeAst;
@@ -1008,7 +1010,33 @@ StmtPtr Parser::parseStatement() {
     if (peekNext().kind == TokenKind::KwStatic) {
       advance();
       advance();
-      return parseVarDeclStmt(true, true);
+      StmtPtr stmt = parseVarDeclStmt(false, true);
+      auto applyLeadingConst = [](TypeASTPtr t, auto& self) -> void {
+        if (!t) return;
+        if (t->isPointer && t->pointerBase) {
+          self(t->pointerBase, self);
+          return;
+        }
+        if ((t->isSlice || t->isArray) && t->elementType) {
+          self(t->elementType, self);
+          return;
+        }
+        t->isConst = true;
+      };
+      if (auto vDecl = std::dynamic_pointer_cast<VarDeclStmtAST>(stmt)) {
+        applyLeadingConst(vDecl->typeAst, applyLeadingConst);
+        if (vDecl->typeAst &&
+            (vDecl->typeAst->isConst ||
+             (vDecl->typeAst->isArray && vDecl->typeAst->elementType &&
+              vDecl->typeAst->elementType->isConst))) {
+          vDecl->isConst = true;
+        }
+      } else if (auto sbDecl =
+                     std::dynamic_pointer_cast<StructuralBindingStmtAST>(stmt)) {
+        applyLeadingConst(sbDecl->typeAst, applyLeadingConst);
+        sbDecl->isConst = true;
+      }
+      return stmt;
     }
     return parseVarDeclStmt(false, false);
   }
@@ -1066,12 +1094,13 @@ StmtPtr Parser::parseStatement() {
 
   size_t savedPos = m_current;
   size_t savedErrCount = m_errors.size();
-  if (check(TokenKind::KwInt) || check(TokenKind::KwUInt) ||
-      check(TokenKind::KwBool) || check(TokenKind::KwChar) ||
-      check(TokenKind::KwUChar) || check(TokenKind::KwShort) ||
-      check(TokenKind::KwUShort) || check(TokenKind::KwLong) ||
-      check(TokenKind::KwULong) || check(TokenKind::KwFloat) ||
-      check(TokenKind::KwDouble) || check(TokenKind::KwAuto)) {
+  if ((check(TokenKind::KwInt) || check(TokenKind::KwUInt) ||
+       check(TokenKind::KwBool) || check(TokenKind::KwChar) ||
+       check(TokenKind::KwUChar) || check(TokenKind::KwShort) ||
+       check(TokenKind::KwUShort) || check(TokenKind::KwLong) ||
+       check(TokenKind::KwULong) || check(TokenKind::KwFloat) ||
+       check(TokenKind::KwDouble) || check(TokenKind::KwAuto)) &&
+      peekNext().kind != TokenKind::DoubleColon) {
     return parseVarDeclStmt(false);
   }
 
@@ -1085,8 +1114,12 @@ StmtPtr Parser::parseStatement() {
         initExpr = parseExpression();
       }
       match(TokenKind::Semicolon);
+      const bool candidateConst =
+          candidateType->isConst ||
+          (candidateType->isArray && candidateType->elementType &&
+           candidateType->elementType->isConst);
       return std::make_shared<VarDeclStmtAST>(
-          loc, varName, candidateType, initExpr, candidateType->isConst);
+          loc, varName, candidateType, initExpr, candidateConst);
     }
     if (candidateType &&
         (check(TokenKind::Identifier) || isPrimitiveTypeKeyword(peek().kind))) {
@@ -1309,7 +1342,16 @@ StmtPtr Parser::parseForStmt() {
     }
 
     if (bindingNames.empty()) {
-      if (check(TokenKind::KwAuto)) {
+      if (check(TokenKind::KwConst) && peekNext().kind == TokenKind::KwAuto) {
+        Location constLoc = advance().loc;
+        advance();
+        while (match(TokenKind::Ampersand) || match(TokenKind::Star)) {}
+        Token idTok = consume(TokenKind::Identifier,
+                              "Expected identifier after 'const auto' in range-for loop");
+        typeAst = std::make_shared<TypeASTNode>(constLoc, "auto");
+        typeAst->isConst = true;
+        elementName = idTok.lexeme;
+      } else if (check(TokenKind::KwAuto)) {
         advance();
         while (match(TokenKind::Ampersand) || match(TokenKind::Star)) {}
         Token idTok = consume(TokenKind::Identifier,
@@ -2844,6 +2886,9 @@ std::shared_ptr<ProgramAST> Parser::parseProgramImpl() {
         size_t savedPos = m_current;
         size_t savedErrCount = m_errors.size();
         bool isFuncDecl = false;
+        while (check(TokenKind::KwStatic) || check(TokenKind::KwConst)) {
+          advance();
+        }
         TypeASTPtr t = parseType();
         if (t) {
           if (operatorDeclaration) {

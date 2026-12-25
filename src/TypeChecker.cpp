@@ -1,6 +1,7 @@
 #include "compiler/TypeChecker.hpp"
 #include "compiler/Lexer.hpp"
 #include "compiler/Parser.hpp"
+#include "compiler/NumberLiteral.hpp"
 #include <fstream>
 #include <algorithm>
 #include <filesystem>
@@ -94,6 +95,10 @@ static TypeASTPtr makeTypeASTFromType(TypePtr type, const Location& loc) {
       node->paramTypes.push_back(makeTypeASTFromType(type->paramTypes[i], loc));
     }
     node->returnType = makeTypeASTFromType(type->returnType, loc);
+  } else if (isSliceStructType(type)) {
+    node->name.clear();
+    node->isSlice = true;
+    node->elementType = makeTypeASTFromType(type->typeArgs[0], loc);
   } else {
     for (const auto& arg : type->typeArgs) {
       node->templateArgs.push_back(makeTypeASTFromType(arg, loc));
@@ -213,8 +218,10 @@ static ExprPtr cloneExpr(const ExprPtr& expr) {
     std::dynamic_pointer_cast<IdentifierExprAST>(copy)->targetMangledName =
         node->targetMangledName;
   } else if (auto node = std::dynamic_pointer_cast<ScopedIdentifierExprAST>(expr)) {
-    copy = std::make_shared<ScopedIdentifierExprAST>(
+    auto cloned = std::make_shared<ScopedIdentifierExprAST>(
         node->loc, node->scopeName, node->memberName);
+    cloned->isEnumVariant = node->isEnumVariant;
+    copy = std::move(cloned);
   } else if (auto node = std::dynamic_pointer_cast<BinaryExprAST>(expr)) {
     auto cloned = std::make_shared<BinaryExprAST>(
         node->loc, node->op, cloneExpr(node->left), cloneExpr(node->right));
@@ -901,12 +908,12 @@ TypePtr TypeChecker::resolveTypeAST(TypeASTPtr ast) {
             tArgs.push_back(Type::makeConstValue(
                 argsStr, argsStr == "true" ? 1 : 0,
                 Type::makePrimitive("bool")));
-          } else if (!argsStr.empty() &&
-                     std::all_of(argsStr.begin(), argsStr.end(), [](unsigned char ch) {
-                       return std::isdigit(ch) != 0;
-                     })) {
+          } else if (unsigned long long parsedConst = 0;
+                     !argsStr.empty() &&
+                     parseIntegerLiteral(argsStr, parsedConst)) {
+            long long signedConst = static_cast<long long>(parsedConst);
             tArgs.push_back(Type::makeConstValue(
-                argsStr, std::stoll(argsStr), Type::makePrimitive("int")));
+                argsStr, signedConst, Type::makePrimitive("int")));
           } else {
             diagError(ast->loc, "E0412", "Unknown type '" + argsStr + "'");
             return Type::makeError();
@@ -2629,7 +2636,8 @@ static bool isUnsuffixedFloatLiteralExpr(ExprPtr e) {
   return false;
 }
 
-static bool extractConstIntLiteral(ExprPtr e, long long& outVal) {
+static bool extractConstIntMag(ExprPtr e, unsigned long long& outMag,
+                               bool& outNeg) {
   bool neg = false;
   while (auto u = std::dynamic_pointer_cast<UnaryExprAST>(e)) {
     if (u->op == "-") {
@@ -2642,28 +2650,59 @@ static bool extractConstIntLiteral(ExprPtr e, long long& outVal) {
     }
   }
   if (auto intLit = std::dynamic_pointer_cast<IntegerLiteralExprAST>(e)) {
-    try {
-      size_t idx = 0;
-      long long val = std::stoll(intLit->value, &idx, 0);
-      outVal = neg ? -val : val;
+    unsigned long long mag = 0;
+    if (parseIntegerLiteral(intLit->value, mag)) {
+      outMag = mag;
+      outNeg = (mag == 0) ? false : neg;
       return true;
-    } catch (...) {
-      return false;
     }
   }
   return false;
 }
 
-static bool fitsInIntegerType(long long val, const std::string& targetName) {
-  if (targetName == "char") return val >= -128 && val <= 127;
-  if (targetName == "uchar") return val >= 0 && val <= 255;
-  if (targetName == "short") return val >= -32768 && val <= 32767;
-  if (targetName == "ushort") return val >= 0 && val <= 65535;
-  if (targetName == "int") return val >= -2147483648LL && val <= 2147483647LL;
-  if (targetName == "uint") return val >= 0 && val <= 4294967295LL;
-  if (targetName == "long") return true;
-  if (targetName == "ulong" || targetName == "size_t") return val >= 0;
+static bool extractConstIntLiteral(ExprPtr e, long long& outVal) {
+  unsigned long long mag = 0;
+  bool neg = false;
+  if (!extractConstIntMag(e, mag, neg)) return false;
+  constexpr unsigned long long kMaxSigned = 9223372036854775807ULL;
+  constexpr unsigned long long kMinSignedMag = 9223372036854775808ULL;
+  if (neg) {
+    if (mag > kMinSignedMag) return false;
+    outVal = (mag == kMinSignedMag) ? std::numeric_limits<long long>::min()
+                                    : -static_cast<long long>(mag);
+    return true;
+  }
+  if (mag > kMaxSigned) return false;
+  outVal = static_cast<long long>(mag);
   return true;
+}
+
+static bool fitsInIntegerMag(unsigned long long mag, bool isNeg,
+                             const std::string& targetName) {
+  if (targetName == "char")
+    return isNeg ? (mag <= 128ULL) : (mag <= 127ULL);
+  if (targetName == "uchar") return !isNeg && mag <= 255ULL;
+  if (targetName == "short")
+    return isNeg ? (mag <= 32768ULL) : (mag <= 32767ULL);
+  if (targetName == "ushort") return !isNeg && mag <= 65535ULL;
+  if (targetName == "int")
+    return isNeg ? (mag <= 2147483648ULL) : (mag <= 2147483647ULL);
+  if (targetName == "uint") return !isNeg && mag <= 4294967295ULL;
+  if (targetName == "long")
+    return isNeg ? (mag <= 9223372036854775808ULL)
+                 : (mag <= 9223372036854775807ULL);
+  if (targetName == "ulong" || targetName == "size_t") return !isNeg;
+  return true;
+}
+
+static bool fitsInIntegerType(long long val, const std::string& targetName) {
+  if (val < 0) {
+    unsigned long long mag =
+        static_cast<unsigned long long>(-(val + 1LL)) + 1ULL;
+    return fitsInIntegerMag(mag, true, targetName);
+  }
+  return fitsInIntegerMag(static_cast<unsigned long long>(val), false,
+                          targetName);
 }
 
 // C++ [conv.qual]: checks multi-level pointer qualification conversions.
@@ -2842,7 +2881,7 @@ static bool isAssignable(TypePtr src, TypePtr target) {
     return canQualConvert(effSrc, effTarget);
   }
 
-  // Note: Arrays do NOT decay to element pointers in Go; T[N] -> Slice<T> is handled below.
+  // Note: Arrays do NOT decay to element pointers in Go; T[N] -> T[] is handled below.
 
   if ((effTarget->isArray() || isSliceStructType(effTarget)) &&
       (effSrc->isArray() || isSliceStructType(effSrc))) {
@@ -2969,6 +3008,9 @@ static bool isVariadicArgAssignable(TypePtr src, TypePtr target) {
     TypePtr tElem = target->isArray() ? target->elementType : sliceElementType(target);
     TypePtr sElem = src->isArray() ? src->elementType : sliceElementType(src);
     if (tElem && sElem) {
+      TypePtr se = sElem->underlyingType();
+      TypePtr te = tElem->underlyingType();
+      if (se && te && se->isConst && !te->isConst) return false;
       return isVariadicArgAssignable(sElem, tElem);
     }
   }
@@ -3093,6 +3135,9 @@ bool TypeChecker::isExprConstLvalue(ExprPtr expr) {
   }
   if (auto idx = std::dynamic_pointer_cast<IndexExprAST>(expr)) {
     if (idx->inferredType && idx->inferredType->isConst) return true;
+    TypePtr tt = (idx->target && idx->target->inferredType)
+                     ? idx->target->inferredType->underlyingType()
+                     : nullptr;
     if (idx->isOverloadedOperator && idx->returnsElementPointer &&
         idx->targetReturnType) {
       TypePtr rt = idx->targetReturnType->underlyingType();
@@ -3100,13 +3145,22 @@ bool TypeChecker::isExprConstLvalue(ExprPtr expr) {
           rt->pointerBase->isConst) {
         return true;
       }
+      if (isSliceStructType(tt)) {
+        TypePtr el = sliceElementType(tt);
+        return el && el->isConst;
+      }
       return isExprConstLvalue(idx->target);
     }
-    if (!idx->target || !idx->target->inferredType) return false;
-    TypePtr tt = idx->target->inferredType->underlyingType();
     if (!tt) return false;
     if (tt->isPointer()) {
       return tt->pointerBase && tt->pointerBase->isConst;
+    }
+    if (isSliceStructType(tt)) {
+      TypePtr el = sliceElementType(tt);
+      return el && el->isConst;
+    }
+    if (tt->isArray() && tt->elementType && tt->elementType->isConst) {
+      return true;
     }
     return isExprConstLvalue(idx->target);
   }
@@ -3236,11 +3290,12 @@ void TypeChecker::checkImplicitConversion(TypePtr src, TypePtr target,
   }
 
   if (isIntegerType(s) && isFloatType(t)) {
-    long long intVal = 0;
-    if (srcExpr && extractConstIntLiteral(srcExpr, intVal)) {
-      if (t->name == "float" && (intVal > 16777216LL || intVal < -16777216LL)) {
+    unsigned long long mag = 0;
+    bool isNeg = false;
+    if (srcExpr && extractConstIntMag(srcExpr, mag, isNeg)) {
+      if (t->name == "float" && mag > 16777216ULL) {
         warning(loc, "W0302",
-                "Integer literal " + std::to_string(intVal) +
+                "Integer literal " + formatConstInt(mag, isNeg) +
                     " may lose precision when converted to 'float'",
                 "use 'double' or an explicit cast `'expr as float'`");
       }
@@ -3257,11 +3312,12 @@ void TypeChecker::checkImplicitConversion(TypePtr src, TypePtr target,
   }
 
   if (isIntegerType(s) && isIntegerType(t)) {
-    long long litVal = 0;
-    if (srcExpr && extractConstIntLiteral(srcExpr, litVal)) {
-      if (!fitsInIntegerType(litVal, t->name)) {
+    unsigned long long mag = 0;
+    bool isNeg = false;
+    if (srcExpr && extractConstIntMag(srcExpr, mag, isNeg)) {
+      if (!fitsInIntegerMag(mag, isNeg, t->name)) {
         warning(loc, "W0301",
-                "Integer literal " + std::to_string(litVal) +
+                "Integer literal " + formatConstInt(mag, isNeg) +
                     " overflows target type '" + t->toString() + "'",
                 "use an explicit cast `'expr as " + t->toString() +
                     "'` or change the target type",
@@ -4161,7 +4217,18 @@ TypePtr TypeChecker::checkExpression(ExprPtr expr, TypePtr expectedType) {
   TypePtr type = Type::makeError();
 
   if (auto intLit = std::dynamic_pointer_cast<IntegerLiteralExprAST>(expr)) {
-    type = Type::makePrimitive("int");
+    unsigned long long mag = 0;
+    if (parseIntegerLiteral(intLit->value, mag)) {
+      if (mag > 9223372036854775807ULL) {
+        type = Type::makePrimitive("ulong");
+      } else if (mag > 2147483647ULL) {
+        type = Type::makePrimitive("long");
+      } else {
+        type = Type::makePrimitive("int");
+      }
+    } else {
+      type = Type::makePrimitive("int");
+    }
   } else if (auto fltLit =
                  std::dynamic_pointer_cast<FloatLiteralExprAST>(expr)) {
     if (!fltLit->value.empty() &&
@@ -4245,6 +4312,17 @@ TypePtr TypeChecker::checkExpression(ExprPtr expr, TypePtr expectedType) {
         scopedIdent->scopeName + "::" + scopedIdent->memberName;
     Symbol* varSym = m_symbolTable.lookupVar(fullName);
     if (varSym && varSym->type) {
+      bool isVariant = false;
+      if (Symbol* enumSym = m_symbolTable.lookupType(scopedIdent->scopeName);
+          enumSym && enumSym->type && enumSym->type->isEnum()) {
+        for (const auto& enumItem : enumSym->type->enumerators) {
+          if (enumItem == scopedIdent->memberName) {
+            isVariant = true;
+            break;
+          }
+        }
+      }
+      scopedIdent->isEnumVariant = isVariant;
       type = varSym->type;
     } else {
       Symbol* enumSym = m_symbolTable.lookupType(scopedIdent->scopeName);
@@ -4257,6 +4335,7 @@ TypePtr TypeChecker::checkExpression(ExprPtr expr, TypePtr expectedType) {
           }
         }
         if (found) {
+          scopedIdent->isEnumVariant = true;
           type = enumSym->type;
         } else {
           std::string suggestion = findClosestMatch(
@@ -4465,8 +4544,7 @@ bool TypeChecker::resolveReceiverOperatorOverload(
             : nullptr;
 
     if (effReceiver && effReceiver->isPointer()) {
-      if (!param0 || !param0->isPointer() || !param0Base ||
-          !param0Base->isGenericParam()) {
+      if (!param0 || !param0->isPointer()) {
         continue;
       }
     }
@@ -5073,7 +5151,7 @@ TypePtr TypeChecker::checkUnaryExpr(std::shared_ptr<UnaryExprAST> expr) {
   } else if (expr->op == "&" && index_ast && index_ast->isOverloadedOperator &&
              index_ast->returnsElementPointer && index_ast->targetReturnType) {
     TypePtr elemT = subType;
-    if (isExprConstLvalue(index_ast->target) && elemT && !elemT->isConst) {
+    if (isExprConstLvalue(index_ast) && elemT && !elemT->isConst) {
       auto copy = std::make_shared<Type>(*elemT);
       copy->isConst = true;
       elemT = copy;
@@ -5320,7 +5398,7 @@ bool TypeChecker::deduceTemplateArgs(TypePtr paramType, TypePtr argType,
       for (size_t i = 0;
            i < effParam->typeArgs.size() && i < effArg->typeArgs.size(); ++i) {
         deduceTemplateArgs(effParam->typeArgs[i], effArg->typeArgs[i],
-                           bindings);
+                           bindings, true);
       }
     }
     return true;
@@ -7122,6 +7200,39 @@ TypePtr TypeChecker::checkStaticMethodCallExpr(
       }
       TypePtr expectedP =
           i < fixedParamCount ? fType->paramTypes[i] : nullptr;
+      if (expectedP && !bindings.empty()) {
+        expectedP = expectedP->substitute(bindings);
+      }
+      if (expectedP && smSym->funcAST && !smSym->funcAST->typeParams.empty() &&
+          containsGenericParam(expectedP)) {
+        bool leaksCalleeParam = false;
+        std::function<bool(TypePtr)> mentionsCalleeParam =
+            [&](TypePtr t) -> bool {
+          if (!t) return false;
+          if (t->kind == TypeKind::GenericParam) {
+            return std::find(smSym->funcAST->typeParams.begin(),
+                             smSym->funcAST->typeParams.end(),
+                             t->name) != smSym->funcAST->typeParams.end();
+          }
+          if (mentionsCalleeParam(t->pointerBase) ||
+              mentionsCalleeParam(t->elementType) ||
+              mentionsCalleeParam(t->keyType) ||
+              mentionsCalleeParam(t->arraySizeType) ||
+              mentionsCalleeParam(t->returnType) ||
+              mentionsCalleeParam(t->aliasTarget)) {
+            return true;
+          }
+          for (const auto& a : t->typeArgs)
+            if (mentionsCalleeParam(a)) return true;
+          for (const auto& p : t->paramTypes)
+            if (mentionsCalleeParam(p)) return true;
+          for (const auto& e : t->tupleElementTypes)
+            if (mentionsCalleeParam(e)) return true;
+          return false;
+        };
+        leaksCalleeParam = mentionsCalleeParam(expectedP);
+        if (leaksCalleeParam) expectedP = nullptr;
+      }
       TypePtr argT;
       if (isVariadic && i >= fixedParamCount && !fType->paramTypes.empty()) {
         TypePtr variadicType = fType->paramTypes.back();
@@ -8786,7 +8897,19 @@ TypePtr TypeChecker::checkAssignExpr(std::shared_ptr<AssignExprAST> expr) {
   if (auto idxTarget = std::dynamic_pointer_cast<IndexExprAST>(expr->target);
       idxTarget && idxTarget->isOverloadedOperator &&
       !idxTarget->returnsElementPointer) {
-    if (!checkModifiableLvalue(idxTarget->target, expr->loc, "modify")) {
+    TypePtr tt = (idxTarget->target && idxTarget->target->inferredType)
+                     ? idxTarget->target->inferredType->underlyingType()
+                     : nullptr;
+    if (isSliceStructType(tt)) {
+      if (isExprConstLvalue(idxTarget)) {
+        diagError(expr->loc, "E0384",
+                  "Cannot modify immutable ('const') target",
+                  "remove 'const' from the declaration or element type if mutation is intended",
+                  describeConstOrigin(idxTarget),
+                  "cannot modify const element");
+        return Type::makeError();
+      }
+    } else if (!checkModifiableLvalue(idxTarget->target, expr->loc, "modify")) {
       return Type::makeError();
     }
     ExprPtr assignValExpr = expr->value;
@@ -8814,6 +8937,7 @@ TypePtr TypeChecker::checkAssignExpr(std::shared_ptr<AssignExprAST> expr) {
                                         expr->loc, true, opRet, opCall,
                                         passByAddr, customDisabled) &&
         opCall) {
+      expr->value = assignValExpr;
       expr->isIndexAssignOperator = true;
       expr->targetMangledName = opCall->targetMangledName;
       expr->targetParamTypes = opCall->targetParamTypes;
@@ -9572,14 +9696,28 @@ TypePtr TypeChecker::checkIndexExpr(std::shared_ptr<IndexExprAST> expr) {
                                         overloadedType, overloadedCall,
                                         passByAddr, customDisabled) &&
         overloadedCall) {
+      TypePtr elem = overloadedType;
+      bool makeElemConst = false;
+      if (isSliceStructType(targetType)) {
+        TypePtr slElem = sliceElementType(targetType);
+        makeElemConst = slElem && slElem->isConst;
+      } else {
+        makeElemConst = (rawTargetType && rawTargetType->isConst) ||
+                        isExprConstLvalue(expr->target);
+      }
+      if (makeElemConst && elem && !elem->isConst) {
+        auto copy = std::make_shared<Type>(*elem);
+        copy->isConst = true;
+        elem = copy;
+      }
       expr->isOverloadedOperator = true;
       expr->returnsElementPointer = false;
       expr->targetMangledName = overloadedCall->targetMangledName;
       expr->targetParamTypes = overloadedCall->targetParamTypes;
       expr->targetReturnType = overloadedCall->targetReturnType;
       expr->targetPassByAddress = passByAddr;
-      expr->inferredType = overloadedType;
-      return overloadedType;
+      expr->inferredType = elem;
+      return elem;
     }
     if (resolveReceiverOperatorOverload("&[]", "index", expr->target,
                                         {expr->index}, expr->loc, false,
@@ -9589,9 +9727,15 @@ TypePtr TypeChecker::checkIndexExpr(std::shared_ptr<IndexExprAST> expr) {
       TypePtr ptrRet = overloadedType ? overloadedType->underlyingType() : nullptr;
       if (ptrRet && ptrRet->isPointer() && ptrRet->pointerBase) {
         TypePtr elem = ptrRet->pointerBase;
-        if (((rawTargetType && rawTargetType->isConst) ||
-             isExprConstLvalue(expr->target)) &&
-            elem && !elem->isConst) {
+        bool makeElemConst = false;
+        if (isSliceStructType(targetType)) {
+          TypePtr slElem = sliceElementType(targetType);
+          makeElemConst = slElem && slElem->isConst;
+        } else {
+          makeElemConst = (rawTargetType && rawTargetType->isConst) ||
+                          isExprConstLvalue(expr->target);
+        }
+        if (makeElemConst && elem && !elem->isConst) {
           auto copy = std::make_shared<Type>(*elem);
           copy->isConst = true;
           elem = copy;
@@ -10125,9 +10269,9 @@ UsedAttributeValue TypeChecker::extractAttributeValue(
   }
   if (auto intLit = std::dynamic_pointer_cast<IntegerLiteralExprAST>(expr)) {
     long long parsed = 0;
-    try {
-      parsed = std::stoll(intLit->value, nullptr, 0);
-    } catch (...) {
+    unsigned long long mag = 0;
+    if (parseIntegerLiteral(intLit->value, mag)) {
+      parsed = static_cast<long long>(mag);
     }
     if (effExpected && isFloatType(effExpected)) {
       val.kind = UsedAttributeValue::Kind::Float;
