@@ -18,7 +18,8 @@ or standard-library access.
 8. [Generics and variadic functions](#8-generics-and-variadic-functions)
 9. [Operators and symbols](#9-operators-and-symbols)
 10. [Standard library](#10-standard-library)
-11. [Inline Go and current limits](#11-inline-go-and-current-limits)
+11. [FFI, CGO, and inline Go](#11-ffi-cgo-and-inline-go)
+12. [Language Server (LSP)](#12-language-server-lsp)
 
 ## 1. Build and run
 
@@ -72,7 +73,7 @@ called with method syntax.
 | Glang type | Go representation |
 | --- | --- |
 | `bool` | `bool` |
-| `char` | `rune` |
+| `char` | `int8` |
 | `uchar` | `uint8` |
 | `short`, `ushort` | `int16`, `uint16` |
 | `int`, `uint` | `int32`, `uint32` |
@@ -179,10 +180,17 @@ values provide `iter()`, or are themselves iterators with `has_next()` and
 `next()`. The standard library implements iteration for strings, arrays,
 slices, lists, sets, stacks, queues, and hashmaps.
 
-`switch` can be used as a statement or expression. It supports tagged-union
-alternatives and `std::symbol` literals as cases, in addition to ordinary
-values. `defer` schedules a statement to run when the
-current function returns.
+`if` and `switch` can be used as statements or expressions. `switch` supports
+tagged-union alternatives and `std::symbol` literals as cases, in addition to
+ordinary values. `yield` returns a value from a block expression (it is not for
+async code), including `if`/`else` branches, `switch` case blocks, and
+standalone blocks:
+
+```glang
+auto x = if (true) { yield 1; } else yield 2;
+```
+
+`defer` schedules a statement to run when the current function returns.
 
 ## 6. Structs, unions, enums, and tuples
 
@@ -268,6 +276,14 @@ parameters support values such as array sizes:
 std::Array<int, 3> values = std::Array<int, 3>::new();
 ```
 
+For `auto` variables initialized from a generic static factory, the compiler
+performs lazy type inference from subsequent usage:
+
+```glang
+auto list = std::List::new();
+list.push_back(10); // infers std::List<int>
+```
+
 A parameter declared `T ... values` is a homogeneous variadic parameter and
 is represented inside the function as a slice. Call arguments are packed into
 that slice automatically. Use `std::any ... values` when the values may have
@@ -304,14 +320,11 @@ Import `std.string` to use string concatenation operators. The module defines
 both `+` as an infix operator and `+=` as an assignment operator in Glang;
 string concatenation is not a compiler-provided operator.
 
-Pipeline syntax `value |> function(args)` inserts the value as the first
-argument. User-defined literal suffixes can be implemented with
-`[[user_literal]]`.
+User-defined literal suffixes can be implemented with `[[user_literal]]`.
 
 `sizeof(Type)` returns the generated Go representation's size in bytes as
 `ulong`. It supports generic type parameters and aggregate, pointer, array,
-slice, tuple, map, and callable types; the size follows Go's target layout and
-is not a C/C++ ABI guarantee.
+slice, tuple, map, and callable types; the size follows Go's target layout.
 
 `std::symbol` is a code-generated type backed by `List<std::string>`. Its
 colon-delimited literals split on whitespace while keeping punctuation
@@ -357,7 +370,49 @@ The current source modules under `std/` are:
 `std::Ok<T>`/`std::Err`. Filesystem functions return these result values so
 errors remain explicit.
 
-## 11. Inline Go and current limits
+## 11. FFI, CGO, and inline Go
+
+Declare external Go or C functions with the `[[extern, runtime(...)]]`
+attributes.
+
+### Calling Go functions
+
+```glang
+import std.any;
+import std.string;
+
+[[extern, runtime(kind = Runtime::Golang), link_name("strconv.Atoi")]]
+(int, std::any) atoi(std::string s);
+
+[[extern, runtime(kind = Runtime::Golang), link_name("strings.Cut")]]
+(std::string, std::string, bool) cut(std::string s, std::string sep);
+```
+
+Multi-return Go functions declared with a tuple return type are automatically
+wrapped and returned as a Glang tuple (accessed with `.0`, `.1`, ...).
+
+### Calling C functions via CGO
+
+```glang
+import std.string;
+
+[[extern, runtime(
+  kind = Runtime::CGO,
+  header = "stdlib.h",
+  cflags = "-O2",
+  cppflags = "-D_GNU_SOURCE",
+  pkg_config = "zlib",
+  ldflags = "-lm"
+), link_name("puts")]]
+int c_puts(std::string msg);
+```
+
+`cflags`, `cppflags`, `pkg_config`, and `ldflags` emit the matching `#cgo`
+directives in the generated Go preamble. Any `std::string` arguments marshaled
+via `C.CString(...)` are automatically freed after the call using
+`defer C.free(unsafe.Pointer(...))`.
+
+### Inline Go
 
 Import `std.low` for Go source that cannot yet be expressed in Glang:
 
@@ -375,8 +430,11 @@ The source argument must be a string literal and is copied into generated Go.
 specified Glang result type. Inline source is not checked by the Glang
 typechecker, so errors are reported by Go.
 
-The Go backend does not provide native C/C++ ABI interoperability. A small
-number of compiler hooks remain for core runtime operations, including slice
-append/access, equality, hashmap support, and panic/exit; ordinary library
-functions are implemented in Glang wherever practical. Filesystem wrappers use
-inline Go around Go's `os` and `filepath` APIs.
+## 12. Language Server (LSP)
+
+`glang-lsp-server` supports diagnostics, hover documentation, completions
+(imports, member fields, UFCS methods, `::` scope members, free functions),
+signature help, go to definition, go to type definition, find references,
+rename, document highlights, folding ranges, document formatting, quick-fix
+code actions, semantic tokens, inlay hints, document symbols, and workspace
+symbol search with background indexing of unopened `.g` files.
