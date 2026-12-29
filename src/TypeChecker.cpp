@@ -1162,6 +1162,428 @@ static bool isDeferredGenericArgMatch(TypePtr argType, TypePtr paramType) {
   return !containsGenericParam(paramType);
 }
 
+static TypePtr unwrapCallablePointer(TypePtr type) {
+  if (!type) return nullptr;
+  TypePtr eff = type->underlyingType();
+  if (!eff) eff = type;
+  if (eff->isPointer() && eff->pointerBase &&
+      (eff->pointerBase->isFunction() || eff->pointerBase->isClosure())) {
+    TypePtr unwrapped = eff->pointerBase->underlyingType();
+    return unwrapped ? unwrapped : eff->pointerBase;
+  }
+  return eff;
+}
+
+static bool isOverloadParamStructurallyCompatible(TypePtr rawParam,
+                                                  TypePtr argType) {
+  if (!rawParam || !argType) return true;
+  if (rawParam->kind == TypeKind::Unknown || rawParam->kind == TypeKind::Error ||
+      argType->kind == TypeKind::Unknown || argType->kind == TypeKind::Error) {
+    return true;
+  }
+
+  TypePtr effParam = rawParam->underlyingType();
+  TypePtr effArg = argType->underlyingType();
+  if (!effParam) effParam = rawParam;
+  if (!effArg) effArg = argType;
+
+  if (effParam->isGenericParam() || effArg->isGenericParam()) return true;
+  if (isStdAnyType(effParam) || effArg->isNull()) return true;
+
+  effParam = unwrapCallablePointer(effParam);
+  effArg = unwrapCallablePointer(effArg);
+
+  if (effParam->isPointer() && effArg->isPointer()) {
+    return isOverloadParamStructurallyCompatible(effParam->pointerBase,
+                                                 effArg->pointerBase);
+  }
+  if (effParam->isPointer() && !effArg->isPointer()) {
+    return isOverloadParamStructurallyCompatible(effParam->pointerBase, effArg);
+  }
+  if (!effParam->isPointer() && effArg->isPointer()) {
+    return isOverloadParamStructurallyCompatible(effParam, effArg->pointerBase);
+  }
+
+  if ((effParam->isArray() || isSliceStructType(effParam)) &&
+      (effArg->isArray() || isSliceStructType(effArg))) {
+    TypePtr pElem =
+        effParam->isArray() ? effParam->elementType : sliceElementType(effParam);
+    TypePtr aElem =
+        effArg->isArray() ? effArg->elementType : sliceElementType(effArg);
+    if (pElem && aElem) {
+      return isOverloadParamStructurallyCompatible(pElem, aElem);
+    }
+    return true;
+  }
+
+  if ((effParam->isStruct() || effParam->isUnion()) &&
+      (effArg->isStruct() || effArg->isUnion())) {
+    if (effParam->name == effArg->name) {
+      if (effParam->typeArgs.size() != effArg->typeArgs.size()) return false;
+      for (size_t i = 0; i < effParam->typeArgs.size(); ++i) {
+        if (!isOverloadParamStructurallyCompatible(effParam->typeArgs[i],
+                                                   effArg->typeArgs[i])) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (effParam->isUnion() && !containsGenericParam(effParam)) {
+      for (const auto& variant : effParam->unionVariants) {
+        if (variant && variant->equals(effArg, false)) return true;
+      }
+    }
+    return false;
+  }
+
+  if (effParam->isStruct() || effParam->isUnion()) {
+    if (effParam->isUnion() && !containsGenericParam(effParam)) {
+      for (const auto& variant : effParam->unionVariants) {
+        if (variant && variant->equals(effArg, false)) return true;
+      }
+    }
+    return false;
+  }
+
+  if (effParam->isHashMap()) {
+    if (!effArg->isHashMap()) return false;
+    return isOverloadParamStructurallyCompatible(effParam->keyType,
+                                                 effArg->keyType) &&
+           isOverloadParamStructurallyCompatible(effParam->elementType,
+                                                 effArg->elementType);
+  }
+
+  if (effParam->isTuple() && effArg->isTuple()) {
+    if (effParam->tupleElementTypes.size() !=
+        effArg->tupleElementTypes.size()) {
+      return false;
+    }
+    for (size_t i = 0; i < effParam->tupleElementTypes.size(); ++i) {
+      if (!isOverloadParamStructurallyCompatible(
+              effParam->tupleElementTypes[i], effArg->tupleElementTypes[i])) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (effParam->isTuple() != effArg->isTuple()) {
+    return false;
+  }
+
+  if ((effParam->isFunction() || effParam->isClosure()) &&
+      (effArg->isFunction() || effArg->isClosure())) {
+    if (effParam->isVariadic != effArg->isVariadic) return false;
+    if (effParam->paramTypes.size() != effArg->paramTypes.size()) return false;
+    for (size_t i = 0; i < effParam->paramTypes.size(); ++i) {
+      if (!isOverloadParamStructurallyCompatible(effParam->paramTypes[i],
+                                                 effArg->paramTypes[i])) {
+        return false;
+      }
+    }
+    if (effParam->returnType && effArg->returnType) {
+      return isOverloadParamStructurallyCompatible(effParam->returnType,
+                                                   effArg->returnType);
+    }
+    return true;
+  }
+  if ((effParam->isFunction() || effParam->isClosure()) !=
+      (effArg->isFunction() || effArg->isClosure())) {
+    return false;
+  }
+
+  return true;
+}
+
+struct GenericOverloadRank {
+  int matchScore = -1;
+  int isNonGeneric = 0;
+  int structureNodes = 0;
+  int concreteNodes = 0;
+  int repeatedParams = 0;
+  int constMatchScore = 0;
+  int negTypeParamCount = 0;
+
+  bool isBetterThan(const GenericOverloadRank& other) const {
+    if (matchScore != other.matchScore) return matchScore > other.matchScore;
+    if (isNonGeneric != other.isNonGeneric) {
+      return isNonGeneric > other.isNonGeneric;
+    }
+    if (structureNodes != other.structureNodes) {
+      return structureNodes > other.structureNodes;
+    }
+    if (concreteNodes != other.concreteNodes) {
+      return concreteNodes > other.concreteNodes;
+    }
+    if (repeatedParams != other.repeatedParams) {
+      return repeatedParams > other.repeatedParams;
+    }
+    if (constMatchScore != other.constMatchScore) {
+      return constMatchScore > other.constMatchScore;
+    }
+    return negTypeParamCount > other.negTypeParamCount;
+  }
+};
+
+static void accumulatePatternSpecificity(
+    TypePtr rawParam, TypePtr argType,
+    const std::vector<std::string>& typeParams,
+    std::set<std::string>& seenTypeParams, GenericOverloadRank& rank) {
+  if (!rawParam) return;
+  TypePtr p = rawParam->underlyingType();
+  if (!p) p = rawParam;
+  TypePtr a = argType ? argType->underlyingType() : nullptr;
+  if (!a) a = argType;
+
+  p = unwrapCallablePointer(p);
+  if (a) a = unwrapCallablePointer(a);
+
+  if (p->isGenericParam()) {
+    if (std::find(typeParams.begin(), typeParams.end(), p->name) !=
+        typeParams.end()) {
+      if (!seenTypeParams.insert(p->name).second) {
+        rank.repeatedParams += 1;
+      }
+    }
+    return;
+  }
+
+  if (p->kind == TypeKind::Primitive || p->kind == TypeKind::Enum ||
+      p->kind == TypeKind::ConstValue || p->kind == TypeKind::Null) {
+    rank.concreteNodes += 1;
+    return;
+  }
+
+  if (p->isPointer()) {
+    rank.structureNodes += 1;
+    if (a && a->isPointer() && p->pointerBase && a->pointerBase) {
+      if (p->pointerBase->isConst == a->pointerBase->isConst) {
+        rank.constMatchScore += 1;
+      }
+      accumulatePatternSpecificity(p->pointerBase, a->pointerBase, typeParams,
+                                   seenTypeParams, rank);
+    } else if (p->pointerBase) {
+      accumulatePatternSpecificity(p->pointerBase, a, typeParams,
+                                   seenTypeParams, rank);
+    }
+    return;
+  }
+
+  if (p->isArray()) {
+    rank.structureNodes += 1;
+    if (p->arraySizeType) {
+      TypePtr aSize = (a && a->isArray()) ? a->arraySizeType : nullptr;
+      accumulatePatternSpecificity(p->arraySizeType, aSize, typeParams,
+                                   seenTypeParams, rank);
+    } else {
+      rank.concreteNodes += 1;
+    }
+    TypePtr aElem = nullptr;
+    if (a && a->isArray()) {
+      aElem = a->elementType;
+    } else if (a && isSliceStructType(a)) {
+      aElem = sliceElementType(a);
+    }
+    accumulatePatternSpecificity(p->elementType, aElem, typeParams,
+                                 seenTypeParams, rank);
+    return;
+  }
+
+  if (p->isHashMap()) {
+    rank.structureNodes += 1;
+    accumulatePatternSpecificity(p->keyType, (a && a->isHashMap()) ? a->keyType : nullptr,
+                                 typeParams, seenTypeParams, rank);
+    accumulatePatternSpecificity(p->elementType, (a && a->isHashMap()) ? a->elementType : nullptr,
+                                 typeParams, seenTypeParams, rank);
+    return;
+  }
+
+  if (p->isStruct() || p->isUnion()) {
+    rank.structureNodes += 1;
+    rank.concreteNodes += 1;
+    const bool sameName =
+        a && (a->isStruct() || a->isUnion()) && a->name == p->name;
+    for (size_t i = 0; i < p->typeArgs.size(); ++i) {
+      TypePtr aChild =
+          (sameName && i < a->typeArgs.size()) ? a->typeArgs[i] : nullptr;
+      accumulatePatternSpecificity(p->typeArgs[i], aChild, typeParams,
+                                   seenTypeParams, rank);
+    }
+    return;
+  }
+
+  if (p->isFunction() || p->isClosure()) {
+    rank.structureNodes += 1;
+    const bool sameCallable = a && (a->isFunction() || a->isClosure());
+    for (size_t i = 0; i < p->paramTypes.size(); ++i) {
+      TypePtr aChild =
+          (sameCallable && i < a->paramTypes.size()) ? a->paramTypes[i] : nullptr;
+      accumulatePatternSpecificity(p->paramTypes[i], aChild, typeParams,
+                                   seenTypeParams, rank);
+    }
+    if (p->returnType) {
+      accumulatePatternSpecificity(p->returnType,
+                                   sameCallable ? a->returnType : nullptr,
+                                   typeParams, seenTypeParams, rank);
+    }
+    return;
+  }
+
+  if (p->isTuple()) {
+    rank.structureNodes += 1;
+    const bool sameTuple = a && a->isTuple();
+    for (size_t i = 0; i < p->tupleElementTypes.size(); ++i) {
+      TypePtr aChild = (sameTuple && i < a->tupleElementTypes.size())
+                           ? a->tupleElementTypes[i]
+                           : nullptr;
+      accumulatePatternSpecificity(p->tupleElementTypes[i], aChild, typeParams,
+                                   seenTypeParams, rank);
+    }
+    return;
+  }
+}
+
+static GenericOverloadRank computeGenericOverloadRank(
+    Symbol* fnSym, const std::vector<TypePtr>& rawParams,
+    const std::vector<TypePtr>& argTypes, int matchScore) {
+  GenericOverloadRank rank;
+  rank.matchScore = matchScore;
+  const bool hasTypeParams =
+      fnSym && fnSym->funcAST && !fnSym->funcAST->typeParams.empty();
+  rank.isNonGeneric = hasTypeParams ? 0 : 1;
+  if (hasTypeParams) {
+    const auto& typeParams = fnSym->funcAST->typeParams;
+    rank.negTypeParamCount = -static_cast<int>(typeParams.size());
+    std::set<std::string> seenTypeParams;
+    for (size_t i = 0; i < rawParams.size(); ++i) {
+      TypePtr argT = i < argTypes.size() ? argTypes[i] : nullptr;
+      accumulatePatternSpecificity(rawParams[i], argT, typeParams,
+                                   seenTypeParams, rank);
+    }
+  }
+  return rank;
+}
+
+static bool isOverloadedFunctionIdent(ExprPtr expr, SymbolTable& symTable) {
+  auto ident = std::dynamic_pointer_cast<IdentifierExprAST>(expr);
+  if (!ident) return false;
+  if (Symbol* localVar = symTable.lookupVar(ident->name);
+      localVar && !localVar->isFunction && !localVar->isType) {
+    return false;
+  }
+  return symTable.lookupFunctions(ident->name).size() > 1;
+}
+
+static Symbol* matchOverloadedFunctionIdent(
+    const std::shared_ptr<IdentifierExprAST>& ident, TypePtr expectedParamType,
+    SymbolTable& symTable,
+    const std::function<bool(TypePtr, TypePtr,
+                             std::map<std::string, TypePtr>&, bool)>& deduceFn,
+    std::map<std::string, TypePtr>& bindings) {
+  if (!ident || !expectedParamType) return nullptr;
+  TypePtr effExpected = unwrapCallablePointer(expectedParamType);
+  if (!effExpected || (!effExpected->isFunction() && !effExpected->isClosure())) {
+    return nullptr;
+  }
+
+  auto cands = symTable.lookupFunctions(ident->name);
+  Symbol* bestCand = nullptr;
+  int bestScore = -1;
+  std::map<std::string, TypePtr> bestBindings;
+
+  for (Symbol* cand : cands) {
+    if (!cand || !cand->type || !cand->type->isFunction()) continue;
+    if (cand->funcAST && !cand->funcAST->typeParams.empty()) continue;
+    auto cType = cand->type;
+    if (cType->isVariadic != effExpected->isVariadic) continue;
+    if (cType->paramTypes.size() != effExpected->paramTypes.size()) continue;
+
+    std::map<std::string, TypePtr> probeBindings = bindings;
+    bool ok = true;
+    int score = 0;
+
+    for (size_t i = 0; i < cType->paramTypes.size(); ++i) {
+      TypePtr expArg = effExpected->paramTypes[i]
+                           ? effExpected->paramTypes[i]->substitute(probeBindings)
+                           : nullptr;
+      TypePtr candArg = cType->paramTypes[i];
+      if (!expArg || !candArg) {
+        ok = false;
+        break;
+      }
+      if (containsGenericParam(expArg)) {
+        if (!deduceFn(expArg, candArg, probeBindings, false)) {
+          ok = false;
+          break;
+        }
+        expArg = effExpected->paramTypes[i]->substitute(probeBindings);
+      }
+      if (!candArg->equals(expArg, false)) {
+        ok = false;
+        break;
+      }
+      score += 2;
+    }
+
+    if (ok && effExpected->returnType && cType->returnType) {
+      TypePtr expRet = effExpected->returnType->substitute(probeBindings);
+      if (containsGenericParam(expRet)) {
+        if (!deduceFn(expRet, cType->returnType, probeBindings, false)) {
+          ok = false;
+        } else {
+          expRet = effExpected->returnType->substitute(probeBindings);
+        }
+      }
+      if (ok && !cType->returnType->equals(expRet, false)) {
+        ok = false;
+      } else if (ok) {
+        score += 1;
+      }
+    }
+
+    if (ok && score > bestScore) {
+      bestScore = score;
+      bestCand = cand;
+      bestBindings = std::move(probeBindings);
+    }
+  }
+
+  if (bestCand) {
+    bindings = std::move(bestBindings);
+  }
+  return bestCand;
+}
+
+static Symbol* pickBestMismatchCandidate(const std::vector<Symbol*>& funcs,
+                                         const std::vector<TypePtr>& argTypes) {
+  if (funcs.empty()) return nullptr;
+  Symbol* best = funcs[0];
+  int bestScore = -1;
+  for (Symbol* sym : funcs) {
+    if (!sym || !sym->type || !sym->type->isFunction()) continue;
+    const auto& params = sym->type->paramTypes;
+    const bool isVariadic =
+        sym->funcAST && !sym->funcAST->parameters.empty() &&
+        sym->funcAST->parameters.back().isVariadic;
+    const size_t fixedCount =
+        isVariadic && !params.empty() ? params.size() - 1 : params.size();
+    const bool arityOk = isVariadic ? (argTypes.size() >= fixedCount)
+                                    : (argTypes.size() == params.size());
+    int score = arityOk ? 100 : 0;
+    const size_t checkCount = std::min(argTypes.size(), params.size());
+    for (size_t i = 0; i < checkCount; ++i) {
+      if (argTypes[i] &&
+          isOverloadParamStructurallyCompatible(params[i], argTypes[i])) {
+        score += (i == 0) ? 10 : 4;
+      }
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      best = sym;
+    }
+  }
+  return best;
+}
+
 static IdentifierExprAST* getRootIdentifier(ExprPtr expr) {
   if (auto ident = std::dynamic_pointer_cast<IdentifierExprAST>(expr)) {
     return ident.get();
@@ -4516,7 +4938,7 @@ bool TypeChecker::resolveReceiverOperatorOverload(
   std::map<std::string, TypePtr> bestBindings;
   std::vector<ExprPtr> bestFullArgs;
   bool bestPassByAddress = false;
-  int maxScore = -1;
+  GenericOverloadRank bestRank;
 
   auto buildAddrArg0 = [&]() -> ExprPtr {
     auto addrOf =
@@ -4607,14 +5029,22 @@ bool TypeChecker::resolveReceiverOperatorOverload(
                      : 1;
       }
 
-      if (match && score > maxScore) {
-        maxScore = score;
-        bestFn = fnSym;
-        bestBindings = std::move(bindings);
-        bestPassByAddress = useAddr;
-        bestFullArgs.clear();
-        bestFullArgs.push_back(arg0);
-        for (const auto& a : trailingArgs) bestFullArgs.push_back(a);
+      if (match) {
+        std::vector<TypePtr> opArgTypes;
+        opArgTypes.reserve(1 + trailingTypes.size());
+        opArgTypes.push_back(arg0Type);
+        for (const auto& tt : trailingTypes) opArgTypes.push_back(tt);
+        GenericOverloadRank rank = computeGenericOverloadRank(
+            fnSym, fType->paramTypes, opArgTypes, score);
+        if (!bestFn || rank.isBetterThan(bestRank)) {
+          bestRank = rank;
+          bestFn = fnSym;
+          bestBindings = std::move(bindings);
+          bestPassByAddress = useAddr;
+          bestFullArgs.clear();
+          bestFullArgs.push_back(arg0);
+          for (const auto& a : trailingArgs) bestFullArgs.push_back(a);
+        }
       }
     }
   }
@@ -5400,17 +5830,19 @@ bool TypeChecker::deduceTemplateArgs(TypePtr paramType, TypePtr argType,
         deduceTemplateArgs(effParam->typeArgs[i], effArg->typeArgs[i],
                            bindings, true);
       }
+      return true;
     }
-    return true;
+    return false;
   }
 
   if ((effParam->isFunction() || effParam->isClosure()) &&
       (effArg->isFunction() || effArg->isClosure())) {
-    if (effParam->paramTypes.size() == effArg->paramTypes.size()) {
-      for (size_t i = 0; i < effParam->paramTypes.size(); ++i) {
-        deduceTemplateArgs(effParam->paramTypes[i], effArg->paramTypes[i],
-                           bindings);
-      }
+    if (effParam->paramTypes.size() != effArg->paramTypes.size()) {
+      return false;
+    }
+    for (size_t i = 0; i < effParam->paramTypes.size(); ++i) {
+      deduceTemplateArgs(effParam->paramTypes[i], effArg->paramTypes[i],
+                         bindings);
     }
     if (effParam->returnType && effArg->returnType) {
       deduceTemplateArgs(effParam->returnType, effArg->returnType, bindings);
@@ -5511,7 +5943,11 @@ TypeChecker::FunctionOverloadMatch TypeChecker::findBestDirectFunctionOverload(
     std::shared_ptr<CallExprAST> expr, const std::vector<Symbol*>& funcs,
     TypePtr expectedReturnType) {
   FunctionOverloadMatch result;
-  int maxScore = -1;
+  GenericOverloadRank bestRank;
+  auto deduceFn = [this](TypePtr p, TypePtr a,
+                         std::map<std::string, TypePtr>& b, bool pc) {
+    return deduceTemplateArgs(p, a, b, pc);
+  };
 
   for (Symbol* fnSym : funcs) {
     if (!fnSym->type || !fnSym->type->isFunction()) continue;
@@ -5533,7 +5969,9 @@ TypeChecker::FunctionOverloadMatch TypeChecker::findBestDirectFunctionOverload(
 
     std::vector<TypePtr> argTypes;
     bool variadicArgumentsValid = true;
+    bool structuralMismatch = false;
     std::vector<size_t> deferredClosures;
+    std::vector<size_t> deferredOverloadedIdents;
 
     if (isVariadic && !fType->paramTypes.empty() &&
         fType->paramTypes.back() &&
@@ -5548,12 +5986,28 @@ TypeChecker::FunctionOverloadMatch TypeChecker::findBestDirectFunctionOverload(
           deferredClosures.push_back(i);
           continue;
         }
+        if (isOverloadedFunctionIdent(expr->arguments[i], m_symbolTable)) {
+          argTypes.push_back(nullptr);
+          deferredOverloadedIdents.push_back(i);
+          continue;
+        }
         TypePtr argT = checkExpression(expr->arguments[i]);
         argTypes.push_back(argT);
-        if (fnSym->funcAST && i < fType->paramTypes.size()) {
-          deduceTemplateArgs(fType->paramTypes[i], argT, bindings);
+        if (i < fType->paramTypes.size()) {
+          const bool isLiteralContainer =
+              std::dynamic_pointer_cast<ArrayLiteralExprAST>(expr->arguments[i]) != nullptr ||
+              std::dynamic_pointer_cast<MapLiteralExprAST>(expr->arguments[i]) != nullptr;
+          if (!isLiteralContainer &&
+              !isOverloadParamStructurallyCompatible(fType->paramTypes[i], argT)) {
+            structuralMismatch = true;
+            break;
+          }
+          if (fnSym->funcAST) {
+            deduceTemplateArgs(fType->paramTypes[i], argT, bindings);
+          }
         }
       }
+      if (structuralMismatch) continue;
 
       TypePtr expectedType = fType->paramTypes.back();
       TypePtr targetType = expectedType->isArray()
@@ -5609,18 +6063,63 @@ TypeChecker::FunctionOverloadMatch TypeChecker::findBestDirectFunctionOverload(
           deferredClosures.push_back(i);
           continue;
         }
+        if (isOverloadedFunctionIdent(expr->arguments[i], m_symbolTable)) {
+          deferredOverloadedIdents.push_back(i);
+          continue;
+        }
         TypePtr argT = checkExpression(expr->arguments[i]);
         argTypes[i] = argT;
-        if (fnSym->funcAST && i < fType->paramTypes.size()) {
-          deduceTemplateArgs(fType->paramTypes[i], argT, bindings);
+        if (i < fType->paramTypes.size()) {
+          const bool isLiteralContainer =
+              std::dynamic_pointer_cast<ArrayLiteralExprAST>(expr->arguments[i]) != nullptr ||
+              std::dynamic_pointer_cast<MapLiteralExprAST>(expr->arguments[i]) != nullptr;
+          if (!isLiteralContainer &&
+              !isOverloadParamStructurallyCompatible(fType->paramTypes[i], argT)) {
+            structuralMismatch = true;
+            break;
+          }
+          if (fnSym->funcAST) {
+            deduceTemplateArgs(fType->paramTypes[i], argT, bindings);
+          }
         }
       }
+      if (structuralMismatch) continue;
     }
 
     if (!deduceTemplateArgsFromExpectedReturn(
             fnSym->funcAST, fType->returnType, expectedReturnType, bindings)) {
       continue;
     }
+
+    bool overloadedIdentFailed = false;
+    for (size_t i : deferredOverloadedIdents) {
+      auto identArg =
+          std::dynamic_pointer_cast<IdentifierExprAST>(expr->arguments[i]);
+      TypePtr expectedP =
+          (i < fType->paramTypes.size() && fType->paramTypes[i])
+              ? fType->paramTypes[i]->substitute(bindings)
+              : nullptr;
+      Symbol* matchedIdent = matchOverloadedFunctionIdent(
+          identArg, expectedP, m_symbolTable, deduceFn, bindings);
+      if (matchedIdent && matchedIdent->type) {
+        argTypes[i] = matchedIdent->type;
+      } else {
+        // Fallback: probe default resolution so non-callable/exact cases behave
+        // consistently with prior behavior.
+        TypePtr argT = checkExpression(expr->arguments[i]);
+        argTypes[i] = argT;
+        if (i < fType->paramTypes.size()) {
+          if (!isOverloadParamStructurallyCompatible(fType->paramTypes[i], argT)) {
+            overloadedIdentFailed = true;
+            break;
+          }
+          if (fnSym->funcAST) {
+            deduceTemplateArgs(fType->paramTypes[i], argT, bindings);
+          }
+        }
+      }
+    }
+    if (overloadedIdentFailed) continue;
 
     bool closureProbeFailed = false;
     if (!deferredClosures.empty()) {
@@ -5657,6 +6156,8 @@ TypeChecker::FunctionOverloadMatch TypeChecker::findBestDirectFunctionOverload(
 
     bool match = variadicArgumentsValid;
     int score = 0;
+    std::vector<TypePtr> rawParams;
+    rawParams.reserve(argTypes.size());
     for (size_t i = 0; i < argTypes.size(); ++i) {
       TypePtr expectedP = nullptr;
       if (isVariadic && i >= fixedArgCount &&
@@ -5667,6 +6168,7 @@ TypeChecker::FunctionOverloadMatch TypeChecker::findBestDirectFunctionOverload(
       } else if (i < fType->paramTypes.size()) {
         expectedP = fType->paramTypes[i];
       }
+      rawParams.push_back(expectedP);
       TypePtr subExpectedP = expectedP ? expectedP->substitute(bindings) : nullptr;
       const bool arrayLitToContainer =
           i < expr->arguments.size() &&
@@ -5691,10 +6193,14 @@ TypeChecker::FunctionOverloadMatch TypeChecker::findBestDirectFunctionOverload(
                    : 1;
     }
 
-    if (match && score > maxScore) {
-      maxScore = score;
-      result.function = fnSym;
-      result.bindings = bindings;
+    if (match) {
+      GenericOverloadRank rank =
+          computeGenericOverloadRank(fnSym, rawParams, argTypes, score);
+      if (!result.function || rank.isBetterThan(bestRank)) {
+        bestRank = rank;
+        result.function = fnSym;
+        result.bindings = bindings;
+      }
     }
   }
 
@@ -5754,7 +6260,11 @@ TypeChecker::UfcsOverloadMatch TypeChecker::findBestUfcsFunctionOverload(
     std::shared_ptr<MemberAccessExprAST> memAccess,
     TypePtr expectedReturnType) {
   UfcsOverloadMatch result;
-  int maxScore = -1;
+  GenericOverloadRank bestRank;
+  auto deduceFn = [this](TypePtr p, TypePtr a,
+                         std::map<std::string, TypePtr>& b, bool pc) {
+    return deduceTemplateArgs(p, a, b, pc);
+  };
 
   for (Symbol* fnSym : funcs) {
     if (!fnSym->type || !fnSym->type->isFunction()) continue;
@@ -5779,6 +6289,7 @@ TypeChecker::UfcsOverloadMatch TypeChecker::findBestUfcsFunctionOverload(
         collectExplicitTemplateBindings(expr, fnSym->funcAST);
 
     bool match = true;
+    bool structuralMismatch = false;
     int score = 0;
     // Prefer overloads whose receiver is passed through unchanged over ones
     // that require an implicit address-of or dereference. Without this bonus a
@@ -5789,15 +6300,30 @@ TypeChecker::UfcsOverloadMatch TypeChecker::findBestUfcsFunctionOverload(
         !fullArgs.empty() && fullArgs.front().get() == memAccess->object.get();
     std::vector<TypePtr> argTypes(fullArgs.size(), nullptr);
     std::vector<size_t> deferredClosures;
+    std::vector<size_t> deferredOverloadedIdents;
     for (size_t i = 0; i < fullArgs.size(); ++i) {
       if (isClosureNeedingInference(fullArgs[i])) {
         deferredClosures.push_back(i);
         continue;
       }
+      if (i > 0 && isOverloadedFunctionIdent(fullArgs[i], m_symbolTable)) {
+        deferredOverloadedIdents.push_back(i);
+        continue;
+      }
       TypePtr argT = checkExpression(fullArgs[i]);
       argTypes[i] = argT;
-      if (fnSym->funcAST && i < fixedArgCount) {
-        deduceTemplateArgs(fType->paramTypes[i], argT, bindings);
+      if (i < fixedArgCount) {
+        const bool isLiteralContainer =
+            std::dynamic_pointer_cast<ArrayLiteralExprAST>(fullArgs[i]) != nullptr ||
+            std::dynamic_pointer_cast<MapLiteralExprAST>(fullArgs[i]) != nullptr;
+        if (!isLiteralContainer &&
+            !isOverloadParamStructurallyCompatible(fType->paramTypes[i], argT)) {
+          structuralMismatch = true;
+          break;
+        }
+        if (fnSym->funcAST) {
+          deduceTemplateArgs(fType->paramTypes[i], argT, bindings);
+        }
       } else if (isVariadic && i >= fixedArgCount &&
                  !fType->paramTypes.empty()) {
         TypePtr variadicType = fType->paramTypes.back();
@@ -5817,11 +6343,40 @@ TypeChecker::UfcsOverloadMatch TypeChecker::findBestUfcsFunctionOverload(
         deduceTemplateArgs(elementType, actualElem, bindings);
       }
     }
+    if (structuralMismatch) continue;
 
     if (!deduceTemplateArgsFromExpectedReturn(
             fnSym->funcAST, fType->returnType, expectedReturnType, bindings)) {
       continue;
     }
+
+    bool overloadedIdentFailed = false;
+    for (size_t i : deferredOverloadedIdents) {
+      auto identArg =
+          std::dynamic_pointer_cast<IdentifierExprAST>(fullArgs[i]);
+      TypePtr expectedP =
+          (i < fixedArgCount && fType->paramTypes[i])
+              ? fType->paramTypes[i]->substitute(bindings)
+              : nullptr;
+      Symbol* matchedIdent = matchOverloadedFunctionIdent(
+          identArg, expectedP, m_symbolTable, deduceFn, bindings);
+      if (matchedIdent && matchedIdent->type) {
+        argTypes[i] = matchedIdent->type;
+      } else {
+        TypePtr argT = checkExpression(fullArgs[i]);
+        argTypes[i] = argT;
+        if (i < fixedArgCount) {
+          if (!isOverloadParamStructurallyCompatible(fType->paramTypes[i], argT)) {
+            overloadedIdentFailed = true;
+            break;
+          }
+          if (fnSym->funcAST) {
+            deduceTemplateArgs(fType->paramTypes[i], argT, bindings);
+          }
+        }
+      }
+    }
+    if (overloadedIdentFailed) continue;
 
     bool closureProbeFailed = false;
     if (!deferredClosures.empty()) {
@@ -5856,16 +6411,27 @@ TypeChecker::UfcsOverloadMatch TypeChecker::findBestUfcsFunctionOverload(
 
     if (hasUnboundTemplateParams(fnSym->funcAST, bindings)) continue;
 
+    std::vector<TypePtr> rawParams;
+    rawParams.reserve(argTypes.size());
     for (size_t i = 0; i < argTypes.size(); ++i) {
-      TypePtr expectedP =
-          (i < fixedArgCount && fType->paramTypes[i])
-              ? fType->paramTypes[i]->substitute(bindings)
-              : nullptr;
+      TypePtr rawP = (i < fixedArgCount && fType->paramTypes[i])
+                         ? fType->paramTypes[i]
+                         : nullptr;
+      TypePtr expectedP = rawP ? rawP->substitute(bindings) : nullptr;
       if (isVariadic && i >= fixedArgCount && !fType->paramTypes.empty()) {
-        TypePtr variadicType = fType->paramTypes.back()->substitute(bindings);
+        TypePtr variadicRaw = fType->paramTypes.back();
+        TypePtr variadicType = variadicRaw->substitute(bindings);
         const bool passedArray =
             i + 1 == argTypes.size() && argTypes[i] &&
             (argTypes[i]->isArray() || isSliceStructType(argTypes[i]));
+        rawP =
+            passedArray
+                ? variadicRaw
+                : (variadicRaw && variadicRaw->isArray()
+                       ? variadicRaw->elementType
+                       : (variadicRaw && isSliceStructType(variadicRaw)
+                              ? sliceElementType(variadicRaw)
+                              : variadicRaw));
         expectedP =
             passedArray
                 ? variadicType
@@ -5875,6 +6441,7 @@ TypeChecker::UfcsOverloadMatch TypeChecker::findBestUfcsFunctionOverload(
                               ? sliceElementType(variadicType)
                               : variadicType));
       }
+      rawParams.push_back(rawP);
       TypePtr subExpectedP = expectedP ? expectedP->substitute(bindings) : nullptr;
       const size_t rawCallIdx = fullArgs.size() - expr->arguments.size() <= i
                                     ? i - (fullArgs.size() - expr->arguments.size())
@@ -5904,11 +6471,15 @@ TypeChecker::UfcsOverloadMatch TypeChecker::findBestUfcsFunctionOverload(
 
     if (match && directReceiver) score += 1;
 
-    if (match && score > maxScore) {
-      maxScore = score;
-      result.function = fnSym;
-      result.bindings = bindings;
-      result.fullArguments = fullArgs;
+    if (match) {
+      GenericOverloadRank rank =
+          computeGenericOverloadRank(fnSym, rawParams, argTypes, score);
+      if (!result.function || rank.isBetterThan(bestRank)) {
+        bestRank = rank;
+        result.function = fnSym;
+        result.bindings = bindings;
+        result.fullArguments = fullArgs;
+      }
     }
   }
 
@@ -6194,6 +6765,10 @@ TypePtr TypeChecker::applyMatchedFunctionCall(
       if (std::dynamic_pointer_cast<ClosureExprAST>(expr->arguments[i])) {
         resetExprInferredTypes(expr->arguments[i]);
         checkExpression(expr->arguments[i], expectedParamType);
+      } else if (expectedParamType &&
+                 isOverloadedFunctionIdent(expr->arguments[i], m_symbolTable)) {
+        resetExprInferredTypes(expr->arguments[i]);
+        checkExpression(expr->arguments[i], expectedParamType);
       }
       inferGenericStructFromExpected(expr->arguments[i], expectedParamType,
                                      expr->loc);
@@ -6289,6 +6864,10 @@ TypePtr TypeChecker::finalizeUfcsMatchedCall(
         tryRewriteArrayLiteralToContainer(expr->arguments[i], expectedParamType);
       }
       if (std::dynamic_pointer_cast<ClosureExprAST>(expr->arguments[i])) {
+        resetExprInferredTypes(expr->arguments[i]);
+        checkExpression(expr->arguments[i], expectedParamType);
+      } else if (expectedParamType &&
+                 isOverloadedFunctionIdent(expr->arguments[i], m_symbolTable)) {
         resetExprInferredTypes(expr->arguments[i]);
         checkExpression(expr->arguments[i], expectedParamType);
       }
@@ -6434,7 +7013,20 @@ void TypeChecker::reportUfcsCallMismatchErrors(
     std::shared_ptr<CallExprAST> expr,
     std::shared_ptr<MemberAccessExprAST> memAccess,
     const std::vector<Symbol*>& funcs) {
-  Symbol* fnSym = funcs.empty() ? nullptr : funcs[0];
+  TypePtr probedObjType =
+      memAccess->object ? checkExpression(memAccess->object) : nullptr;
+  std::vector<TypePtr> probedArgs;
+  probedArgs.reserve(1 + expr->arguments.size());
+  probedArgs.push_back(probedObjType);
+  for (const auto& arg : expr->arguments) {
+    if (isClosureNeedingInference(arg) ||
+        isOverloadedFunctionIdent(arg, m_symbolTable)) {
+      probedArgs.push_back(nullptr);
+    } else {
+      probedArgs.push_back(checkExpression(arg));
+    }
+  }
+  Symbol* fnSym = pickBestMismatchCandidate(funcs, probedArgs);
   auto fType = fnSym ? fnSym->type : nullptr;
   if (!fType || !fType->isFunction()) {
     diagError(expr->loc, "E0599",
@@ -6553,7 +7145,17 @@ TypePtr TypeChecker::checkUserLiteralCall(std::shared_ptr<CallExprAST> expr,
     return applyMatchedFunctionCall(expr, match.function, match.bindings);
   }
 
-  reportDirectCallMismatchErrors(expr, funcs[0], suffix);
+  std::vector<TypePtr> probedArgs;
+  probedArgs.reserve(expr->arguments.size());
+  for (const auto& arg : expr->arguments) {
+    probedArgs.push_back(
+        (isClosureNeedingInference(arg) ||
+         isOverloadedFunctionIdent(arg, m_symbolTable))
+            ? nullptr
+            : checkExpression(arg));
+  }
+  reportDirectCallMismatchErrors(expr, pickBestMismatchCandidate(funcs, probedArgs),
+                                 suffix);
   return Type::makeError();
 }
 
@@ -6610,10 +7212,8 @@ TypePtr TypeChecker::checkMemberAccessCall(
   if (!ownerName.empty()) {
     staticMethods = m_symbolTable.lookupStaticMethods(
         ownerName, memAccess->memberName);
-    if (expr->templateArgs.empty()) {
-      staticMethods = filterInstantiatedOverloads(staticMethods,
-                                                  m_instantiatedFuncKeys);
-    }
+    staticMethods =
+        filterInstantiatedOverloads(staticMethods, m_instantiatedFuncKeys);
     if (!staticMethods.empty()) {
       UfcsOverloadMatch match =
           findBestUfcsFunctionOverload(expr, objType, staticMethods, memAccess,
@@ -6627,9 +7227,7 @@ TypePtr TypeChecker::checkMemberAccessCall(
 
   std::vector<Symbol*> funcs =
       m_symbolTable.lookupFunctions(memAccess->memberName);
-  if (expr->templateArgs.empty()) {
-    funcs = filterInstantiatedOverloads(funcs, m_instantiatedFuncKeys);
-  }
+  funcs = filterInstantiatedOverloads(funcs, m_instantiatedFuncKeys);
   if (!funcs.empty()) {
     UfcsOverloadMatch match =
         findBestUfcsFunctionOverload(expr, objType, funcs, memAccess,
@@ -6791,9 +7389,7 @@ TypePtr TypeChecker::checkIdentifierCall(
   }
 
   std::vector<Symbol*> candidateFuncs =
-      expr->templateArgs.empty()
-          ? filterInstantiatedOverloads(funcs, m_instantiatedFuncKeys)
-          : funcs;
+      filterInstantiatedOverloads(funcs, m_instantiatedFuncKeys);
   FunctionOverloadMatch match =
       findBestDirectFunctionOverload(expr, candidateFuncs, expectedType);
   if (match.function) {
@@ -6859,7 +7455,17 @@ TypePtr TypeChecker::checkIdentifierCall(
     }
   }
 
-  reportDirectCallMismatchErrors(expr, candidateFuncs[0], ident->name);
+  std::vector<TypePtr> probedArgs;
+  probedArgs.reserve(expr->arguments.size());
+  for (const auto& arg : expr->arguments) {
+    probedArgs.push_back(
+        (isClosureNeedingInference(arg) ||
+         isOverloadedFunctionIdent(arg, m_symbolTable))
+            ? nullptr
+            : checkExpression(arg));
+  }
+  reportDirectCallMismatchErrors(
+      expr, pickBestMismatchCandidate(candidateFuncs, probedArgs), ident->name);
   return Type::makeError();
 }
 
@@ -7135,13 +7741,11 @@ TypePtr TypeChecker::checkStaticMethodCallExpr(
   }
 
   std::vector<Symbol*> candidateSmSyms =
-      expr->templateArgs.empty()
-          ? filterInstantiatedOverloads(smSyms, m_instantiatedFuncKeys)
-          : smSyms;
+      filterInstantiatedOverloads(smSyms, m_instantiatedFuncKeys);
 
   Symbol* bestSm = nullptr;
   std::map<std::string, TypePtr> bestBindings;
-  int maxScore = -1;
+  GenericOverloadRank bestRank;
 
   for (Symbol* smSym : candidateSmSyms) {
     if (!smSym->type || !smSym->type->isFunction()) continue;
@@ -7348,10 +7952,33 @@ TypePtr TypeChecker::checkStaticMethodCallExpr(
       m_result.warnings.resize(probeWarnWatermark);
     }
 
-    if (valid && score > maxScore) {
-      maxScore = score;
-      bestSm = smSym;
-      bestBindings = bindings;
+    if (valid) {
+      std::vector<TypePtr> rawParams;
+      rawParams.reserve(expr->arguments.size());
+      for (size_t i = 0; i < expr->arguments.size(); ++i) {
+        TypePtr rawP =
+            (i < fixedParamCount && fType->paramTypes[i]) ? fType->paramTypes[i]
+                                                          : nullptr;
+        if (isVariadic && i >= fixedParamCount && !fType->paramTypes.empty()) {
+          TypePtr variadicRaw = fType->paramTypes.back();
+          const bool passedSlice =
+              i + 1 == argTypes.size() && argTypes[i] &&
+              (argTypes[i]->isArray() || isSliceStructType(argTypes[i]));
+          rawP = passedSlice
+                     ? variadicRaw
+                     : (variadicRaw->isArray()
+                            ? variadicRaw->elementType
+                            : sliceElementType(variadicRaw));
+        }
+        rawParams.push_back(rawP);
+      }
+      GenericOverloadRank rank =
+          computeGenericOverloadRank(smSym, rawParams, argTypes, score);
+      if (!bestSm || rank.isBetterThan(bestRank)) {
+        bestRank = rank;
+        bestSm = smSym;
+        bestBindings = bindings;
+      }
     }
   }
 
